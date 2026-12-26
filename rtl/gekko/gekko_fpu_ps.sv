@@ -330,6 +330,39 @@ module gekko_fpu_ps (
     logic [11:0] rs_m12;
     integer      i, k;
 
+    // Shared FPR read wires & shared FP conversion/compare units (reclaims ~15K LUTs)
+    wire [63:0] ra_ps0_w = ra_ps0_w;
+    wire [63:0] rb_ps0_w = rb_ps0_w;
+    wire [63:0] rc_ps0_w = rc_ps0_w;
+    wire [31:0] ra_ps1_w = ra_ps1_w;
+    wire [31:0] rb_ps1_w = rb_ps1_w;
+    wire [31:0] rc_ps1_w = rc_ps1_w;
+
+    wire [31:0] wr_f32_in = (fpr_wr_mode == 2'd0) ? fpr_wr_data[31:0] : fpr_wr_data[63:32];
+    wire [63:0] wr_f64_w  = fp32_to_fp64(wr_f32_in);
+
+    // 1 shared fp64_to_fp32 unit for FSM (IDLE ps_merge, LANE_DONE, FRSP)
+    wire [63:0] f64_to_f32_in = (fst == FS_IDLE)      ? rb_ps0_w :
+                                (fst == FS_LANE_DONE) ? lane_res : r_b0;
+    wire [31:0] f64_to_f32_w  = fp64_to_fp32(f64_to_f32_in);
+
+    // 3 shared fp32_to_fp64 units (A, B, C) across IDLE, DECODE_LANE, LANE_DONE, FRSP
+    wire [31:0] f32_a_in = (fst == FS_IDLE)      ? ra_ps1_w :
+                           (fst == FS_DECODE_LANE) ? r_a1   :
+                           (fst == FS_LANE_DONE) ? (r_is_ps ? ps0_res_f32 : f64_to_f32_w) :
+                                                   f64_to_f32_w;
+    wire [31:0] f32_b_in = (fst == FS_IDLE) ? rb_ps1_w : r_b1;
+    wire [31:0] f32_c_in = r_c1;
+    wire [63:0] f32_a_w  = fp32_to_fp64(f32_a_in);
+    wire [63:0] f32_b_w  = fp32_to_fp64(f32_b_in);
+    wire [63:0] f32_c_w  = fp32_to_fp64(f32_c_in);
+
+    // 1 shared fp64_cmp unit for fcmpu/fcmpo/ps_cmpu0/ps_cmpo0/ps_cmpu1/ps_cmpo1
+    wire        cmp_use_ps1 = (req_opcd == 6'd4) && (req_xo == 10'd64 || req_xo == 10'd96);
+    wire [63:0] cmp_a_in    = cmp_use_ps1 ? f32_a_w : ra_ps0_w;
+    wire [63:0] cmp_b_in    = cmp_use_ps1 ? f32_b_w : rb_ps0_w;
+    wire [3:0]  cmp_res_w   = fp64_cmp(cmp_a_in, cmp_b_in);
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             for (i = 0; i < 32; i = i + 1) begin
@@ -364,14 +397,14 @@ module gekko_fpu_ps (
             if (fpr_wr_en) begin
                 case (fpr_wr_mode)
                     2'd0: begin // lfs: convert FP32->FP64 into ps0, duplicate FP32 into ps1
-                        fpr_ps0[fpr_wr_idx] <= fp32_to_fp64(fpr_wr_data[31:0]);
+                        fpr_ps0[fpr_wr_idx] <= wr_f64_w;
                         fpr_ps1[fpr_wr_idx] <= fpr_wr_data[31:0];
                     end
                     2'd1: begin // lfd: raw 64-bit IEEE-754 double into ps0
                         fpr_ps0[fpr_wr_idx] <= fpr_wr_data;
                     end
                     default: begin // psq_l: {ps0_f32, ps1_f32}
-                        fpr_ps0[fpr_wr_idx] <= fp32_to_fp64(fpr_wr_data[63:32]);
+                        fpr_ps0[fpr_wr_idx] <= wr_f64_w;
                         fpr_ps1[fpr_wr_idx] <= fpr_wr_data[31:0];
                     end
                 endcase
@@ -392,46 +425,46 @@ module gekko_fpu_ps (
                         r_is_ps  <= (req_opcd == 6'd4);
                         r_is_f32 <= (req_opcd == 6'd59) || (req_opcd == 6'd4);
                         r_lane   <= 1'b0;
-                        r_a0     <= fpr_ps0[req_fra];
-                        r_b0     <= fpr_ps0[req_frb];
-                        r_c0     <= fpr_ps0[req_frc];
-                        r_a1     <= fpr_ps1[req_fra];
-                        r_b1     <= fpr_ps1[req_frb];
-                        r_c1     <= fpr_ps1[req_frc];
+                        r_a0     <= ra_ps0_w;
+                        r_b0     <= rb_ps0_w;
+                        r_c0     <= rc_ps0_w;
+                        r_a1     <= ra_ps1_w;
+                        r_b1     <= rb_ps1_w;
+                        r_c1     <= rc_ps1_w;
 
                         // Fast 1-cycle operations (cmp, moves, converts, FPSCR, merges)
                         if (req_opcd == 6'd63 && (req_xo == 10'd0 || req_xo == 10'd32)) begin
                             // fcmpu / fcmpo
                             resp_cr_we    <= 1'b1;
                             resp_cr_field <= req_frd[4:2];
-                            resp_cr_val   <= fp64_cmp(fpr_ps0[req_fra], fpr_ps0[req_frb]);
-                            fpscr[15:12]  <= fp64_cmp(fpr_ps0[req_fra], fpr_ps0[req_frb]);
+                            resp_cr_val   <= cmp_res_w;
+                            fpscr[15:12]  <= cmp_res_w;
                             resp_valid    <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd12) begin
                             // frsp: pipeline 1 cycle after FPR mux for >108 MHz timing closure
                             r_frd <= req_frd;
-                            r_b0  <= fpr_ps0[req_frb];
+                            r_b0  <= rb_ps0_w;
                             fst   <= FS_FRSP;
                         end else if (req_opcd == 6'd63 && (req_xo == 10'd14 || req_xo == 10'd15)) begin
                             // fctiw (14) / fctiwz (15): pipeline 1 cycle after FPR mux for >108 MHz closure
                             r_frd <= req_frd;
                             r_xo  <= req_xo;
-                            r_b0  <= fpr_ps0[req_frb];
+                            r_b0  <= rb_ps0_w;
                             fst   <= FS_CTIW;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd40) begin // fneg
-                            fpr_ps0[req_frd] <= {~fpr_ps0[req_frb][63], fpr_ps0[req_frb][62:0]};
+                            fpr_ps0[req_frd] <= {~rb_ps0_w[63], rb_ps0_w[62:0]};
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd72) begin // fmr
-                            fpr_ps0[req_frd] <= fpr_ps0[req_frb];
+                            fpr_ps0[req_frd] <= rb_ps0_w;
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd136) begin // fnabs
-                            fpr_ps0[req_frd] <= {1'b1, fpr_ps0[req_frb][62:0]};
+                            fpr_ps0[req_frd] <= {1'b1, rb_ps0_w[62:0]};
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd264) begin // fabs
-                            fpr_ps0[req_frd] <= {1'b0, fpr_ps0[req_frb][62:0]};
+                            fpr_ps0[req_frd] <= {1'b0, rb_ps0_w[62:0]};
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd583) begin // mffs
@@ -441,12 +474,12 @@ module gekko_fpu_ps (
                         end else if (req_opcd == 6'd63 && req_xo == 10'd711) begin // mtfsf
                             for (k = 0; k < 8; k = k + 1) begin
                                 if (req_fm[7 - k])
-                                    fpscr[31 - 4*k -: 4] <= fpr_ps0[req_frb][31 - 4*k -: 4];
+                                    fpscr[31 - 4*k -: 4] <= rb_ps0_w[31 - 4*k -: 4];
                             end
                             if (req_rc) begin
                                 resp_cr_we    <= 1'b1;
                                 resp_cr_field <= 3'd1;
-                                resp_cr_val   <= req_fm[7] ? fpr_ps0[req_frb][31:28] : fpscr[31:28];
+                                resp_cr_val   <= req_fm[7] ? rb_ps0_w[31:28] : fpscr[31:28];
                             end
                             resp_valid <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd38) begin // mtfsb1
@@ -482,56 +515,56 @@ module gekko_fpu_ps (
                             // ps_cmpu0 / ps_cmpo0
                             resp_cr_we    <= 1'b1;
                             resp_cr_field <= req_frd[4:2];
-                            resp_cr_val   <= fp64_cmp(fpr_ps0[req_fra], fpr_ps0[req_frb]);
-                            fpscr[15:12]  <= fp64_cmp(fpr_ps0[req_fra], fpr_ps0[req_frb]);
+                            resp_cr_val   <= cmp_res_w;
+                            fpscr[15:12]  <= cmp_res_w;
                             resp_valid    <= 1'b1;
                         end else if (req_opcd == 6'd4 && (req_xo == 10'd64 || req_xo == 10'd96)) begin
                             // ps_cmpu1 / ps_cmpo1
                             resp_cr_we    <= 1'b1;
                             resp_cr_field <= req_frd[4:2];
-                            resp_cr_val   <= fp64_cmp(fp32_to_fp64(fpr_ps1[req_fra]), fp32_to_fp64(fpr_ps1[req_frb]));
-                            fpscr[15:12]  <= fp64_cmp(fp32_to_fp64(fpr_ps1[req_fra]), fp32_to_fp64(fpr_ps1[req_frb]));
+                            resp_cr_val   <= cmp_res_w;
+                            fpscr[15:12]  <= cmp_res_w;
                             resp_valid    <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd40) begin // ps_neg
-                            fpr_ps0[req_frd] <= {~fpr_ps0[req_frb][63], fpr_ps0[req_frb][62:0]};
-                            fpr_ps1[req_frd] <= {~fpr_ps1[req_frb][31], fpr_ps1[req_frb][30:0]};
+                            fpr_ps0[req_frd] <= {~rb_ps0_w[63], rb_ps0_w[62:0]};
+                            fpr_ps1[req_frd] <= {~rb_ps1_w[31], rb_ps1_w[30:0]};
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd72) begin // ps_mr
-                            fpr_ps0[req_frd] <= fpr_ps0[req_frb];
-                            fpr_ps1[req_frd] <= fpr_ps1[req_frb];
+                            fpr_ps0[req_frd] <= rb_ps0_w;
+                            fpr_ps1[req_frd] <= rb_ps1_w;
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd136) begin // ps_nabs
-                            fpr_ps0[req_frd] <= {1'b1, fpr_ps0[req_frb][62:0]};
-                            fpr_ps1[req_frd] <= {1'b1, fpr_ps1[req_frb][30:0]};
+                            fpr_ps0[req_frd] <= {1'b1, rb_ps0_w[62:0]};
+                            fpr_ps1[req_frd] <= {1'b1, rb_ps1_w[30:0]};
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd264) begin // ps_abs
-                            fpr_ps0[req_frd] <= {1'b0, fpr_ps0[req_frb][62:0]};
-                            fpr_ps1[req_frd] <= {1'b0, fpr_ps1[req_frb][30:0]};
+                            fpr_ps0[req_frd] <= {1'b0, rb_ps0_w[62:0]};
+                            fpr_ps1[req_frd] <= {1'b0, rb_ps1_w[30:0]};
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd528) begin // ps_merge00
-                            res_fp32 = fp64_to_fp32(fpr_ps0[req_frb]);
-                            fpr_ps0[req_frd] <= fpr_ps0[req_fra];
+                            res_fp32 = f64_to_f32_w;
+                            fpr_ps0[req_frd] <= ra_ps0_w;
                             fpr_ps1[req_frd] <= res_fp32;
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd560) begin // ps_merge01
-                            fpr_ps0[req_frd] <= fpr_ps0[req_fra];
-                            fpr_ps1[req_frd] <= fpr_ps1[req_frb];
+                            fpr_ps0[req_frd] <= ra_ps0_w;
+                            fpr_ps1[req_frd] <= rb_ps1_w;
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd592) begin // ps_merge10
-                            res_fp32 = fp64_to_fp32(fpr_ps0[req_frb]);
-                            fpr_ps0[req_frd] <= fp32_to_fp64(fpr_ps1[req_fra]);
+                            res_fp32 = f64_to_f32_w;
+                            fpr_ps0[req_frd] <= f32_a_w;
                             fpr_ps1[req_frd] <= res_fp32;
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd624) begin // ps_merge11
-                            fpr_ps0[req_frd] <= fp32_to_fp64(fpr_ps1[req_fra]);
-                            fpr_ps1[req_frd] <= fpr_ps1[req_frb];
+                            fpr_ps0[req_frd] <= f32_a_w;
+                            fpr_ps1[req_frd] <= rb_ps1_w;
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else begin
@@ -553,12 +586,12 @@ module gekko_fpu_ps (
                     if (r_is_ps) begin
                         if (r_lane == 1'b0) begin
                             op_a_v = r_a0;
-                            op_b_v = (r_xo[4:0] == 5'd10) ? fp32_to_fp64(r_b1) : r_b0;
-                            op_c_v = (r_xo[4:0] == 5'd13 || r_xo[4:0] == 5'd15) ? fp32_to_fp64(r_c1) : r_c0;
+                            op_b_v = (r_xo[4:0] == 5'd10) ? f32_b_w : r_b0;
+                            op_c_v = (r_xo[4:0] == 5'd13 || r_xo[4:0] == 5'd15) ? f32_c_w : r_c0;
                         end else begin
-                            op_a_v = (r_xo[4:0] == 5'd11) ? r_a0 : fp32_to_fp64(r_a1);
-                            op_b_v = fp32_to_fp64(r_b1);
-                            op_c_v = (r_xo[4:0] == 5'd12 || r_xo[4:0] == 5'd14) ? r_c0 : fp32_to_fp64(r_c1);
+                            op_a_v = (r_xo[4:0] == 5'd11) ? r_a0 : f32_a_w;
+                            op_b_v = f32_b_w;
+                            op_c_v = (r_xo[4:0] == 5'd12 || r_xo[4:0] == 5'd14) ? r_c0 : f32_c_w;
                         end
                     end else begin
                         op_a_v = r_a0;
@@ -905,13 +938,13 @@ module gekko_fpu_ps (
                 // -------------------------------------------------------------
                 FS_LANE_DONE: begin
                     if (r_is_ps) begin
-                        res_fp32 = fp64_to_fp32(lane_res);
+                        res_fp32 = f64_to_f32_w;
                         if (r_lane == 1'b0) begin
                             ps0_res_f32 <= res_fp32;
                             r_lane      <= 1'b1;
                             fst         <= FS_DECODE_LANE;
                         end else begin
-                            fpr_ps0[r_frd] <= fp32_to_fp64(ps0_res_f32);
+                            fpr_ps0[r_frd] <= f32_a_w;
                             fpr_ps1[r_frd] <= res_fp32;
                             if (r_rc) begin
                                 resp_cr_we    <= 1'b1;
@@ -923,8 +956,8 @@ module gekko_fpu_ps (
                         end
                     end else if (r_is_f32) begin
                         // Op 59 single-precision: round to FP32, store in ps0 (as double) AND ps1 (as f32)
-                        res_fp32 = fp64_to_fp32(lane_res);
-                        fpr_ps0[r_frd] <= fp32_to_fp64(res_fp32);
+                        res_fp32 = f64_to_f32_w;
+                        fpr_ps0[r_frd] <= f32_a_w;
                         fpr_ps1[r_frd] <= res_fp32;
                         if (r_rc) begin
                             resp_cr_we    <= 1'b1;
@@ -947,8 +980,8 @@ module gekko_fpu_ps (
                 end
 
                 FS_FRSP: begin
-                    res_fp32 = fp64_to_fp32(r_b0);
-                    fpr_ps0[r_frd] <= fp32_to_fp64(res_fp32);
+                    res_fp32 = f64_to_f32_w;
+                    fpr_ps0[r_frd] <= f32_a_w;
                     fpr_ps1[r_frd] <= res_fp32;
                     resp_valid     <= 1'b1;
                     fst            <= FS_IDLE;

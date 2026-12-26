@@ -107,6 +107,15 @@ module gekko_l2_cache (
 
     (* ram_style = "distributed" *) logic [12:0] l1_tag [0:511];
     logic [511:0] l1_valid;
+    wire l1_tag_we_l2 = (st == L2_RD_CHK) && !req_snoop_hit_r && u_rdata[71] && (u_rdata[70:64] == req_addr_r[24:18]) &&
+                        !(snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) &&
+                        !(cpu_inval_en   && (cpu_inval_addr[17:5]   == req_addr_r[17:5]));
+    wire l1_tag_we_mi = (st == L2_MI_WAIT) && mi_ready && req_fill_r &&
+                        !(snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) &&
+                        !(cpu_inval_en   && (cpu_inval_addr[17:5]   == req_addr_r[17:5]));
+    always_ff @(posedge clk) begin
+        if (l1_tag_we_l2 || l1_tag_we_mi) l1_tag[req_addr_r[11:3]] <= req_addr_r[24:12];
+    end
 
     wire [8:0]  cpu_l1_idx = cpu_addr[11:3];
     wire        l1_hit_now = l1_valid[cpu_l1_idx] && (l1_tag[cpu_l1_idx] == cpu_addr[24:12]);
@@ -523,7 +532,6 @@ module gekko_l2_cache (
                     if (!req_snoop_hit_r && u_rdata[71] && (u_rdata[70:64] == req_addr_r[24:18]) &&
                         !(snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) &&
                         !(cpu_inval_en   && (cpu_inval_addr[17:5]   == req_addr_r[17:5]))) begin
-                        l1_tag[req_addr_r[11:3]]   <= req_addr_r[24:12];
                         l1_valid[req_addr_r[11:3]] <= 1'b1;
                         cpu_rdata <= unpack_be(req_addr_r[2:0], req_size_r, u_rdata[63:0]);
                         cpu_ready <= 1'b1;
@@ -549,7 +557,6 @@ module gekko_l2_cache (
                             u_we    <= 9'b1_1111_1111;
                             u_idx   <= req_addr_r[17:3];
                             u_wdata <= {1'b1, req_addr_r[24:18], mi_rdata64};
-                            l1_tag[req_addr_r[11:3]]   <= req_addr_r[24:12];
                             l1_valid[req_addr_r[11:3]] <= 1'b1;
                         end else if (req_we_r && req_spans_r) begin
                             u_en    <= 1'b1;

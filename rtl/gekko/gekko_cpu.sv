@@ -498,6 +498,12 @@ module gekko_cpu
     logic [31:0] ic_wdata, ic_rdata;
     (* ram_style = "distributed" *) logic [12:0] ic_tag [0:1023];
     logic [1023:0] ic_valid;
+    wire ic_tag_we = (state == ST_FETCH_WAIT) && bus_ready &&
+                     bus_cached && is_mem1_pa(bus_addr) && !ic_fill_cancel &&
+                     !(dma_snoop_en && (dma_snoop_addr[24:3] == bus_addr[24:3]));
+    always_ff @(posedge clk) begin
+        if (ic_tag_we) ic_tag[bus_addr[11:2]] <= bus_addr[24:12];
+    end
     logic [31:0] ic_pa_r;
     logic        ic_cached_r;
     logic        ic_fill_cancel;
@@ -1118,7 +1124,6 @@ module gekko_cpu
                         fpr_rd_idx <= bus_rdata[25:21]; // Pre-index FPR for stfs/stfd
                         if (bus_cached && is_mem1_pa(bus_addr) && !ic_fill_cancel &&
                             !(dma_snoop_en && (dma_snoop_addr[24:3] == bus_addr[24:3]))) begin
-                            ic_tag[bus_addr[11:2]]   <= bus_addr[24:12];
                             ic_valid[bus_addr[11:2]] <= 1'b1;
                         end
                         state    <= ST_EXEC;
