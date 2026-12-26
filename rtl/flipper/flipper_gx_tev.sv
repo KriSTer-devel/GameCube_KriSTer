@@ -139,7 +139,9 @@ module flipper_gx_tev (
         input logic               do_clamp
     );
         logic [8:0]         c256;
-        logic [16:0]        blend_raw;
+        logic signed [9:0]  ba_diff;
+        (* use_dsp = "yes" *) logic signed [18:0] blend_mul;
+        logic signed [18:0] blend_raw;
         logic signed [13:0] term, sum_v, scaled, bias_v;
         logic               cmp_pass;
         begin
@@ -150,7 +152,9 @@ module flipper_gx_tev (
                 scaled   = sum_v;
             end else begin
                 c256      = {1'b0, c} + {8'd0, c[7]};
-                blend_raw = ((9'd256 - c256) * a) + (c256 * b) + 17'd128;
+                ba_diff   = $signed({2'b00, b}) - $signed({2'b00, a});
+                blend_mul = $signed({1'b0, c256}) * ba_diff;
+                blend_raw = $signed({3'b000, a, 8'd0}) + blend_mul + 19'sd128;
                 term      = $signed({6'd0, blend_raw[15:8]});
                 case (bias_m)
                     2'd1:    bias_v =  14'sd128;

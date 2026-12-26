@@ -1,12 +1,16 @@
 // flipper_ai.sv — 100% PL Flipper Audio Interface (0xCC00_6C00..0xCC00_6CFF)
 // Implements authentic DOL-001 AICR (0x00), AIVR (0x04), AISCNT (0x08), AIIT (0x0C),
-// real-time 32/48 kHz sample clock ticks, and PI_INT_AI interrupt generation.
+// exact fractional 48,000.000 Hz (1687.5 cyc @ 81 MHz) and 32,000.000 Hz (2531.25 cyc @ 81 MHz)
+// sample clock ticks, and PI_INT_AI interrupt generation.
 `timescale 1ns / 1ps
 
 module flipper_ai #(
-    // Core clock frequency / 48 kHz (e.g. 81 MHz / 48 kHz = 1687; overridden smaller in fast sim)
+    // Base integer divider at 81.000 MHz:
+    //   48 kHz = 81,000,000 / 48,000 = 1687.5  -> alternates 1687 / 1688 cycles (exact 48,000.000 Hz)
+    //   32 kHz = 81,000,000 / 32,000 = 2531.25 -> 3x 2531 + 1x 2532 cycles     (exact 32,000.000 Hz)
     parameter int DIV_48KHZ = 1687,
-    parameter int DIV_32KHZ = 2531
+    parameter int DIV_32KHZ = 2531,
+    parameter bit FRAC_EN   = 1'b1
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -22,18 +26,18 @@ module flipper_ai #(
     output logic        ai_irq,
 
     // Sample clock pulses to flipper_dsp AI DMA engine
-    output logic        ai_sample_tick,    // 48 kHz or 32 kHz pulse per AICR.DSPSAMPLE_RATE (bit 6)
+    output logic        ai_sample_tick,    // Exact 48 kHz or 32 kHz pulse per AICR.DSPSAMPLE_RATE (bit 6)
     output logic        ai_dsp_rate_32k,   // 1 = 32 kHz, 0 = 48 kHz
     output logic [7:0]  ai_vol_l,
     output logic [7:0]  ai_vol_r
 );
     // AICR bits:
-    //  [0] PSTAT         - Streaming play status (1 = playing -> AISCNT increments)
-    //  [1] AFR           - Aux/Stream sample rate (0 = 32 kHz, 1 = 48 kHz)
-    //  [2] AIINTMSK      - Stream sample counter interrupt mask
-    //  [3] AIINT         - Stream sample counter interrupt status (W1C)
-    //  [4] AIINTVLD      - 1 = AIINT controlled by AISCNT==AIIT
-    //  [5] SCRESET       - Write 1 resets AISCNT to 0 (self-clearing)
+    //  [0] PSTAT          - Streaming play status (1 = playing -> AISCNT increments)
+    //  [1] AFR            - Aux/Stream sample rate (0 = 32 kHz, 1 = 48 kHz)
+    //  [2] AIINTMSK       - Stream sample counter interrupt mask
+    //  [3] AIINT          - Stream sample counter interrupt status (W1C)
+    //  [4] AIINTVLD       - 1 = AIINT controlled by AISCNT==AIIT
+    //  [5] SCRESET        - Write 1 resets AISCNT to 0 (self-clearing)
     //  [6] DSPSAMPLE_RATE - 0 = 48 kHz, 1 = 32 kHz (used by AI DMA in flipper_dsp!)
     logic        pstat;
     logic        afr;
@@ -47,9 +51,20 @@ module flipper_ai #(
 
     logic [15:0] dsp_div_cnt;
     logic [15:0] stream_div_cnt;
+    logic [1:0]  dsp_frac_acc;
+    logic [1:0]  stream_frac_acc;
 
-    wire [15:0] dsp_div_lim    = dsp_rate_32k ? DIV_32KHZ[15:0] : DIV_48KHZ[15:0];
-    wire [15:0] stream_div_lim = afr          ? DIV_48KHZ[15:0] : DIV_32KHZ[15:0];
+    // Fractional +1 cycle cadence:
+    //   48 kHz: +1 every 2nd sample (dsp_frac_acc[0] == 1) -> avg = DIV_48KHZ + 0.50 = 1687.5
+    //   32 kHz: +1 every 4th sample (dsp_frac_acc == 2'd3) -> avg = DIV_32KHZ + 0.25 = 2531.25
+    wire dsp_extra    = FRAC_EN && (dsp_rate_32k ? (dsp_frac_acc == 2'd3)    : dsp_frac_acc[0]);
+    wire stream_extra = FRAC_EN && (afr          ? stream_frac_acc[0]        : (stream_frac_acc == 2'd3));
+
+    wire [15:0] dsp_base_m1    = (dsp_rate_32k ? 16'(DIV_32KHZ) : 16'(DIV_48KHZ)) - 16'd1;
+    wire [15:0] stream_base_m1 = (afr          ? 16'(DIV_48KHZ) : 16'(DIV_32KHZ)) - 16'd1;
+
+    wire [15:0] dsp_div_lim    = dsp_base_m1    + {15'd0, dsp_extra};
+    wire [15:0] stream_div_lim = stream_base_m1 + {15'd0, stream_extra};
 
     assign ai_irq          = aiint & aiintmsk;
     assign ai_dsp_rate_32k = dsp_rate_32k;
@@ -58,24 +73,27 @@ module flipper_ai #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            pstat          <= 1'b0;
-            afr            <= 1'b0;
-            aiintmsk       <= 1'b0;
-            aiint          <= 1'b0;
-            aiintvld       <= 1'b0;
-            dsp_rate_32k   <= 1'b0;
-            aivr           <= 16'hFFFF;
-            aiscnt         <= 32'd0;
-            aiit           <= 32'd0;
-            dsp_div_cnt    <= 16'd0;
-            stream_div_cnt <= 16'd0;
-            ai_sample_tick <= 1'b0;
+            pstat           <= 1'b0;
+            afr             <= 1'b0;
+            aiintmsk        <= 1'b0;
+            aiint           <= 1'b0;
+            aiintvld        <= 1'b0;
+            dsp_rate_32k    <= 1'b0;
+            aivr            <= 16'hFFFF;
+            aiscnt          <= 32'd0;
+            aiit            <= 32'd0;
+            dsp_div_cnt     <= 16'd0;
+            stream_div_cnt  <= 16'd0;
+            dsp_frac_acc    <= 2'd0;
+            stream_frac_acc <= 2'd0;
+            ai_sample_tick  <= 1'b0;
         end else begin
             ai_sample_tick <= 1'b0;
 
-            // DSP AI DMA sample clock divider (48 kHz or 32 kHz)
+            // DSP AI DMA sample clock divider (exact 48,000.000 Hz or 32,000.000 Hz)
             if (dsp_div_cnt >= dsp_div_lim) begin
                 dsp_div_cnt    <= 16'd0;
+                dsp_frac_acc   <= dsp_frac_acc + 2'd1;
                 ai_sample_tick <= 1'b1;
             end else begin
                 dsp_div_cnt <= dsp_div_cnt + 16'd1;
@@ -84,15 +102,17 @@ module flipper_ai #(
             // Disc streaming sample counter (AISCNT)
             if (pstat) begin
                 if (stream_div_cnt >= stream_div_lim) begin
-                    stream_div_cnt <= 16'd0;
-                    aiscnt         <= aiscnt + 32'd1;
+                    stream_div_cnt  <= 16'd0;
+                    stream_frac_acc <= stream_frac_acc + 2'd1;
+                    aiscnt          <= aiscnt + 32'd1;
                     if (aiintvld && ((aiscnt + 32'd1) == aiit))
                         aiint <= 1'b1;
                 end else begin
                     stream_div_cnt <= stream_div_cnt + 16'd1;
                 end
             end else begin
-                stream_div_cnt <= 16'd0;
+                stream_div_cnt  <= 16'd0;
+                stream_frac_acc <= 2'd0;
             end
 
             // MMIO Writes

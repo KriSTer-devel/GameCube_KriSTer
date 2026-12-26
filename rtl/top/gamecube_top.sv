@@ -75,6 +75,12 @@ module gamecube_top
     output logic [9:0]  vid_x,
     output logic [9:0]  vid_y,
     output logic        vid_frame_done,
+    output logic        vi_xfb_en,
+    output logic [24:0] vi_xfb_tfbl,
+    output logic [24:0] vi_xfb_bfbl,
+    output logic [15:0] vi_xfb_stride,
+    output logic        vi_xfb_weave,
+    output logic        vi_xfb_dbl,
 
     // GameCube Controller Port 0 Input (from PS USB HID bridge)
     input  logic        pad0_connected,
@@ -658,7 +664,13 @@ module gamecube_top
         .vid_de         (vid_de),
         .vid_x          (vid_x),
         .vid_y          (vid_y),
-        .vid_frame_done (vid_frame_done)
+        .vid_frame_done (vid_frame_done),
+        .vi_xfb_en      (vi_xfb_en),
+        .vi_xfb_tfbl    (vi_xfb_tfbl),
+        .vi_xfb_bfbl    (vi_xfb_bfbl),
+        .vi_xfb_stride  (vi_xfb_stride),
+        .vi_xfb_weave   (vi_xfb_weave),
+        .vi_xfb_dbl     (vi_xfb_dbl)
     );
 
     // -------------------------------------------------------------------------

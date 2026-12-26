@@ -430,7 +430,7 @@ module flipper_dsp_core (
 
     // Exact Dolphin GetMultiplyProduct (sign: 0=s*s, 1=u*u if UMUL, 2=u(a)*s(b) if UMUL)
     function automatic logic signed [39:0] dsp_mul(input logic [15:0] a, input logic [15:0] b, input logic [1:0] sign_mode, input logic [15:0] s);
-        logic signed [39:0] p;
+        (* use_dsp = "yes" *) logic signed [39:0] p;
         logic signed [16:0] sa, sb;
         if (sign_mode == 2'd1 && s[SR_UMUL]) begin
             sa = {1'b0, a};

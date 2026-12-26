@@ -37,18 +37,29 @@ module flipper_vi #(
     output logic        vid_de,
     output logic [9:0]  vid_x,
     output logic [9:0]  vid_y,
-    output logic        vid_frame_done
+    output logic        vid_frame_done,
+
+    // XFB Descriptor Export (feeds KV260 4-line DDR4 DP scaler directly, zero tearing)
+    output logic        vi_xfb_en,
+    output logic [24:0] vi_xfb_tfbl,
+    output logic [24:0] vi_xfb_bfbl,
+    output logic [15:0] vi_xfb_stride,
+    output logic        vi_xfb_weave,
+    output logic        vi_xfb_dbl
 );
 
     // 64 x 16-bit VI Register File (0x00..0x7E)
     logic [15:0] reg_file [0:63];
 
-    // Standard CEA-861 / NTSC 480p60 Timing (800 x 525 total, 640 x 480 active)
-    localparam int H_ACTIVE = 640;
-    localparam int H_FP     = 16;
-    localparam int H_SYNC   = 96;
-    localparam int H_BP     = 48;
-    localparam int H_TOTAL  = 800;
+    // Exact Real-Hardware NTSC/PAL 27 MHz Timing:
+    //   NTSC: 858 x 525 x 3 = 1,351,350 cyc @ 81 MHz = 59.940060 Hz exact (60000/1001 Hz)
+    //   PAL:  864 x 625 x 3 = 1,620,000 cyc @ 81 MHz = 50.000000 Hz exact
+    localparam int H_ACTIVE     = 640;
+    localparam int H_FP         = 16;
+    localparam int H_SYNC       = 62;
+    localparam int H_BP         = 140;
+    localparam int H_TOTAL_NTSC = 858;
+    localparam int H_TOTAL_PAL  = 864;
 
     localparam int V_ACTIVE = 480;
     localparam int V_FP     = 10;
@@ -63,6 +74,7 @@ module flipper_vi #(
     // Authentic GameCube VI half-line total: NTSC 525 (480i) / 526 (NIN=1 progressive/240p), PAL 625 / 626!
     wire [9:0]  v_total_vi = (vi_fmt == 2'd1) ? (vi_nin ? 10'd626 : 10'd625)
                                               : (vi_nin ? 10'd526 : 10'd525);
+    wire [9:0]  h_total_vi = (vi_fmt == 2'd1) ? 10'(H_TOTAL_PAL) : 10'(H_TOTAL_NTSC);
     wire [9:0]  vi_acv    = reg_file[0][13:4];                       // 0x00 VI_VTR[13:4]: active lines/field
     wire [31:0] vi_tfbl   = {reg_file[14], reg_file[15]};            // 0x1C/0x1E Top Field Base Left
     wire        vi_poff   = vi_tfbl[28];
@@ -79,6 +91,13 @@ module flipper_vi #(
                                  (hsw_std >= 8'd70 && bfbl_base != 25'd0));
     wire        vi_240p_dbl   =  vi_nin && !vi_clk54 && (hsw_std != 8'd0) &&
                                  (vi_acv != 10'd0 && vi_acv <= 10'd264);
+
+    assign vi_xfb_en     = vi_enb && (xfb_base != 25'd0);
+    assign vi_xfb_tfbl   = xfb_base;
+    assign vi_xfb_bfbl   = bfbl_base;
+    assign vi_xfb_stride = xfb_stride;
+    assign vi_xfb_weave  = vi_480i_weave;
+    assign vi_xfb_dbl    = vi_240p_dbl;
     logic [9:0] h_cnt; // 0..799
     logic [9:0] v_cnt; // 0..524
     wire [9:0]  next_y        = v_cnt + 10'd1;
@@ -134,7 +153,7 @@ module flipper_vi #(
 
     logic [7:0] cur_y, cur_cb, cur_cr;
     logic signed [10:0] c_val, d_val, e_val;
-    logic signed [18:0] r_raw, g_raw, b_raw;
+    (* use_dsp = "yes" *) logic signed [18:0] r_raw, g_raw, b_raw;
 
     always_comb begin
         cur_y  = pix_odd_d1 ? yuy2_word[15:8] : yuy2_word[31:24];
@@ -223,7 +242,7 @@ module flipper_vi #(
             // Video Timing & Linebuffer Scanout on Pixel Clock Enable
             if (pix_ce) begin
                 // Advance H/V beam counters
-                if (h_cnt == H_TOTAL - 1) begin
+                if (h_cnt >= h_total_vi - 10'd1) begin
                     h_cnt <= 10'd0;
                     if (v_cnt >= v_total_vi - 10'd1) begin
                         v_cnt          <= 10'd0;

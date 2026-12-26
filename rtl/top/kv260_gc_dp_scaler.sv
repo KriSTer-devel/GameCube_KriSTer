@@ -1,43 +1,36 @@
-// kv260_gc_dp_scaler.sv — Zero-URAM, Zero-DSP Full-Frame 640x480 -> 1920x1080p60 DP Scaler
+// kv260_gc_dp_scaler.sv — 2-BRAM (4-Line) Direct-DDR4 XFB -> 1920x1080p60 DP Scaler
 //
-// Preserves 100% of KV260's 64/64 URAM288 budget for GameCube's native 2 MB EFB (56 URAM)
-// and 256 KB L2 cache (8 URAM)! Uses a full-frame 640x480 8-bit YCbCr 4:2:0 dual-clock BRAM
-// framebuffer (112.5 RAMB36E2 = 75 Y + 37.5 CbCr; 0 URAM; 0 DSP48E2):
-//   - 100% decoupled clk_gc (81 MHz, VI_PIX_DIV=3) <-> clk_dp (148.5 MHz CEA-861 1080p60):
-//     works cleanly at ANY VI refresh rate (50/59.94/60/64.28 Hz) or paused boot with ZERO
-//     line-buffer wrap/tiling artifacts!
-//   - Full 640x480 8-bit Luma (razor-sharp text & outlines) + full 8-bit signed Cb/Cr 4:2:0
-//     (16.7M color gamut, zero sky/ocean banding; all-zero power-on BRAM decodes to jet black!).
-//   - 4-stage pipelined clk_dp read path guarantees easy 148.5 MHz timing closure.
-//   - Exact 4:3 pillarbox (240px matte black L/R + 1440x1080 active = exact 9/4 x 9/4 scaling).
-//   - Also packages 48/32 kHz 16-bit stereo PCM from flipper_dsp into ZynqMP DisplayPort
-//     IEC 60958 / AES3 Live Audio AXI-Stream (TREADY-paced).
+// Reclaims 110.5 RAMB36E2 vs the legacy 112.5-BRAM full-frame framebuffer (112.5 -> 2.0 RAMB36E2!):
+//   - Single 4-line 1024 x 64-bit SDP BRAM line buffer (exact 2 x RAMB36E2, 0 URAM).
+//   - Dedicated read-only 64-bit AXI4 master (m_axi_dp -> ZynqMP S_AXI_HP1_FPD) prefetches
+//     640-pixel YUY2 lines (1280 bytes = 40 x 4-beat 32B bursts) directly from VI's XFB in
+//     DDR4 MEM1 (strictly hardware-clamped inside 0x4000_0000..0x417F_FFFF subset of 0x4000_0000..0x43FF_FFFF).
+//   - Latches VI XFB descriptor (TFBL/BFBL/stride/weave/dbl) on DP VSync -> zero mid-frame tearing.
+//   - Converts YUY2 (Y0 Cb Y1 Cr) -> BT.601 studio-range RGB888 on the fly during 148.5 MHz 1080p60
+//     4:3 pillarbox scanout (240px matte black L/R + 1440x1080 active = exact 9/4 x 9/4 scaling).
+//   - Preserves clk_gc VI telemetry (frames/width/height/CRC) and 48/32 kHz IEC 60958 DP Live Audio.
 `timescale 1ns / 1ps
 
-module gc_dp_bram_sdp #(
-    parameter int DEPTH = 81920,
-    parameter int WIDTH = 8,
-    parameter int AW    = 17
-) (
-    input  logic              wr_clk,
-    input  logic              wr_en,
-    input  logic [AW-1:0]     wr_addr,
-    input  logic [WIDTH-1:0]  wr_data,
-    input  logic              rd_clk,
-    input  logic [AW-1:0]     rd_addr,
-    output logic [WIDTH-1:0]  rd_data
+module gc_dp_linebuf_bram (
+    input  logic        clk,
+    input  logic        wr_en,
+    input  logic [9:0]  wr_addr,
+    input  logic [63:0] wr_data,
+    input  logic [9:0]  rd_addr,
+    output logic [63:0] rd_data
 );
-    (* ram_style = "block" *) logic [WIDTH-1:0] mem [0:DEPTH-1];
-    always_ff @(posedge wr_clk) begin
+    // 4 lines x 256 slots (160 used per 640px YUY2 line) x 64-bit = 1024 x 64b = exact 2 x RAMB36E2!
+    (* ram_style = "block" *) logic [63:0] mem [0:1023];
+    always_ff @(posedge clk) begin
         if (wr_en) mem[wr_addr] <= wr_data;
-    end
-    always_ff @(posedge rd_clk) begin
         rd_data <= mem[rd_addr];
     end
 endmodule
 
-module kv260_gc_dp_scaler (
-    // GameCube VI Input Domain (clk_gc = 81 MHz, vi_pix_ce = 27 MHz 1-in-3 pulse)
+module kv260_gc_dp_scaler #(
+    parameter logic [31:0] DDR_BASE_ADDR = 32'h4000_0000
+) (
+    // GameCube VI Input Domain (clk_gc = 81 MHz) — telemetry + XFB descriptor
     input  logic        clk_gc,
     input  logic        rst_gc_n,
     input  logic        vi_pix_ce,
@@ -49,6 +42,14 @@ module kv260_gc_dp_scaler (
     input  logic [7:0]  vi_r,
     input  logic [7:0]  vi_g,
     input  logic [7:0]  vi_b,
+
+    // VI XFB Descriptor (clk_gc domain; sampled safely across VSync into clk_dp)
+    input  logic        vi_xfb_en,
+    input  logic [24:0] vi_xfb_tfbl,
+    input  logic [24:0] vi_xfb_bfbl,
+    input  logic [15:0] vi_xfb_stride,
+    input  logic        vi_xfb_weave,
+    input  logic        vi_xfb_dbl,
 
     // GameCube Audio Input (clk_gc domain, 48/32 kHz valid strobe)
     input  logic        aud_valid,
@@ -62,6 +63,24 @@ module kv260_gc_dp_scaler (
     output logic        dp_vsync,
     output logic        dp_de,
     output logic [35:0] dp_pixel1, // ZynqMP DPSUB 36-bit RGB packing {R,4'b0,G,4'b0,B,4'b0}
+
+    // Dedicated Read-Only 64-bit AXI4 Master (clk_dp domain -> ZynqMP S_AXI_HP1_FPD)
+    // Strictly clamped inside DDR_BASE_ADDR + [0x0000_0000 .. 0x017F_FFF8] (24 MB MEM1)
+    output logic [3:0]  m_axi_dp_arid,
+    output logic [31:0] m_axi_dp_araddr,
+    output logic [7:0]  m_axi_dp_arlen,
+    output logic [2:0]  m_axi_dp_arsize,
+    output logic [1:0]  m_axi_dp_arburst,
+    output logic [3:0]  m_axi_dp_arcache,
+    output logic [2:0]  m_axi_dp_arprot,
+    output logic        m_axi_dp_arvalid,
+    input  logic        m_axi_dp_arready,
+    input  logic [3:0]  m_axi_dp_rid,
+    input  logic [1:0]  m_axi_dp_rresp,
+    input  logic [63:0] m_axi_dp_rdata,
+    input  logic        m_axi_dp_rlast,
+    input  logic        m_axi_dp_rvalid,
+    output logic        m_axi_dp_rready,
 
     // DisplayPort Live Audio Output Domain (clk_aud = 24.545 MHz)
     input  logic        clk_aud,
@@ -77,59 +96,14 @@ module kv260_gc_dp_scaler (
     output logic [15:0] stat_vi_h,
     output logic [31:0] stat_vi_crc
 );
-    // Unused hsync kept on port list for clean VI interface symmetry
-    wire _unused_hs = vi_hsync;
+    wire _unused_hs    = vi_hsync;
+    wire _unused_vx    = |vi_x;
+    wire _unused_rid   = |m_axi_dp_rid;
+    wire _unused_rresp = |m_axi_dp_rresp;
 
     // =========================================================================
-    // 1. Write Side (clk_gc): Zero-DSP RGB888 -> Signed-Chroma YCbCr 4:2:0
+    // 1. VI Telemetry (clk_gc domain)
     // =========================================================================
-    // Exact full-range BT.601 shift-add weights (ZERO DSP48E2!):
-    //   Y  = ( 77*R + 150*G +  29*B + 128) >> 8   [0..255]
-    //   Cb = (-43*R -  85*G + 128*B + 128) >>> 8  [-128..+127] (0 = neutral gray!)
-    //   Cr = (128*R - 107*G -  21*B + 128) >>> 8  [-128..+127] (0 = neutral gray!)
-    wire [15:0] r16 = {8'd0, vi_r};
-    wire [15:0] g16 = {8'd0, vi_g};
-    wire [15:0] b16 = {8'd0, vi_b};
-
-    wire [16:0] y_num  = ({1'b0, r16 << 6} + {1'b0, r16 << 3} + {1'b0, r16 << 2} + {1'b0, r16}) +
-                         ({1'b0, g16 << 7} + {1'b0, g16 << 4} + {1'b0, g16 << 2} + {1'b0, g16 << 1}) +
-                         ({1'b0, b16 << 5} - {1'b0, b16 << 2} + {1'b0, b16}) + 17'd128;
-
-    wire signed [16:0] rs = $signed({9'd0, vi_r});
-    wire signed [16:0] gs = $signed({9'd0, vi_g});
-    wire signed [16:0] bs = $signed({9'd0, vi_b});
-
-    wire signed [16:0] r43  = (rs <<< 5) + (rs <<< 3) + (rs <<< 1) + rs;
-    wire signed [16:0] g85  = (gs <<< 6) + (gs <<< 4) + (gs <<< 2) + gs;
-    wire signed [16:0] g107 = (gs <<< 7) - (gs <<< 4) - (gs <<< 2) - gs;
-    wire signed [16:0] b21  = (bs <<< 4) + (bs <<< 2) + bs;
-
-    wire signed [16:0] cb_num = (bs <<< 7) - r43 - g85 + 17'sd128;
-    wire signed [16:0] cr_num = (rs <<< 7) - g107 - b21 + 17'sd128;
-    wire signed [16:0] cb_shr = cb_num >>> 8;
-    wire signed [16:0] cr_shr = cr_num >>> 8;
-
-    function automatic logic [7:0] clamp_u8(input logic [8:0] v);
-        return v[8] ? 8'd255 : v[7:0];
-    endfunction
-
-    function automatic logic signed [7:0] clamp_s8(input logic signed [9:0] v);
-        if (v > 10'sd127)       return 8'sd127;
-        else if (v < -10'sd128) return -8'sd128;
-        else                     return v[7:0];
-    endfunction
-
-    // Stage W1: Register encoded Y/Cb/Cr and BRAM write addresses on clk_gc
-    logic        w1_en;
-    logic        w1_c_en;
-    logic [1:0]  w1_y_bank;
-    logic [16:0] w1_y_addr;
-    logic        w1_c_bank;
-    logic [15:0] w1_c_addr;
-    logic [7:0]  w1_y;
-    logic [15:0] w1_cbcr;
-
-    // Telemetry state (gated cleanly on vi_pix_ce!)
     logic        prev_vs, prev_de;
     logic [9:0]  line_px_cnt;
     logic [9:0]  frame_line_cnt;
@@ -138,23 +112,8 @@ module kv260_gc_dp_scaler (
     wire [31:0] crc_next = ({crc_acc[30:0], 1'b0} ^ (crc_acc[31] ? 32'h04C1_1DB7 : 32'd0)) ^
                            {vi_y[7:0], vi_r, vi_g, vi_b};
 
-    // Bank-local address math (ZERO multipliers/DSPs!):
-    //   Y bank (128 lines x 640): vi_y[6:0]*640 + vi_x = (vi_y[6:0]<<9) + (vi_y[6:0]<<7) + vi_x
-    //   C bank (128 lines x 320): vi_y[7:1]*320 + vi_x[9:1] = (vi_y[7:1]<<8) + (vi_y[7:1]<<6) + vi_x[9:1]
-    wire [16:0] wy_addr_comb = {1'b0, vi_y[6:0], 9'd0} + {3'd0, vi_y[6:0], 7'd0} + {7'd0, vi_x};
-    wire [15:0] wc_addr_comb = {1'b0, vi_y[7:1], 8'd0} + {3'd0, vi_y[7:1], 6'd0} + {7'd0, vi_x[9:1]};
-    wire        pix_in_bounds = vi_pix_ce && vi_de && (vi_x < 10'd640) && (vi_y < 10'd480);
-
     always_ff @(posedge clk_gc or negedge rst_gc_n) begin
         if (!rst_gc_n) begin
-            w1_en          <= 1'b0;
-            w1_c_en        <= 1'b0;
-            w1_y_bank      <= 2'd0;
-            w1_y_addr      <= 17'd0;
-            w1_c_bank      <= 1'b0;
-            w1_c_addr      <= 16'd0;
-            w1_y           <= 8'd0;
-            w1_cbcr        <= 16'd0;
             prev_vs        <= 1'b0;
             prev_de        <= 1'b0;
             line_px_cnt    <= 10'd0;
@@ -164,89 +123,73 @@ module kv260_gc_dp_scaler (
             stat_vi_w      <= 16'd0;
             stat_vi_h      <= 16'd0;
             stat_vi_crc    <= 32'd0;
-        end else begin
-            w1_en     <= pix_in_bounds;
-            w1_c_en   <= pix_in_bounds && !vi_x[0] && !vi_y[0];
-            w1_y_bank <= vi_y[8:7];
-            w1_y_addr <= wy_addr_comb;
-            w1_c_bank <= vi_y[8];
-            w1_c_addr <= wc_addr_comb;
-            w1_y      <= clamp_u8(y_num[16:8]);
-            w1_cbcr   <= {clamp_s8(cb_shr[9:0]), clamp_s8(cr_shr[9:0])};
-
-            if (vi_pix_ce) begin
-                prev_vs <= vi_vsync;
-                prev_de <= vi_de;
-
-                if (vi_vsync && !prev_vs) begin
-                    stat_vi_frames <= stat_vi_frames + 16'd1;
-                    stat_vi_h      <= {6'd0, frame_line_cnt};
-                    stat_vi_crc    <= crc_acc;
-                    frame_line_cnt <= 10'd0;
-                    line_px_cnt    <= 10'd0;
-                    crc_acc        <= 32'h811C_9DC5;
-                end else if (vi_de) begin
-                    line_px_cnt <= line_px_cnt + 10'd1;
-                    crc_acc     <= crc_next;
-                end else if (prev_de && !vi_de) begin
-                    stat_vi_w      <= {6'd0, line_px_cnt};
-                    line_px_cnt    <= 10'd0;
-                    frame_line_cnt <= frame_line_cnt + 10'd1;
-                end
+        end else if (vi_pix_ce) begin
+            prev_vs <= vi_vsync;
+            prev_de <= vi_de;
+            if (vi_vsync && !prev_vs) begin
+                stat_vi_frames <= stat_vi_frames + 16'd1;
+                stat_vi_h      <= {6'd0, frame_line_cnt};
+                stat_vi_crc    <= crc_acc;
+                frame_line_cnt <= 10'd0;
+                line_px_cnt    <= 10'd0;
+                crc_acc        <= 32'h811C_9DC5;
+            end else if (vi_de) begin
+                line_px_cnt <= line_px_cnt + 10'd1;
+                crc_acc     <= crc_next;
+            end else if (prev_de && !vi_de) begin
+                stat_vi_w      <= {6'd0, line_px_cnt};
+                line_px_cnt    <= 10'd0;
+                frame_line_cnt <= frame_line_cnt + 10'd1;
             end
         end
     end
 
     // =========================================================================
-    // 2. Read Side (clk_dp = 148.5 MHz): CEA-861 1920x1080@60 + 9/4 Pillarbox
+    // 2. CEA-861 1920x1080@60.00 Hz Timing Generator (clk_dp = 148.5 MHz)
     // =========================================================================
-    localparam [11:0] H_ACTIVE = 12'd1920;
-    localparam [11:0] H_FP     = 12'd88;
-    localparam [11:0] H_SYNC   = 12'd44;
-    localparam [11:0] H_TOTAL  = 12'd2200;
+    localparam logic [11:0] H_ACT   = 12'd1920;
+    localparam logic [11:0] H_FP    = 12'd88;
+    localparam logic [11:0] H_SYNC  = 12'd44;
+    localparam logic [11:0] H_TOT   = 12'd2200;
 
-    localparam [10:0] V_ACTIVE = 11'd1080;
-    localparam [10:0] V_FP     = 11'd4;
-    localparam [10:0] V_SYNC   = 11'd5;
-    localparam [10:0] V_TOTAL  = 11'd1125;
+    localparam logic [11:0] V_ACT   = 12'd1080;
+    localparam logic [11:0] V_FP    = 12'd4;
+    localparam logic [11:0] V_SYNC  = 12'd5;
+    localparam logic [11:0] V_TOT   = 12'd1125;
 
-    logic [11:0] hcnt;
-    logic [10:0] vcnt;
-    logic [9:0]  src_x;
-    logic [3:0]  sx_acc; // Exact 4/9 accumulator: 1440 * 4 / 9 = 640!
-    logic [9:0]  src_y;
-    logic [3:0]  sy_acc; // Exact 4/9 accumulator: 1080 * 4 / 9 = 480!
+    logic [11:0] hcnt, vcnt;
+    logic [9:0]  src_x, src_y;
+    logic [3:0]  sx_acc, sy_acc;
 
-    wire h_last = (hcnt == H_TOTAL - 12'd1);
-    wire v_last = (vcnt == V_TOTAL - 11'd1);
-    wire de_raw = (hcnt < H_ACTIVE) && (vcnt < V_ACTIVE);
-    wire hs_raw = (hcnt >= (H_ACTIVE + H_FP)) && (hcnt < (H_ACTIVE + H_FP + H_SYNC));
-    wire vs_raw = (vcnt >= (V_ACTIVE + V_FP)) && (vcnt < (V_ACTIVE + V_FP + V_SYNC));
+    wire hs_raw = (hcnt >= (H_ACT + H_FP)) && (hcnt < (H_ACT + H_FP + H_SYNC));
+    wire vs_raw = (vcnt >= (V_ACT + V_FP)) && (vcnt < (V_ACT + V_FP + V_SYNC));
+    wire de_raw = (hcnt < H_ACT) && (vcnt < V_ACT);
     wire in_box = de_raw && (hcnt >= 12'd240) && (hcnt < 12'd1680);
 
     always_ff @(posedge clk_dp) begin
         if (rst_dp) begin
             hcnt   <= 12'd0;
-            vcnt   <= 11'd0;
+            vcnt   <= 12'd0;
             src_x  <= 10'd0;
-            sx_acc <= 4'd0;
             src_y  <= 10'd0;
+            sx_acc <= 4'd0;
             sy_acc <= 4'd0;
         end else begin
-            if (h_last) begin
+            if (hcnt == H_TOT - 12'd1) begin
                 hcnt   <= 12'd0;
                 src_x  <= 10'd0;
                 sx_acc <= 4'd0;
-                if (v_last) begin
-                    vcnt   <= 11'd0;
+                if (vcnt == V_TOT - 12'd1) begin
+                    vcnt   <= 12'd0;
                     src_y  <= 10'd0;
                     sy_acc <= 4'd0;
                 end else begin
-                    vcnt <= vcnt + 11'd1;
-                    if (vcnt < V_ACTIVE) begin
-                        if (sy_acc + 4'd4 >= 4'd9) begin
-                            sy_acc <= sy_acc + 4'd4 - 4'd9;
-                            src_y  <= (src_y < 10'd479) ? (src_y + 10'd1) : 10'd479;
+                    vcnt <= vcnt + 12'd1;
+                    if (vcnt < V_ACT - 12'd1) begin
+                        // Exact 4/9 vertical step (480 / 1080 = 4/9)
+                        if (sy_acc >= 4'd5) begin
+                            sy_acc <= sy_acc - 4'd5;
+                            if (src_y < 10'd479) src_y <= src_y + 10'd1;
                         end else begin
                             sy_acc <= sy_acc + 4'd4;
                         end
@@ -255,9 +198,10 @@ module kv260_gc_dp_scaler (
             end else begin
                 hcnt <= hcnt + 12'd1;
                 if (in_box) begin
-                    if (sx_acc + 4'd4 >= 4'd9) begin
-                        sx_acc <= sx_acc + 4'd4 - 4'd9;
-                        src_x  <= (src_x < 10'd639) ? (src_x + 10'd1) : 10'd639;
+                    // Exact 4/9 horizontal step (640 / 1440 = 4/9)
+                    if (sx_acc >= 4'd5) begin
+                        sx_acc <= sx_acc - 4'd5;
+                        if (src_x < 10'd639) src_x <= src_x + 10'd1;
                     end else begin
                         sx_acc <= sx_acc + 4'd4;
                     end
@@ -269,150 +213,257 @@ module kv260_gc_dp_scaler (
         end
     end
 
-    // Stage R0: Register BRAM read addresses & bank selects (breaks address routing!)
-    logic [16:0] r0_y_addr;
-    logic [15:0] r0_c_addr;
-    logic [1:0]  r0_y_bank;
-    logic        r0_c_bank;
-    logic        r0_hs, r0_vs, r0_de, r0_box;
+    // =========================================================================
+    // 3. Zero-Tear XFB Descriptor Snapshot + 4-Line AXI4 DDR4 Prefetch Engine
+    // =========================================================================
+    // Synchronize enable bit + latch quasi-static XFB descriptor once per DP frame (during VBlank)
+    (* ASYNC_REG = "TRUE" *) logic [2:0] xfb_en_sync;
+    logic        frm_en;
+    logic [24:0] frm_tfbl;
+    logic [24:0] frm_bfbl;
+    logic [15:0] frm_stride;
+    logic        frm_weave;
+    logic        frm_dbl;
 
-    wire [16:0] ry_addr_comb = {1'b0, src_y[6:0], 9'd0} + {3'd0, src_y[6:0], 7'd0} + {7'd0, src_x};
-    wire [15:0] rc_addr_comb = {1'b0, src_y[7:1], 8'd0} + {3'd0, src_y[7:1], 6'd0} + {7'd0, src_x[9:1]};
+    // Prefetch FSM: fetches 640px YUY2 line = 1280 bytes = 160 x 64-bit beats = 40 x 4-beat (32B) bursts
+    // 32-byte aligned bursts NEVER cross an AXI 4 KB page boundary!
+    typedef enum logic [1:0] {
+        PF_IDLE = 2'd0,
+        PF_AR   = 2'd1,
+        PF_R    = 2'd2
+    } pf_st_t;
+
+    pf_st_t      pf_st;
+    logic [9:0]  pf_line_y;      // Next source line 0..479 to fetch (480 = frame done)
+    logic [7:0]  pf_beat;        // Beat index 0..159 within current line
+    logic [24:0] pf_line_base;   // Byte offset in MEM1 for start of pf_line_y
+    logic [24:0] pf_cur_off;     // Running byte offset in MEM1 for current burst
+
+    // Start prefetching lines 0 and 1 during last 2 lines of VBlank (vcnt == 1123..1124),
+    // then keep up to 2 lines ahead of src_y during active scanout (4-slot ring -> zero overwrite!).
+    wire pf_frame_reset = (vcnt == V_ACT + V_FP) && (hcnt == 12'd0); // Start of VSync
+    wire pf_in_prebuf   = (vcnt >= (V_TOT - 12'd2));                 // Lines 1123..1124 -> fetch src 0, 1
+    wire pf_in_active   = (vcnt < V_ACT);
+    wire [9:0] pf_ahead = pf_in_prebuf ? pf_line_y : (pf_line_y - src_y);
+    wire pf_need_line   = frm_en && (pf_line_y < 10'd480) &&
+                          ((pf_in_prebuf && (pf_line_y < 10'd2)) ||
+                           (pf_in_active && (pf_ahead < 10'd3)));
+
+    // Compute source row index & base for 480p / 480i-weave / 240p-doubled
+    wire [9:0]  pf_row_idx  = (frm_weave || frm_dbl) ? {1'b0, pf_line_y[9:1]} : pf_line_y;
+    wire [24:0] pf_row_base = (frm_weave && pf_line_y[0] && (frm_bfbl != 25'd0)) ? frm_bfbl : frm_tfbl;
+    (* use_dsp = "yes" *) wire [25:0] pf_row_mul = {16'd0, pf_row_idx} * {10'd0, frm_stride};
+    wire [25:0] pf_row_sum  = {1'b0, pf_row_base} + pf_row_mul;
+
+    // STRICT HARDWARE DDR4 APERTURE CLAMP: guaranteed within 0x4000_0000..0x417F_FFE0 (24 MB MEM1)!
+    wire [24:0] pf_off_clamped = (pf_cur_off < 25'h017F_FFE0) ? pf_cur_off : 25'd0;
+    wire [31:0] pf_axi_addr    = {DDR_BASE_ADDR[31:26], 1'b0, pf_off_clamped[24:5], 5'b00000};
+    wire [24:0] pf_next_off    = pf_cur_off + 25'd32;
+
+    assign m_axi_dp_arid    = 4'd0;
+    assign m_axi_dp_arlen   = 8'd3;    // 4 beats x 8 bytes = 32 bytes (never crosses 4 KB!)
+    assign m_axi_dp_arsize  = 3'd3;    // 8 bytes/beat (64-bit)
+    assign m_axi_dp_arburst = 2'b01;   // INCR
+    assign m_axi_dp_arcache = 4'b0011; // Normal Non-cacheable Bufferable
+    assign m_axi_dp_arprot  = 3'b000;
+
+    wire lb_wr_en = (pf_st == PF_R) && m_axi_dp_rvalid && m_axi_dp_rready;
+    wire [9:0] lb_wr_addr = {pf_line_y[1:0], pf_beat};
 
     always_ff @(posedge clk_dp) begin
         if (rst_dp) begin
-            r0_y_addr <= 17'd0; r0_c_addr <= 16'd0;
-            r0_y_bank <= 2'd0;  r0_c_bank <= 1'b0;
-            r0_hs <= 1'b0; r0_vs <= 1'b0; r0_de <= 1'b0; r0_box <= 1'b0;
+            xfb_en_sync      <= 3'd0;
+            frm_en           <= 1'b0;
+            frm_tfbl         <= 25'd0;
+            frm_bfbl         <= 25'd0;
+            frm_stride       <= 16'd1280;
+            frm_weave        <= 1'b0;
+            frm_dbl          <= 1'b0;
+            pf_st            <= PF_IDLE;
+            pf_line_y        <= 10'd480;
+            pf_beat          <= 8'd0;
+            pf_line_base     <= 25'd0;
+            pf_cur_off       <= 25'd0;
+            m_axi_dp_araddr  <= DDR_BASE_ADDR;
+            m_axi_dp_arvalid <= 1'b0;
+            m_axi_dp_rready  <= 1'b0;
         end else begin
-            r0_y_addr <= ry_addr_comb;
-            r0_c_addr <= rc_addr_comb;
-            r0_y_bank <= src_y[8:7];
-            r0_c_bank <= src_y[8];
-            r0_hs     <= hs_raw;
-            r0_vs     <= vs_raw;
-            r0_de     <= de_raw;
-            r0_box    <= in_box;
+            xfb_en_sync <= {xfb_en_sync[1:0], vi_xfb_en};
+
+            // Latch frame XFB descriptor at VSync start (safe, zero tearing!)
+            if (pf_frame_reset) begin
+                frm_en     <= xfb_en_sync[2];
+                frm_tfbl   <= vi_xfb_tfbl;
+                frm_bfbl   <= vi_xfb_bfbl;
+                frm_stride <= (vi_xfb_stride == 16'd0) ? 16'd1280 : vi_xfb_stride;
+                frm_weave  <= vi_xfb_weave;
+                frm_dbl    <= vi_xfb_dbl;
+                if (pf_st == PF_IDLE) begin
+                    pf_line_y <= 10'd0;
+                    pf_beat   <= 8'd0;
+                end
+            end
+
+            case (pf_st)
+                PF_IDLE: begin
+                    m_axi_dp_arvalid <= 1'b0;
+                    m_axi_dp_rready  <= 1'b0;
+                    if (pf_frame_reset) begin
+                        pf_line_y <= 10'd0;
+                        pf_beat   <= 8'd0;
+                    end else if (pf_need_line) begin
+                        pf_beat          <= 8'd0;
+                        pf_line_base     <= (pf_row_sum < 26'h0180_0000) ? pf_row_sum[24:0] : 25'd0;
+                        pf_cur_off       <= (pf_row_sum < 26'h0180_0000) ? pf_row_sum[24:0] : 25'd0;
+                        m_axi_dp_araddr  <= {DDR_BASE_ADDR[31:26], 1'b0,
+                                             ((pf_row_sum < 26'h017F_FFE0) ? pf_row_sum[24:5] : 20'd0),
+                                             5'b00000};
+                        m_axi_dp_arvalid <= 1'b1;
+                        pf_st            <= PF_AR;
+                    end
+                end
+
+                PF_AR: begin
+                    if (m_axi_dp_arready) begin
+                        m_axi_dp_arvalid <= 1'b0;
+                        m_axi_dp_rready  <= 1'b1;
+                        pf_st            <= PF_R;
+                    end
+                end
+
+                PF_R: begin
+                    if (m_axi_dp_rvalid) begin
+                        if (m_axi_dp_rlast) begin
+                            m_axi_dp_rready <= 1'b0;
+                            if (pf_beat >= 8'd159) begin
+                                pf_beat   <= 8'd0;
+                                pf_line_y <= pf_line_y + 10'd1;
+                                pf_st     <= PF_IDLE;
+                            end else begin
+                                pf_beat          <= pf_beat + 8'd1;
+                                pf_cur_off       <= pf_cur_off + 25'd32;
+                                m_axi_dp_araddr  <= {DDR_BASE_ADDR[31:26], 1'b0,
+                                                     (((pf_cur_off + 25'd32) < 25'h017F_FFE0) ?
+                                                      pf_next_off[24:5] : 20'd0),
+                                                     5'b00000};
+                                m_axi_dp_arvalid <= 1'b1;
+                                pf_st            <= PF_AR;
+                            end
+                        end else begin
+                            pf_beat <= pf_beat + 8'd1;
+                        end
+                    end
+                end
+
+                default: pf_st <= PF_IDLE;
+            endcase
         end
     end
 
-    // 4-Bank Y Full-Frame BRAM (20 + 20 + 20 + 15 = 75.0 RAMB36E2 exact!)
-    logic [7:0] y_b0_q, y_b1_q, y_b2_q, y_b3_q;
-    gc_dp_bram_sdp #(.DEPTH(81920), .WIDTH(8), .AW(17)) u_y_b0 (
-        .wr_clk(clk_gc), .wr_en(w1_en && (w1_y_bank == 2'd0)), .wr_addr(w1_y_addr), .wr_data(w1_y),
-        .rd_clk(clk_dp), .rd_addr(r0_y_addr), .rd_data(y_b0_q)
-    );
-    gc_dp_bram_sdp #(.DEPTH(81920), .WIDTH(8), .AW(17)) u_y_b1 (
-        .wr_clk(clk_gc), .wr_en(w1_en && (w1_y_bank == 2'd1)), .wr_addr(w1_y_addr), .wr_data(w1_y),
-        .rd_clk(clk_dp), .rd_addr(r0_y_addr), .rd_data(y_b1_q)
-    );
-    gc_dp_bram_sdp #(.DEPTH(81920), .WIDTH(8), .AW(17)) u_y_b2 (
-        .wr_clk(clk_gc), .wr_en(w1_en && (w1_y_bank == 2'd2)), .wr_addr(w1_y_addr), .wr_data(w1_y),
-        .rd_clk(clk_dp), .rd_addr(r0_y_addr), .rd_data(y_b2_q)
-    );
-    gc_dp_bram_sdp #(.DEPTH(61440), .WIDTH(8), .AW(16)) u_y_b3 (
-        .wr_clk(clk_gc), .wr_en(w1_en && (w1_y_bank == 2'd3)), .wr_addr(w1_y_addr[15:0]), .wr_data(w1_y),
-        .rd_clk(clk_dp), .rd_addr(r0_y_addr[15:0]), .rd_data(y_b3_q)
+    // =========================================================================
+    // 4. 4-Line 64-bit YUY2 BRAM (2 x RAMB36E2) + On-the-Fly YUV422 -> RGB888
+    // =========================================================================
+    logic [9:0]  r0_lb_addr;
+    logic [1:0]  r0_subpx;
+    logic        r0_hs, r0_vs, r0_de, r0_box, r0_en;
+
+    always_ff @(posedge clk_dp) begin
+        if (rst_dp) begin
+            r0_lb_addr <= 10'd0;
+            r0_subpx   <= 2'd0;
+            r0_hs <= 1'b0; r0_vs <= 1'b0; r0_de <= 1'b0; r0_box <= 1'b0; r0_en <= 1'b0;
+        end else begin
+            r0_lb_addr <= {src_y[1:0], src_x[9:2]};
+            r0_subpx   <= src_x[1:0];
+            r0_hs      <= hs_raw;
+            r0_vs      <= vs_raw;
+            r0_de      <= de_raw;
+            r0_box     <= in_box;
+            r0_en      <= frm_en;
+        end
+    end
+
+    logic [63:0] lb_rd_data;
+    gc_dp_linebuf_bram u_linebuf (
+        .clk     (clk_dp),
+        .wr_en   (lb_wr_en),
+        .wr_addr (lb_wr_addr),
+        .wr_data (m_axi_dp_rdata),
+        .rd_addr (r0_lb_addr),
+        .rd_data (lb_rd_data)
     );
 
-    // 2-Bank CbCr 4:2:0 Full-Frame BRAM (20 + 17.5 = 37.5 RAMB36E2!)
-    logic [15:0] c_b0_q, c_b1_q;
-    gc_dp_bram_sdp #(.DEPTH(40960), .WIDTH(16), .AW(16)) u_c_b0 (
-        .wr_clk(clk_gc), .wr_en(w1_c_en && !w1_c_bank), .wr_addr(w1_c_addr), .wr_data(w1_cbcr),
-        .rd_clk(clk_dp), .rd_addr(r0_c_addr), .rd_data(c_b0_q)
-    );
-    gc_dp_bram_sdp #(.DEPTH(35840), .WIDTH(16), .AW(16)) u_c_b1 (
-        .wr_clk(clk_gc), .wr_en(w1_c_en &&  w1_c_bank), .wr_addr(w1_c_addr), .wr_data(w1_cbcr),
-        .rd_clk(clk_dp), .rd_addr(r0_c_addr), .rd_data(c_b1_q)
-    );
+    // Stage R1 (aligned with BRAM output) -> Stage R2 (registered Y/Cb/Cr)
+    logic [1:0]  r1_subpx;
+    logic        r1_hs, r1_vs, r1_de, r1_box, r1_en;
 
-    // Stage R1 (aligned with BRAM output) -> Stage R2 (registered bank mux!)
-    logic [1:0]  r1_y_bank;
-    logic        r1_c_bank;
-    logic        r1_hs, r1_vs, r1_de, r1_box;
-
-    logic [7:0]  r2_y;
-    logic signed [7:0] r2_cb, r2_cr;
+    logic [7:0]  r2_y, r2_cb, r2_cr;
     logic        r2_hs, r2_vs, r2_de, r2_box;
 
-    logic [7:0]  y_mux_comb;
-    always_comb begin
-        case (r1_y_bank)
-            2'd0:   y_mux_comb = y_b0_q;
-            2'd1:   y_mux_comb = y_b1_q;
-            2'd2:   y_mux_comb = y_b2_q;
-            default: y_mux_comb = y_b3_q;
-        endcase
-    end
-    wire [15:0] c_mux_comb = r1_c_bank ? c_b1_q : c_b0_q;
+    // Byte-invariant MEM1 YUY2 layout inside 64-bit AXI word:
+    //   Pair 0 (subpx[1]==0): byte0=Y0 [7:0],  byte1=Cb [15:8],  byte2=Y1 [23:16], byte3=Cr [31:24]
+    //   Pair 1 (subpx[1]==1): byte4=Y0 [39:32], byte5=Cb [47:40], byte6=Y1 [55:48], byte7=Cr [63:56]
+    wire [31:0] yuy2_pair = r1_subpx[1] ? lb_rd_data[63:32] : lb_rd_data[31:0];
+    wire [7:0]  y_sel     = r1_subpx[0] ? yuy2_pair[23:16]  : yuy2_pair[7:0];
+    wire [7:0]  cb_sel    = yuy2_pair[15:8];
+    wire [7:0]  cr_sel    = yuy2_pair[31:24];
 
-    // Stage R3: Zero-DSP Shift-Add YCbCr -> RGB888 Decode
-    wire signed [17:0] ys  = $signed({10'd0, r2_y});
-    wire signed [17:0] cbs = {{10{r2_cb[7]}}, r2_cb};
-    wire signed [17:0] crs = {{10{r2_cr[7]}}, r2_cr};
+    // Stage R3: BT.601 Studio-Range YCbCr -> RGB888 (identical to flipper_vi.sv, DSP48E2-friendly)
+    wire signed [10:0] c_val = $signed({3'b0, r2_y})  - 11'sd16;
+    wire signed [10:0] d_val = $signed({3'b0, r2_cb}) - 11'sd128;
+    wire signed [10:0] e_val = $signed({3'b0, r2_cr}) - 11'sd128;
 
-    // R = Y + ((359*Cr + 128) >>> 8); 359 = 256 + 64 + 32 + 8 - 1
-    wire signed [17:0] cr359 = (crs <<< 8) + (crs <<< 6) + (crs <<< 5) + (crs <<< 3) - crs;
-    // G = Y - ((88*Cb + 183*Cr + 128) >>> 8); 88 = 64+16+8; 183 = 128+64-8-1
-    wire signed [17:0] cb88  = (cbs <<< 6) + (cbs <<< 4) + (cbs <<< 3);
-    wire signed [17:0] cr183 = (crs <<< 7) + (crs <<< 6) - (crs <<< 3) - crs;
-    // B = Y + ((454*Cb + 128) >>> 8); 454 = 512 - 64 + 8 - 2
-    wire signed [17:0] cb454 = (cbs <<< 9) - (cbs <<< 6) + (cbs <<< 3) - (cbs <<< 1);
+    (* use_dsp = "yes" *) wire signed [18:0] r_raw = (19'sd298 * c_val + 19'sd409 * e_val + 19'sd128) >>> 8;
+    (* use_dsp = "yes" *) wire signed [18:0] g_raw = (19'sd298 * c_val - 19'sd100 * d_val - 19'sd208 * e_val + 19'sd128) >>> 8;
+    (* use_dsp = "yes" *) wire signed [18:0] b_raw = (19'sd298 * c_val + 19'sd516 * d_val + 19'sd128) >>> 8;
 
-    wire signed [17:0] r_off = (cr359 + 18'sd128) >>> 8;
-    wire signed [17:0] g_off = (cb88 + cr183 + 18'sd128) >>> 8;
-    wire signed [17:0] b_off = (cb454 + 18'sd128) >>> 8;
-    wire signed [10:0] r_dec = ys[10:0] + r_off[10:0];
-    wire signed [10:0] g_dec = ys[10:0] - g_off[10:0];
-    wire signed [10:0] b_dec = ys[10:0] + b_off[10:0];
-
-    function automatic logic [7:0] clamp_rgb(input logic signed [10:0] v);
-        if (v < 11'sd0)        return 8'd0;
-        else if (v > 11'sd255) return 8'd255;
-        else                    return v[7:0];
+    function automatic logic [7:0] clamp_rgb(input logic signed [18:0] v);
+        if (v < 19'sd0)        return 8'd0;
+        else if (v > 19'sd255) return 8'd255;
+        else                   return v[7:0];
     endfunction
 
     logic [7:0] out_r, out_g, out_b;
     always_ff @(posedge clk_dp) begin
         if (rst_dp) begin
-            r1_y_bank <= 2'd0; r1_c_bank <= 1'b0;
-            r1_hs <= 1'b0; r1_vs <= 1'b0; r1_de <= 1'b0; r1_box <= 1'b0;
-            r2_y <= 8'd0; r2_cb <= 8'sd0; r2_cr <= 8'sd0;
+            r1_subpx <= 2'd0;
+            r1_hs <= 1'b0; r1_vs <= 1'b0; r1_de <= 1'b0; r1_box <= 1'b0; r1_en <= 1'b0;
+            r2_y <= 8'd16; r2_cb <= 8'd128; r2_cr <= 8'd128;
             r2_hs <= 1'b0; r2_vs <= 1'b0; r2_de <= 1'b0; r2_box <= 1'b0;
             dp_hsync <= 1'b0; dp_vsync <= 1'b0; dp_de <= 1'b0;
             out_r <= 8'd0; out_g <= 8'd0; out_b <= 8'd0;
         end else begin
             // R0 -> R1
-            r1_y_bank <= r0_y_bank;
-            r1_c_bank <= r0_c_bank;
-            r1_hs     <= r0_hs;
-            r1_vs     <= r0_vs;
-            r1_de     <= r0_de;
-            r1_box    <= r0_box;
+            r1_subpx <= r0_subpx;
+            r1_hs    <= r0_hs;
+            r1_vs    <= r0_vs;
+            r1_de    <= r0_de;
+            r1_box   <= r0_box;
+            r1_en    <= r0_en;
 
-            // R1 -> R2 (register bank mux outputs before color-space math!)
-            r2_y      <= y_mux_comb;
-            r2_cb     <= $signed(c_mux_comb[15:8]);
-            r2_cr     <= $signed(c_mux_comb[7:0]);
-            r2_hs     <= r1_hs;
-            r2_vs     <= r1_vs;
-            r2_de     <= r1_de;
-            r2_box    <= r1_box;
+            // R1 -> R2
+            r2_y     <= r1_en ? y_sel  : 8'd16;
+            r2_cb    <= r1_en ? cb_sel : 8'd128;
+            r2_cr    <= r1_en ? cr_sel : 8'd128;
+            r2_hs    <= r1_hs;
+            r2_vs    <= r1_vs;
+            r2_de    <= r1_de;
+            r2_box   <= r1_box && r1_en;
 
-            // R2 -> R3 (output registers)
-            dp_hsync  <= r2_hs;
-            dp_vsync  <= r2_vs;
-            dp_de     <= r2_de;
-            out_r     <= r2_box ? clamp_rgb(r_dec) : 8'd0;
-            out_g     <= r2_box ? clamp_rgb(g_dec) : 8'd0;
-            out_b     <= r2_box ? clamp_rgb(b_dec) : 8'd0;
+            // R2 -> R3
+            dp_hsync <= r2_hs;
+            dp_vsync <= r2_vs;
+            dp_de    <= r2_de;
+            out_r    <= r2_box ? clamp_rgb(r_raw) : 8'd0;
+            out_g    <= r2_box ? clamp_rgb(g_raw) : 8'd0;
+            out_b    <= r2_box ? clamp_rgb(b_raw) : 8'd0;
         end
     end
 
     assign dp_pixel1 = {out_r, 4'b0, out_g, 4'b0, out_b, 4'b0};
 
     // =========================================================================
-    // 3. IEC 60958 / AES3 DisplayPort Live Audio Packetizer (TREADY-paced)
+    // 5. IEC 60958 / AES3 DisplayPort Live Audio Packetizer (TREADY-paced)
     // =========================================================================
     logic signed [15:0] hold_l, hold_r;
     logic               aud_tgl;

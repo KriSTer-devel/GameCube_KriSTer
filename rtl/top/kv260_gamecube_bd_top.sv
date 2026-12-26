@@ -76,6 +76,41 @@ module kv260_gamecube_bd_top (
     input  wire        m_axi_mem_rvalid,
     output wire        m_axi_mem_rready,
 
+    // ZynqMP HP1 Read-Only 64-bit AXI4 Master (DP 4-line XFB scanout, strictly 0x4000_0000..0x417F_FFFF)
+    output wire [3:0]  m_axi_dp_awid,
+    output wire [31:0] m_axi_dp_awaddr,
+    output wire [7:0]  m_axi_dp_awlen,
+    output wire [2:0]  m_axi_dp_awsize,
+    output wire [1:0]  m_axi_dp_awburst,
+    output wire [3:0]  m_axi_dp_awcache,
+    output wire [2:0]  m_axi_dp_awprot,
+    output wire        m_axi_dp_awvalid,
+    input  wire        m_axi_dp_awready,
+    output wire [63:0] m_axi_dp_wdata,
+    output wire [7:0]  m_axi_dp_wstrb,
+    output wire        m_axi_dp_wlast,
+    output wire        m_axi_dp_wvalid,
+    input  wire        m_axi_dp_wready,
+    input  wire [3:0]  m_axi_dp_bid,
+    input  wire [1:0]  m_axi_dp_bresp,
+    input  wire        m_axi_dp_bvalid,
+    output wire        m_axi_dp_bready,
+    output wire [3:0]  m_axi_dp_arid,
+    output wire [31:0] m_axi_dp_araddr,
+    output wire [7:0]  m_axi_dp_arlen,
+    output wire [2:0]  m_axi_dp_arsize,
+    output wire [1:0]  m_axi_dp_arburst,
+    output wire [3:0]  m_axi_dp_arcache,
+    output wire [2:0]  m_axi_dp_arprot,
+    output wire        m_axi_dp_arvalid,
+    input  wire        m_axi_dp_arready,
+    input  wire [3:0]  m_axi_dp_rid,
+    input  wire [1:0]  m_axi_dp_rresp,
+    input  wire [63:0] m_axi_dp_rdata,
+    input  wire        m_axi_dp_rlast,
+    input  wire        m_axi_dp_rvalid,
+    output wire        m_axi_dp_rready,
+
     // ZynqMP DisplayPort Live Video (1920x1080@60, 36-bit RGB)
     output wire [35:0] dp_live_video_in_pixel1,
     output wire        dp_live_video_in_hsync,
@@ -233,6 +268,28 @@ module kv260_gamecube_bd_top (
     // GameCube Core Signals
     wire [31:0] gc_axi_awaddr, gc_axi_araddr;
     wire        vid_pix_ce, vid_hsync, vid_vsync, vid_de, vid_frame_done;
+    wire        vi_xfb_en;
+    wire [24:0] vi_xfb_tfbl;
+    wire [24:0] vi_xfb_bfbl;
+    wire [15:0] vi_xfb_stride;
+    wire        vi_xfb_weave;
+    wire        vi_xfb_dbl;
+    wire [31:0] dp_axi_araddr;
+    // Tie off unused write channels on read-only HP1 DP master + second hardware aperture clamp!
+    assign m_axi_dp_awid    = 4'd0;
+    assign m_axi_dp_awaddr  = 32'h4000_0000;
+    assign m_axi_dp_awlen   = 8'd0;
+    assign m_axi_dp_awsize  = 3'd3;
+    assign m_axi_dp_awburst = 2'b01;
+    assign m_axi_dp_awcache = 4'b0011;
+    assign m_axi_dp_awprot  = 3'b000;
+    assign m_axi_dp_awvalid = 1'b0;
+    assign m_axi_dp_wdata   = 64'd0;
+    assign m_axi_dp_wstrb   = 8'd0;
+    assign m_axi_dp_wlast   = 1'b0;
+    assign m_axi_dp_wvalid  = 1'b0;
+    assign m_axi_dp_bready  = 1'b1;
+    assign m_axi_dp_araddr  = {6'b0100_00, dp_axi_araddr[25:0]}; // Strictly 0x4000_0000..0x43FF_FFFF
     wire [7:0]  vid_r, vid_g, vid_b;
     wire [9:0]  vid_x, vid_y;
     wire        di_host_read_req;
@@ -458,6 +515,12 @@ module kv260_gamecube_bd_top (
         .vid_x                  (vid_x),
         .vid_y                  (vid_y),
         .vid_frame_done         (vid_frame_done),
+        .vi_xfb_en              (vi_xfb_en),
+        .vi_xfb_tfbl            (vi_xfb_tfbl),
+        .vi_xfb_bfbl            (vi_xfb_bfbl),
+        .vi_xfb_stride          (vi_xfb_stride),
+        .vi_xfb_weave           (vi_xfb_weave),
+        .vi_xfb_dbl             (vi_xfb_dbl),
 
         .pad0_connected         (1'b1),
         .pad0_buttons           (pad0_lo_r[31:16]),
@@ -515,6 +578,12 @@ module kv260_gamecube_bd_top (
         .vi_r           (vid_r),
         .vi_g           (vid_g),
         .vi_b           (vid_b),
+        .vi_xfb_en      (vi_xfb_en),
+        .vi_xfb_tfbl    (vi_xfb_tfbl),
+        .vi_xfb_bfbl    (vi_xfb_bfbl),
+        .vi_xfb_stride  (vi_xfb_stride),
+        .vi_xfb_weave   (vi_xfb_weave),
+        .vi_xfb_dbl     (vi_xfb_dbl),
         .aud_valid      (audio_valid),
         .aud_l          (audio_l),
         .aud_r          (audio_r),
@@ -524,6 +593,21 @@ module kv260_gamecube_bd_top (
         .dp_vsync       (dp_live_video_in_vsync),
         .dp_de          (dp_live_video_in_de),
         .dp_pixel1      (dp_live_video_in_pixel1),
+        .m_axi_dp_arid    (m_axi_dp_arid),
+        .m_axi_dp_araddr  (dp_axi_araddr),
+        .m_axi_dp_arlen   (m_axi_dp_arlen),
+        .m_axi_dp_arsize  (m_axi_dp_arsize),
+        .m_axi_dp_arburst (m_axi_dp_arburst),
+        .m_axi_dp_arcache (m_axi_dp_arcache),
+        .m_axi_dp_arprot  (m_axi_dp_arprot),
+        .m_axi_dp_arvalid (m_axi_dp_arvalid),
+        .m_axi_dp_arready (m_axi_dp_arready),
+        .m_axi_dp_rid     (m_axi_dp_rid),
+        .m_axi_dp_rresp   (m_axi_dp_rresp),
+        .m_axi_dp_rdata   (m_axi_dp_rdata),
+        .m_axi_dp_rlast   (m_axi_dp_rlast),
+        .m_axi_dp_rvalid  (m_axi_dp_rvalid),
+        .m_axi_dp_rready  (m_axi_dp_rready),
         .clk_aud        (clk_aud),
         .rst_aud        (rst_aud),
         .dp_aud_tdata   (dp_s_axis_audio_tdata),
