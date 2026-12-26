@@ -44,6 +44,10 @@ static bool run_gamecube_timing_and_ipc(const char* bench_bin) {
     dut->clk = 0; dut->rst_n = 0; dut->cpu_enable = 0; dut->boot_pc = 0x80003100u;
     dut->m_axi_awready = 1; dut->m_axi_wready = 1; dut->m_axi_bvalid = 0; dut->m_axi_bresp = 0; dut->m_axi_bid = 0;
     dut->m_axi_arready = 1; dut->m_axi_rvalid = 0; dut->m_axi_rdata = 0; dut->m_axi_rlast = 0; dut->m_axi_rresp = 0; dut->m_axi_rid = 0;
+    dut->m_axi_gx_awready = 1; dut->m_axi_gx_wready = 1; dut->m_axi_gx_bvalid = 0; dut->m_axi_gx_bresp = 0; dut->m_axi_gx_bid = 0;
+    dut->m_axi_gx_arready = 1; dut->m_axi_gx_rvalid = 0; dut->m_axi_gx_rdata = 0; dut->m_axi_gx_rlast = 0; dut->m_axi_gx_rresp = 0; dut->m_axi_gx_rid = 0;
+    dut->m_axi_dma_awready = 1; dut->m_axi_dma_wready = 1; dut->m_axi_dma_bvalid = 0; dut->m_axi_dma_bresp = 0; dut->m_axi_dma_bid = 0;
+    dut->m_axi_dma_arready = 1; dut->m_axi_dma_rvalid = 0; dut->m_axi_dma_rdata = 0; dut->m_axi_dma_rlast = 0; dut->m_axi_dma_rresp = 0; dut->m_axi_dma_rid = 0;
     dut->pad0_connected = 1; dut->pad0_buttons = 0;
     dut->pad0_stick_x = 128; dut->pad0_stick_y = 128; dut->pad0_cstick_x = 128; dut->pad0_cstick_y = 128;
     dut->pad0_trig_l = 0; dut->pad0_trig_r = 0;

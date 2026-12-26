@@ -111,6 +111,76 @@ module kv260_gamecube_bd_top (
     input  wire        m_axi_dp_rvalid,
     output wire        m_axi_dp_rready,
 
+    // ZynqMP HP2 64-bit AXI4 Master (Flipper GX + VI, hardware-clamped to 0x4000_0000..0x43FF_FFFF)
+    output wire [3:0]  m_axi_gx_awid,
+    output wire [31:0] m_axi_gx_awaddr,
+    output wire [7:0]  m_axi_gx_awlen,
+    output wire [2:0]  m_axi_gx_awsize,
+    output wire [1:0]  m_axi_gx_awburst,
+    output wire [3:0]  m_axi_gx_awcache,
+    output wire [2:0]  m_axi_gx_awprot,
+    output wire        m_axi_gx_awvalid,
+    input  wire        m_axi_gx_awready,
+    output wire [63:0] m_axi_gx_wdata,
+    output wire [7:0]  m_axi_gx_wstrb,
+    output wire        m_axi_gx_wlast,
+    output wire        m_axi_gx_wvalid,
+    input  wire        m_axi_gx_wready,
+    input  wire [3:0]  m_axi_gx_bid,
+    input  wire [1:0]  m_axi_gx_bresp,
+    input  wire        m_axi_gx_bvalid,
+    output wire        m_axi_gx_bready,
+    output wire [3:0]  m_axi_gx_arid,
+    output wire [31:0] m_axi_gx_araddr,
+    output wire [7:0]  m_axi_gx_arlen,
+    output wire [2:0]  m_axi_gx_arsize,
+    output wire [1:0]  m_axi_gx_arburst,
+    output wire [3:0]  m_axi_gx_arcache,
+    output wire [2:0]  m_axi_gx_arprot,
+    output wire        m_axi_gx_arvalid,
+    input  wire        m_axi_gx_arready,
+    input  wire [3:0]  m_axi_gx_rid,
+    input  wire [1:0]  m_axi_gx_rresp,
+    input  wire [63:0] m_axi_gx_rdata,
+    input  wire        m_axi_gx_rlast,
+    input  wire        m_axi_gx_rvalid,
+    output wire        m_axi_gx_rready,
+
+    // ZynqMP HP3 64-bit AXI4 Master (DSP/ARAM/AI/DI/MemCard, hardware-clamped to 0x4000_0000..0x43FF_FFFF)
+    output wire [3:0]  m_axi_dma_awid,
+    output wire [31:0] m_axi_dma_awaddr,
+    output wire [7:0]  m_axi_dma_awlen,
+    output wire [2:0]  m_axi_dma_awsize,
+    output wire [1:0]  m_axi_dma_awburst,
+    output wire [3:0]  m_axi_dma_awcache,
+    output wire [2:0]  m_axi_dma_awprot,
+    output wire        m_axi_dma_awvalid,
+    input  wire        m_axi_dma_awready,
+    output wire [63:0] m_axi_dma_wdata,
+    output wire [7:0]  m_axi_dma_wstrb,
+    output wire        m_axi_dma_wlast,
+    output wire        m_axi_dma_wvalid,
+    input  wire        m_axi_dma_wready,
+    input  wire [3:0]  m_axi_dma_bid,
+    input  wire [1:0]  m_axi_dma_bresp,
+    input  wire        m_axi_dma_bvalid,
+    output wire        m_axi_dma_bready,
+    output wire [3:0]  m_axi_dma_arid,
+    output wire [31:0] m_axi_dma_araddr,
+    output wire [7:0]  m_axi_dma_arlen,
+    output wire [2:0]  m_axi_dma_arsize,
+    output wire [1:0]  m_axi_dma_arburst,
+    output wire [3:0]  m_axi_dma_arcache,
+    output wire [2:0]  m_axi_dma_arprot,
+    output wire        m_axi_dma_arvalid,
+    input  wire        m_axi_dma_arready,
+    input  wire [3:0]  m_axi_dma_rid,
+    input  wire [1:0]  m_axi_dma_rresp,
+    input  wire [63:0] m_axi_dma_rdata,
+    input  wire        m_axi_dma_rlast,
+    input  wire        m_axi_dma_rvalid,
+    output wire        m_axi_dma_rready,
+
     // ZynqMP DisplayPort Live Video (1920x1080@60, 36-bit RGB)
     output wire [35:0] dp_live_video_in_pixel1,
     output wire        dp_live_video_in_hsync,
@@ -267,6 +337,8 @@ module kv260_gamecube_bd_top (
 
     // GameCube Core Signals
     wire [31:0] gc_axi_awaddr, gc_axi_araddr;
+    wire [31:0] gx_axi_awaddr, gx_axi_araddr;
+    wire [31:0] dma_axi_awaddr, dma_axi_araddr;
     wire        vid_pix_ce, vid_hsync, vid_vsync, vid_de, vid_frame_done;
     wire        vi_xfb_en;
     wire [24:0] vi_xfb_tfbl;
@@ -309,6 +381,10 @@ module kv260_gamecube_bd_top (
     // Strict hardware DDR4 aperture clamp inside 0x4000_0000..0x43FF_FFFF (64 MB reserved PL DDR4!)
     assign m_axi_mem_awaddr = 32'h4000_0000 | (gc_axi_awaddr & 32'h03FF_FFFF);
     assign m_axi_mem_araddr = 32'h4000_0000 | (gc_axi_araddr & 32'h03FF_FFFF);
+    assign m_axi_gx_awaddr  = 32'h4000_0000 | (gx_axi_awaddr  & 32'h03FF_FFFF);
+    assign m_axi_gx_araddr  = 32'h4000_0000 | (gx_axi_araddr  & 32'h03FF_FFFF);
+    assign m_axi_dma_awaddr = 32'h4000_0000 | (dma_axi_awaddr & 32'h03FF_FFFF);
+    assign m_axi_dma_araddr = 32'h4000_0000 | (dma_axi_araddr & 32'h03FF_FFFF);
 
     assign s_axi_bresp = 2'b00;
     assign s_axi_rresp = 2'b00;
@@ -356,7 +432,11 @@ module kv260_gamecube_bd_top (
 
             if (dbg_retired) gc_insns_cnt <= gc_insns_cnt + 32'd1;
             if ((m_axi_mem_bvalid && m_axi_mem_bresp != 2'b00) ||
-                (m_axi_mem_rvalid && m_axi_mem_rresp != 2'b00))
+                (m_axi_mem_rvalid && m_axi_mem_rresp != 2'b00) ||
+                (m_axi_gx_bvalid  && m_axi_gx_bresp  != 2'b00) ||
+                (m_axi_gx_rvalid  && m_axi_gx_rresp  != 2'b00) ||
+                (m_axi_dma_bvalid && m_axi_dma_bresp != 2'b00) ||
+                (m_axi_dma_rvalid && m_axi_dma_rresp != 2'b00))
                 axi_err_sticky <= 1'b1;
 
             // Capture EXI UART chars into 64B ring buffer
@@ -504,6 +584,72 @@ module kv260_gamecube_bd_top (
         .m_axi_rlast            (m_axi_mem_rlast),
         .m_axi_rvalid           (m_axi_mem_rvalid),
         .m_axi_rready           (m_axi_mem_rready),
+        .m_axi_gx_awid          (m_axi_gx_awid),
+        .m_axi_gx_awaddr        (gx_axi_awaddr),
+        .m_axi_gx_awlen         (m_axi_gx_awlen),
+        .m_axi_gx_awsize        (m_axi_gx_awsize),
+        .m_axi_gx_awburst       (m_axi_gx_awburst),
+        .m_axi_gx_awcache       (m_axi_gx_awcache),
+        .m_axi_gx_awprot        (m_axi_gx_awprot),
+        .m_axi_gx_awvalid       (m_axi_gx_awvalid),
+        .m_axi_gx_awready       (m_axi_gx_awready),
+        .m_axi_gx_wdata         (m_axi_gx_wdata),
+        .m_axi_gx_wstrb         (m_axi_gx_wstrb),
+        .m_axi_gx_wlast         (m_axi_gx_wlast),
+        .m_axi_gx_wvalid        (m_axi_gx_wvalid),
+        .m_axi_gx_wready        (m_axi_gx_wready),
+        .m_axi_gx_bid           (m_axi_gx_bid),
+        .m_axi_gx_bresp         (m_axi_gx_bresp),
+        .m_axi_gx_bvalid        (m_axi_gx_bvalid),
+        .m_axi_gx_bready        (m_axi_gx_bready),
+        .m_axi_gx_arid          (m_axi_gx_arid),
+        .m_axi_gx_araddr        (gx_axi_araddr),
+        .m_axi_gx_arlen         (m_axi_gx_arlen),
+        .m_axi_gx_arsize        (m_axi_gx_arsize),
+        .m_axi_gx_arburst       (m_axi_gx_arburst),
+        .m_axi_gx_arcache       (m_axi_gx_arcache),
+        .m_axi_gx_arprot        (m_axi_gx_arprot),
+        .m_axi_gx_arvalid       (m_axi_gx_arvalid),
+        .m_axi_gx_arready       (m_axi_gx_arready),
+        .m_axi_gx_rid           (m_axi_gx_rid),
+        .m_axi_gx_rresp         (m_axi_gx_rresp),
+        .m_axi_gx_rdata         (m_axi_gx_rdata),
+        .m_axi_gx_rlast         (m_axi_gx_rlast),
+        .m_axi_gx_rvalid        (m_axi_gx_rvalid),
+        .m_axi_gx_rready        (m_axi_gx_rready),
+        .m_axi_dma_awid         (m_axi_dma_awid),
+        .m_axi_dma_awaddr       (dma_axi_awaddr),
+        .m_axi_dma_awlen        (m_axi_dma_awlen),
+        .m_axi_dma_awsize       (m_axi_dma_awsize),
+        .m_axi_dma_awburst      (m_axi_dma_awburst),
+        .m_axi_dma_awcache      (m_axi_dma_awcache),
+        .m_axi_dma_awprot       (m_axi_dma_awprot),
+        .m_axi_dma_awvalid      (m_axi_dma_awvalid),
+        .m_axi_dma_awready      (m_axi_dma_awready),
+        .m_axi_dma_wdata        (m_axi_dma_wdata),
+        .m_axi_dma_wstrb        (m_axi_dma_wstrb),
+        .m_axi_dma_wlast        (m_axi_dma_wlast),
+        .m_axi_dma_wvalid       (m_axi_dma_wvalid),
+        .m_axi_dma_wready       (m_axi_dma_wready),
+        .m_axi_dma_bid          (m_axi_dma_bid),
+        .m_axi_dma_bresp        (m_axi_dma_bresp),
+        .m_axi_dma_bvalid       (m_axi_dma_bvalid),
+        .m_axi_dma_bready       (m_axi_dma_bready),
+        .m_axi_dma_arid         (m_axi_dma_arid),
+        .m_axi_dma_araddr       (dma_axi_araddr),
+        .m_axi_dma_arlen        (m_axi_dma_arlen),
+        .m_axi_dma_arsize       (m_axi_dma_arsize),
+        .m_axi_dma_arburst      (m_axi_dma_arburst),
+        .m_axi_dma_arcache      (m_axi_dma_arcache),
+        .m_axi_dma_arprot       (m_axi_dma_arprot),
+        .m_axi_dma_arvalid      (m_axi_dma_arvalid),
+        .m_axi_dma_arready      (m_axi_dma_arready),
+        .m_axi_dma_rid          (m_axi_dma_rid),
+        .m_axi_dma_rresp        (m_axi_dma_rresp),
+        .m_axi_dma_rdata        (m_axi_dma_rdata),
+        .m_axi_dma_rlast        (m_axi_dma_rlast),
+        .m_axi_dma_rvalid       (m_axi_dma_rvalid),
+        .m_axi_dma_rready       (m_axi_dma_rready),
 
         .vid_pix_ce             (vid_pix_ce),
         .vid_r                  (vid_r),

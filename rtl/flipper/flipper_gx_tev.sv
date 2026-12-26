@@ -575,7 +575,7 @@ module flipper_gx_tev (
     logic signed [15:0] cur_du, cur_dv;
     logic [23:0] z_shifted;
     logic signed [25:0] fog_denom_s;
-    logic [35:0] ortho_prod;
+    (* use_dsp = "yes" *) logic [35:0] ortho_prod;
     logic signed [9:0] f_sh;
     logic signed [15:0] az_q8, ze_s;
     logic [7:0]  ze_clamped;

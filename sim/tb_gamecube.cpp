@@ -29,10 +29,7 @@ static constexpr uint32_t MCARD_SIZE     = 2u * 1024u * 1024u;  // 2 MB EXI Slot
 // -----------------------------------------------------------------------------
 // Byte-Invariant 64-bit AXI4 Slave Model for 24 MB MEM1 (HP0) + 16 MB ARAM (HP1)
 // -----------------------------------------------------------------------------
-struct Axi4Mem1Model {
-    std::vector<uint8_t> mem;
-    std::vector<uint8_t> aram;
-    std::vector<uint8_t> mcard;
+struct AxiPortState {
     bool     ar_pending = false;
     uint32_t ar_addr    = 0;
     bool     aw_pending = false;
@@ -41,6 +38,12 @@ struct Axi4Mem1Model {
     uint64_t w_data     = 0;
     uint8_t  w_strb     = 0;
     bool     b_pending  = false;
+};
+struct Axi4Mem1Model {
+    std::vector<uint8_t> mem;
+    std::vector<uint8_t> aram;
+    std::vector<uint8_t> mcard;
+    AxiPortState p_cpu, p_gx, p_dma;
     uint64_t reads      = 0;
     uint64_t writes     = 0;
 
@@ -117,45 +120,46 @@ struct Axi4Mem1Model {
     }
 
     void drive_outputs(Vgamecube_top* dut) {
-        dut->m_axi_arready = ar_pending ? 0 : 1;
-        dut->m_axi_rvalid  = ar_pending ? 1 : 0;
-        dut->m_axi_rid     = 0;
-        dut->m_axi_rresp   = 0;
-        dut->m_axi_rlast   = 1;
-        dut->m_axi_rdata   = ar_pending ? read64(ar_addr) : 0;
-
-        dut->m_axi_awready = aw_pending ? 0 : 1;
-        dut->m_axi_wready  = w_pending  ? 0 : 1;
-        dut->m_axi_bvalid  = b_pending  ? 1 : 0;
-        dut->m_axi_bid     = 0;
-        dut->m_axi_bresp   = 0;
+        auto drv = [&](AxiPortState& p, uint8_t& arready, uint8_t& rvalid, uint8_t& rid, uint8_t& rresp, uint8_t& rlast, uint64_t& rdata,
+                       uint8_t& awready, uint8_t& wready, uint8_t& bvalid, uint8_t& bid, uint8_t& bresp) {
+            arready = p.ar_pending ? 0 : 1;
+            rvalid  = p.ar_pending ? 1 : 0;
+            rid = 0; rresp = 0; rlast = 1;
+            rdata   = p.ar_pending ? read64(p.ar_addr) : 0;
+            awready = p.aw_pending ? 0 : 1;
+            wready  = p.w_pending  ? 0 : 1;
+            bvalid  = p.b_pending  ? 1 : 0;
+            bid = 0; bresp = 0;
+        };
+        drv(p_cpu, dut->m_axi_arready, dut->m_axi_rvalid, dut->m_axi_rid, dut->m_axi_rresp, dut->m_axi_rlast, dut->m_axi_rdata,
+            dut->m_axi_awready, dut->m_axi_wready, dut->m_axi_bvalid, dut->m_axi_bid, dut->m_axi_bresp);
+        drv(p_gx,  dut->m_axi_gx_arready, dut->m_axi_gx_rvalid, dut->m_axi_gx_rid, dut->m_axi_gx_rresp, dut->m_axi_gx_rlast, dut->m_axi_gx_rdata,
+            dut->m_axi_gx_awready, dut->m_axi_gx_wready, dut->m_axi_gx_bvalid, dut->m_axi_gx_bid, dut->m_axi_gx_bresp);
+        drv(p_dma, dut->m_axi_dma_arready, dut->m_axi_dma_rvalid, dut->m_axi_dma_rid, dut->m_axi_dma_rresp, dut->m_axi_dma_rlast, dut->m_axi_dma_rdata,
+            dut->m_axi_dma_awready, dut->m_axi_dma_wready, dut->m_axi_dma_bvalid, dut->m_axi_dma_bid, dut->m_axi_dma_bresp);
     }
 
     void sample_on_posedge(Vgamecube_top* dut) {
-        bool do_r_fin = ar_pending && dut->m_axi_rready;
-        bool do_ar    = (!ar_pending) && dut->m_axi_arvalid;
-        if (do_r_fin) ar_pending = false;
-        if (do_ar) {
-            ar_pending = true;
-            ar_addr    = dut->m_axi_araddr;
-        }
-
-        if (b_pending && dut->m_axi_bready) b_pending = false;
-        if (!aw_pending && dut->m_axi_awvalid) {
-            aw_pending = true;
-            aw_addr    = dut->m_axi_awaddr;
-        }
-        if (!w_pending && dut->m_axi_wvalid) {
-            w_pending = true;
-            w_data    = dut->m_axi_wdata;
-            w_strb    = dut->m_axi_wstrb;
-        }
-        if (aw_pending && w_pending && !b_pending) {
-            write64(aw_addr, w_data, w_strb);
-            aw_pending = false;
-            w_pending  = false;
-            b_pending  = true;
-        }
+        auto smp = [&](AxiPortState& p, uint8_t rready, uint8_t arvalid, uint32_t araddr,
+                       uint8_t bready, uint8_t awvalid, uint32_t awaddr, uint8_t wvalid, uint64_t wdata, uint8_t wstrb) {
+            bool do_r_fin = p.ar_pending && rready;
+            bool do_ar    = (!p.ar_pending) && arvalid;
+            if (do_r_fin) p.ar_pending = false;
+            if (do_ar) { p.ar_pending = true; p.ar_addr = araddr; }
+            if (p.b_pending && bready) p.b_pending = false;
+            if (!p.aw_pending && awvalid) { p.aw_pending = true; p.aw_addr = awaddr; }
+            if (!p.w_pending  && wvalid)  { p.w_pending  = true; p.w_data  = wdata; p.w_strb = wstrb; }
+            if (p.aw_pending && p.w_pending && !p.b_pending) {
+                write64(p.aw_addr, p.w_data, p.w_strb);
+                p.aw_pending = false; p.w_pending = false; p.b_pending = true;
+            }
+        };
+        smp(p_cpu, dut->m_axi_rready, dut->m_axi_arvalid, dut->m_axi_araddr,
+            dut->m_axi_bready, dut->m_axi_awvalid, dut->m_axi_awaddr, dut->m_axi_wvalid, dut->m_axi_wdata, dut->m_axi_wstrb);
+        smp(p_gx,  dut->m_axi_gx_rready, dut->m_axi_gx_arvalid, dut->m_axi_gx_araddr,
+            dut->m_axi_gx_bready, dut->m_axi_gx_awvalid, dut->m_axi_gx_awaddr, dut->m_axi_gx_wvalid, dut->m_axi_gx_wdata, dut->m_axi_gx_wstrb);
+        smp(p_dma, dut->m_axi_dma_rready, dut->m_axi_dma_arvalid, dut->m_axi_dma_araddr,
+            dut->m_axi_dma_bready, dut->m_axi_dma_awvalid, dut->m_axi_dma_awaddr, dut->m_axi_dma_wvalid, dut->m_axi_dma_wdata, dut->m_axi_dma_wstrb);
     }
 };
 

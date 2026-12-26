@@ -1,12 +1,11 @@
-// flipper_mi.sv — Flipper Memory Interface (0xCC00_4000) & Multi-Master 64-bit AXI4 MEM1 Controller
-// Maps 24 MB Big-Endian GameCube MEM1 (0x0000_0000..0x017F_FFFF) onto ZynqMP HP0 64-bit AXI4 DDR4
-// using byte-invariant addressing (PA+k maps to AXI byte offset DDR_BASE+PA+k).
-// Supports:
-//   - Master 0 (Highest): VI XFB Scanout DMA (32-bit reads)
-//   - Master 1: GX EFB->XFB Copy DMA (32-bit writes)
-//   - Master 2: GX CP/DisplayList/Vertex/Texture DMA (32-bit/64-bit reads)
-//   - Master 3: DSP/AI/DI DMA (32-bit reads/writes)
-//   - Master 4: Gekko CPU / L2 Cache (8/16/32-bit big-endian, FULL aligned + unaligned cross-8B split + 64b cache fill!)
+// flipper_mi.sv — Flipper Memory Interface (0xCC00_4000) & 3-Port Parallel 64-bit AXI4 Controller
+// Phase 5 KV260 Hardware Optimization:
+//   - Port 0 (m_axi_*     -> ZynqMP S_AXI_HP0_FPD): Dedicated uncontended Gekko CPU / L2 Cache MEM1 port
+//   - Port 1 (m_axi_gx_*  -> ZynqMP S_AXI_HP2_FPD): Dedicated Flipper GX (EFB->XFB Copy + CP/Vtx/Tex) + VI port
+//   - Port 2 (m_axi_dma_* -> ZynqMP S_AXI_HP3_FPD): Dedicated DSP / AI / ARAM-DMA / DI / EXI-MemCard port
+//   (Plus S_AXI_HP1_FPD is already dedicated to the 2-BRAM DP 1080p60 video scaler!)
+// Maps 24 MB Big-Endian MEM1 (0x4000_0000), 16 MB ARAM (0x4200_0000), 2 MB MemCard (0x4300_0000)
+// using byte-invariant addressing, with full unaligned cross-8B split and L2 snoop coherency.
 `timescale 1ns / 1ps
 
 module flipper_mi #(
@@ -25,13 +24,13 @@ module flipper_mi #(
     output logic [15:0] mmio_rdata,
     output logic        mi_irq,
 
-    // Master 0: Flipper VI XFB Scanout (32-bit Big-Endian Reads)
+    // Master 0: Flipper VI XFB Scanout (32-bit Big-Endian Reads -> HP2)
     input  logic        vi_req,
     input  logic [24:0] vi_addr,
     output logic        vi_ready,
     output logic [31:0] vi_rdata,
 
-    // Master 1: GX EFB->XFB Copy DMA (32-bit Big-Endian Writes)
+    // Master 1: GX EFB->XFB Copy DMA (32-bit Big-Endian R/W -> HP2)
     input  logic        gx_req,
     input  logic        gx_we,
     input  logic [24:0] gx_addr,
@@ -39,14 +38,14 @@ module flipper_mi #(
     output logic        gx_ready,
     output logic [31:0] gx_rdata,
 
-    // Master 2: GX CP / Vertex Array / Display List / Texture Reader (8/16/32-bit Big-Endian Reads)
+    // Master 2: GX CP / Vertex Array / Display List / Texture Reader (8/16/32-bit Big-Endian Reads -> HP2)
     input  logic        gx_rd_req,
     input  logic [2:0]  gx_rd_size,
     input  logic [24:0] gx_rd_addr,
     output logic        gx_rd_ready,
     output logic [31:0] gx_rd_rdata,
 
-    // Master 3: DSP / AI / ARAM-DMA / DI MEM1 Port (32-bit Big-Endian R/W)
+    // Master 3: DSP / AI / ARAM-DMA / DI / EXI-MemCard Port (32-bit Big-Endian R/W -> HP3)
     input  logic        dma_req,
     input  logic        dma_we,
     input  logic [25:0] dma_addr,
@@ -54,7 +53,7 @@ module flipper_mi #(
     output logic        dma_ready,
     output logic [31:0] dma_rdata,
 
-    // Master 4: Gekko CPU / L2 Cache MEM1 Port (8/16/32-bit Big-Endian + 64-bit Cache Fill)
+    // Master 4: Gekko CPU / L2 Cache MEM1 Port (8/16/32-bit BE + 64-bit Cache Fill -> HP0 dedicated!)
     input  logic        cpu_req,
     input  logic        cpu_we,
     input  logic [2:0]  cpu_size,
@@ -68,7 +67,9 @@ module flipper_mi #(
     output logic        l2_snoop_inval,
     output logic [24:0] l2_snoop_addr,
 
-    // 64-bit AXI4 Master Interface (matches KV260 ZynqMP HP0)
+    // -------------------------------------------------------------------------
+    // Port 0: 64-bit AXI4 Master -> KV260 ZynqMP S_AXI_HP0_FPD (Gekko CPU/L2)
+    // -------------------------------------------------------------------------
     output logic [3:0]  m_axi_awid,
     output logic [31:0] m_axi_awaddr,
     output logic [7:0]  m_axi_awlen,
@@ -105,7 +106,89 @@ module flipper_mi #(
     input  logic [63:0] m_axi_rdata,
     input  logic        m_axi_rlast,
     input  logic        m_axi_rvalid,
-    output logic        m_axi_rready
+    output logic        m_axi_rready,
+
+    // -------------------------------------------------------------------------
+    // Port 1: 64-bit AXI4 Master -> KV260 ZynqMP S_AXI_HP2_FPD (Flipper GX + VI)
+    // -------------------------------------------------------------------------
+    output logic [3:0]  m_axi_gx_awid,
+    output logic [31:0] m_axi_gx_awaddr,
+    output logic [7:0]  m_axi_gx_awlen,
+    output logic [2:0]  m_axi_gx_awsize,
+    output logic [1:0]  m_axi_gx_awburst,
+    output logic [3:0]  m_axi_gx_awcache,
+    output logic [2:0]  m_axi_gx_awprot,
+    output logic        m_axi_gx_awvalid,
+    input  logic        m_axi_gx_awready,
+
+    output logic [63:0] m_axi_gx_wdata,
+    output logic [7:0]  m_axi_gx_wstrb,
+    output logic        m_axi_gx_wlast,
+    output logic        m_axi_gx_wvalid,
+    input  logic        m_axi_gx_wready,
+
+    input  logic [3:0]  m_axi_gx_bid,
+    input  logic [1:0]  m_axi_gx_bresp,
+    input  logic        m_axi_gx_bvalid,
+    output logic        m_axi_gx_bready,
+
+    output logic [3:0]  m_axi_gx_arid,
+    output logic [31:0] m_axi_gx_araddr,
+    output logic [7:0]  m_axi_gx_arlen,
+    output logic [2:0]  m_axi_gx_arsize,
+    output logic [1:0]  m_axi_gx_arburst,
+    output logic [3:0]  m_axi_gx_arcache,
+    output logic [2:0]  m_axi_gx_arprot,
+    output logic        m_axi_gx_arvalid,
+    input  logic        m_axi_gx_arready,
+
+    input  logic [3:0]  m_axi_gx_rid,
+    input  logic [1:0]  m_axi_gx_rresp,
+    input  logic [63:0] m_axi_gx_rdata,
+    input  logic        m_axi_gx_rlast,
+    input  logic        m_axi_gx_rvalid,
+    output logic        m_axi_gx_rready,
+
+    // -------------------------------------------------------------------------
+    // Port 2: 64-bit AXI4 Master -> KV260 ZynqMP S_AXI_HP3_FPD (DSP/ARAM/AI/DI/MemCard)
+    // -------------------------------------------------------------------------
+    output logic [3:0]  m_axi_dma_awid,
+    output logic [31:0] m_axi_dma_awaddr,
+    output logic [7:0]  m_axi_dma_awlen,
+    output logic [2:0]  m_axi_dma_awsize,
+    output logic [1:0]  m_axi_dma_awburst,
+    output logic [3:0]  m_axi_dma_awcache,
+    output logic [2:0]  m_axi_dma_awprot,
+    output logic        m_axi_dma_awvalid,
+    input  logic        m_axi_dma_awready,
+
+    output logic [63:0] m_axi_dma_wdata,
+    output logic [7:0]  m_axi_dma_wstrb,
+    output logic        m_axi_dma_wlast,
+    output logic        m_axi_dma_wvalid,
+    input  logic        m_axi_dma_wready,
+
+    input  logic [3:0]  m_axi_dma_bid,
+    input  logic [1:0]  m_axi_dma_bresp,
+    input  logic        m_axi_dma_bvalid,
+    output logic        m_axi_dma_bready,
+
+    output logic [3:0]  m_axi_dma_arid,
+    output logic [31:0] m_axi_dma_araddr,
+    output logic [7:0]  m_axi_dma_arlen,
+    output logic [2:0]  m_axi_dma_arsize,
+    output logic [1:0]  m_axi_dma_arburst,
+    output logic [3:0]  m_axi_dma_arcache,
+    output logic [2:0]  m_axi_dma_arprot,
+    output logic        m_axi_dma_arvalid,
+    input  logic        m_axi_dma_arready,
+
+    input  logic [3:0]  m_axi_dma_rid,
+    input  logic [1:0]  m_axi_dma_rresp,
+    input  logic [63:0] m_axi_dma_rdata,
+    input  logic        m_axi_dma_rlast,
+    input  logic        m_axi_dma_rvalid,
+    output logic        m_axi_dma_rready
 );
 
     // -------------------------------------------------------------------------
@@ -164,23 +247,33 @@ module flipper_mi #(
         endcase
     end
 
-    // AXI4 Constant Signals
-    assign m_axi_awid    = 4'd0;
-    assign m_axi_awlen   = 8'd0;
-    assign m_axi_awsize  = 3'b011;
-    assign m_axi_awburst = 2'b01;
-    assign m_axi_awcache = 4'b0011;
-    assign m_axi_awprot  = 3'b000;
-    assign m_axi_wlast   = 1'b1;
-    assign m_axi_arid    = 4'd0;
-    assign m_axi_arlen   = 8'd0;
-    assign m_axi_arsize  = 3'b011;
-    assign m_axi_arburst = 2'b01;
-    assign m_axi_arcache = 4'b0011;
-    assign m_axi_arprot  = 3'b000;
+    // AXI4 Constant Signals across all 3 ports
+    assign m_axi_awid        = 4'd0;  assign m_axi_awlen        = 8'd0;
+    assign m_axi_awsize      = 3'b011; assign m_axi_awburst     = 2'b01;
+    assign m_axi_awcache     = 4'b0011; assign m_axi_awprot     = 3'b000;
+    assign m_axi_wlast       = 1'b1;
+    assign m_axi_arid        = 4'd0;  assign m_axi_arlen        = 8'd0;
+    assign m_axi_arsize      = 3'b011; assign m_axi_arburst     = 2'b01;
+    assign m_axi_arcache     = 4'b0011; assign m_axi_arprot     = 3'b000;
+
+    assign m_axi_gx_awid     = 4'd0;  assign m_axi_gx_awlen     = 8'd0;
+    assign m_axi_gx_awsize   = 3'b011; assign m_axi_gx_awburst  = 2'b01;
+    assign m_axi_gx_awcache  = 4'b0011; assign m_axi_gx_awprot  = 3'b000;
+    assign m_axi_gx_wlast    = 1'b1;
+    assign m_axi_gx_arid     = 4'd0;  assign m_axi_gx_arlen     = 8'd0;
+    assign m_axi_gx_arsize   = 3'b011; assign m_axi_gx_arburst  = 2'b01;
+    assign m_axi_gx_arcache  = 4'b0011; assign m_axi_gx_arprot  = 3'b000;
+
+    assign m_axi_dma_awid    = 4'd0;  assign m_axi_dma_awlen    = 8'd0;
+    assign m_axi_dma_awsize  = 3'b011; assign m_axi_dma_awburst = 2'b01;
+    assign m_axi_dma_awcache = 4'b0011; assign m_axi_dma_awprot = 3'b000;
+    assign m_axi_dma_wlast   = 1'b1;
+    assign m_axi_dma_arid    = 4'd0;  assign m_axi_dma_arlen    = 8'd0;
+    assign m_axi_dma_arsize  = 3'b011; assign m_axi_dma_arburst = 2'b01;
+    assign m_axi_dma_arcache = 4'b0011; assign m_axi_dma_arprot = 3'b000;
 
     // -------------------------------------------------------------------------
-    // Arbiter & Full Aligned + Unaligned Big-Endian <-> 64-bit AXI4 Engine
+    // Shared Helpers: Address Mapping & Big-Endian 128-bit Byte-Lane Packing
     // -------------------------------------------------------------------------
     typedef enum logic [2:0] {
         A_IDLE,
@@ -189,17 +282,6 @@ module flipper_mi #(
         A_AW_W,
         A_B
     } axi_st_t;
-
-    axi_st_t     ast;
-    logic [2:0]  cur_master; // 0=VI, 1=GX_COPY, 2=GX_RD, 3=DMA, 4=CPU
-    logic [24:0] cur_addr;
-    logic [2:0]  cur_size;
-    logic [31:0] cur_wdata;
-    logic        cur_we;
-    logic        cur_split;  // Unaligned cross-8-byte-boundary transfer!
-    logic        beat2;
-    logic [63:0] beat1_rdata;
-    logic        aw_done, w_done;
 
     function automatic logic [31:0] to_axi_addr(input logic [24:0] pa);
         logic [24:0] pa_safe;
@@ -210,7 +292,7 @@ module flipper_mi #(
     function automatic logic [31:0] to_axi_addr26(input logic [25:0] pa);
         if (pa[25]) begin
             if (pa[24])
-                to_axi_addr26 = MCARD_BASE_ADDR + {11'd0, pa[20:3], 3'b000}; // 2 MB EXI Slot A MemCard @ 0x4300_0000
+                to_axi_addr26 = MCARD_BASE_ADDR + {11'd0, pa[20:3], 3'b000}; // 2 MB MemCard @ 0x4300_0000
             else
                 to_axi_addr26 = ARAM_BASE_ADDR  + {8'd0,  pa[23:3], 3'b000}; // 16 MB ARAM @ 0x4200_0000
         end else begin
@@ -218,7 +300,6 @@ module flipper_mi #(
         end
     endfunction
 
-    // Generalized 128-bit big-endian byte-lane packer (handles ANY offset 0..7 + size 1/2/4!)
     function automatic logic [127:0] pack_be128(
         input logic [2:0]  off,
         input logic [2:0]  sz,
@@ -230,14 +311,14 @@ module flipper_mi #(
             case (sz)
                 3'd1: d[off*8 +: 8] = val[7:0];
                 3'd2: begin
-                    d[{1'b0, off}*8 +: 8]            = val[15:8];
-                    d[({1'b0, off} + 4'd1)*8 +: 8]   = val[7:0];
+                    d[off*8 +: 8]                   = val[15:8];
+                    d[({1'b0, off} + 4'd1)*8 +: 8]  = val[7:0];
                 end
                 default: begin
-                    d[{1'b0, off}*8 +: 8]            = val[31:24];
-                    d[({1'b0, off} + 4'd1)*8 +: 8]   = val[23:16];
-                    d[({1'b0, off} + 4'd2)*8 +: 8]   = val[15:8];
-                    d[({1'b0, off} + 4'd3)*8 +: 8]   = val[7:0];
+                    d[off*8 +: 8]                   = val[31:24];
+                    d[({1'b0, off} + 4'd1)*8 +: 8]  = val[23:16];
+                    d[({1'b0, off} + 4'd2)*8 +: 8]  = val[15:8];
+                    d[({1'b0, off} + 4'd3)*8 +: 8]  = val[7:0];
                 end
             endcase
             pack_be128 = d;
@@ -272,223 +353,451 @@ module flipper_mi #(
         endcase
     endfunction
 
-    logic [127:0] w128_tmp;
-    logic [15:0]  s16_tmp;
-    logic [31:0]  rd_final;
+    // =========================================================================
+    // PORT 0 (HP0): Dedicated Gekko CPU / L2 Cache AXI4 Engine (Zero Contention)
+    // =========================================================================
+    axi_st_t     cpu_st;
+    logic [24:0] cpu_lat_addr;
+    logic [2:0]  cpu_lat_size;
+    logic [31:0] cpu_lat_wdata;
+    logic        cpu_lat_split, cpu_beat2;
+    logic [63:0] cpu_beat1_rdata;
+    logic        cpu_aw_done, cpu_w_done;
+    logic [127:0] cpu_w128;
+    logic [15:0]  cpu_s16;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ast            <= A_IDLE;
-            cur_master     <= 3'd0;
-            cur_addr       <= 25'd0;
-            cur_size       <= 3'd4;
-            cur_wdata      <= 32'd0;
-            cur_we         <= 1'b0;
-            cur_split      <= 1'b0;
-            beat2          <= 1'b0;
-            beat1_rdata    <= 64'd0;
-            aw_done        <= 1'b0;
-            w_done         <= 1'b0;
-            m_axi_awaddr   <= 32'd0;
-            m_axi_awvalid  <= 1'b0;
-            m_axi_wdata    <= 64'd0;
-            m_axi_wstrb    <= 8'd0;
-            m_axi_wvalid   <= 1'b0;
-            m_axi_bready   <= 1'b0;
-            m_axi_araddr   <= 32'd0;
-            m_axi_arvalid  <= 1'b0;
-            m_axi_rready   <= 1'b0;
-            vi_ready       <= 1'b0; vi_rdata    <= 32'd0;
-            gx_ready       <= 1'b0; gx_rdata    <= 32'd0;
-            gx_rd_ready    <= 1'b0; gx_rd_rdata <= 32'd0;
-            dma_ready      <= 1'b0; dma_rdata   <= 32'd0;
-            cpu_ready      <= 1'b0; cpu_rdata   <= 32'd0; cpu_rdata64 <= 64'd0;
-            l2_snoop_inval <= 1'b0; l2_snoop_addr <= 25'd0;
+            cpu_st          <= A_IDLE;
+            cpu_lat_addr    <= 25'd0;
+            cpu_lat_size    <= 3'd4;
+            cpu_lat_wdata   <= 32'd0;
+            cpu_lat_split   <= 1'b0;
+            cpu_beat2       <= 1'b0;
+            cpu_beat1_rdata <= 64'd0;
+            cpu_aw_done     <= 1'b0;
+            cpu_w_done      <= 1'b0;
+            m_axi_awaddr    <= 32'd0;
+            m_axi_awvalid   <= 1'b0;
+            m_axi_wdata     <= 64'd0;
+            m_axi_wstrb     <= 8'd0;
+            m_axi_wvalid    <= 1'b0;
+            m_axi_bready    <= 1'b0;
+            m_axi_araddr    <= 32'd0;
+            m_axi_arvalid   <= 1'b0;
+            m_axi_rready    <= 1'b0;
+            cpu_ready       <= 1'b0;
+            cpu_rdata       <= 32'd0;
+            cpu_rdata64     <= 64'd0;
         end else begin
-            vi_ready       <= 1'b0;
-            gx_ready       <= 1'b0;
-            gx_rd_ready    <= 1'b0;
-            dma_ready      <= 1'b0;
-            cpu_ready      <= 1'b0;
-            l2_snoop_inval <= 1'b0;
-
-            case (ast)
+            cpu_ready <= 1'b0;
+            case (cpu_st)
                 A_IDLE: begin
-                    beat2 <= 1'b0;
-                    if (vi_req && !vi_ready) begin
-                        cur_master    <= 3'd0;
-                        cur_addr      <= vi_addr;
-                        cur_size      <= 3'd4;
-                        cur_we        <= 1'b0;
-                        cur_split     <= ({1'b0, vi_addr[2:0]} + 4'd4) > 4'd8;
-                        m_axi_araddr  <= to_axi_addr(vi_addr);
-                        m_axi_arvalid <= 1'b1;
-                        ast           <= A_AR;
-                    end else if (gx_req && !gx_ready) begin
-                        cur_master <= 3'd1;
-                        cur_addr   <= gx_addr;
-                        cur_size   <= 3'd4;
-                        cur_wdata  <= gx_wdata;
-                        cur_we     <= gx_we;
-                        cur_split  <= ({1'b0, gx_addr[2:0]} + 4'd4) > 4'd8;
-                        if (gx_we) begin
-                            w128_tmp       = pack_be128(gx_addr[2:0], 3'd4, gx_wdata);
-                            s16_tmp        = pack_strb16(gx_addr[2:0], 3'd4);
-                            m_axi_awaddr  <= to_axi_addr(gx_addr);
-                            m_axi_awvalid <= 1'b1;
-                            m_axi_wdata   <= w128_tmp[63:0];
-                            m_axi_wstrb   <= s16_tmp[7:0];
-                            m_axi_wvalid  <= 1'b1;
-                            aw_done       <= 1'b0;
-                            w_done        <= 1'b0;
-                            l2_snoop_inval<= 1'b1;
-                            l2_snoop_addr <= gx_addr;
-                            ast           <= A_AW_W;
-                        end else begin
-                            m_axi_araddr  <= to_axi_addr(gx_addr);
-                            m_axi_arvalid <= 1'b1;
-                            ast           <= A_AR;
-                        end
-                    end else if (gx_rd_req && !gx_rd_ready) begin
-                        cur_master    <= 3'd2;
-                        cur_addr      <= gx_rd_addr;
-                        cur_size      <= gx_rd_size;
-                        cur_we        <= 1'b0;
-                        cur_split     <= ({1'b0, gx_rd_addr[2:0]} + {1'b0, gx_rd_size}) > 4'd8;
-                        m_axi_araddr  <= to_axi_addr(gx_rd_addr);
-                        m_axi_arvalid <= 1'b1;
-                        ast           <= A_AR;
-                    end else if (dma_req && !dma_ready) begin
-                        cur_master <= 3'd3;
-                        cur_addr   <= dma_addr[24:0];
-                        cur_size   <= 3'd4;
-                        cur_wdata  <= dma_wdata;
-                        cur_we     <= dma_we;
-                        cur_split  <= ({1'b0, dma_addr[2:0]} + 4'd4) > 4'd8;
-                        if (dma_we) begin
-                            w128_tmp       = pack_be128(dma_addr[2:0], 3'd4, dma_wdata);
-                            s16_tmp        = pack_strb16(dma_addr[2:0], 3'd4);
-                            m_axi_awaddr  <= to_axi_addr26(dma_addr);
-                            m_axi_awvalid <= 1'b1;
-                            m_axi_wdata   <= w128_tmp[63:0];
-                            m_axi_wstrb   <= s16_tmp[7:0];
-                            m_axi_wvalid  <= 1'b1;
-                            aw_done       <= 1'b0;
-                            w_done        <= 1'b0;
-                            l2_snoop_inval<= !dma_addr[25];
-                            l2_snoop_addr <= dma_addr[24:0];
-                            ast           <= A_AW_W;
-                        end else begin
-                            m_axi_araddr  <= to_axi_addr26(dma_addr);
-                            m_axi_arvalid <= 1'b1;
-                            ast           <= A_AR;
-                        end
-                    end else if (cpu_req && !cpu_ready) begin
-                        cur_master <= 3'd4;
-                        cur_addr   <= cpu_addr;
-                        cur_size   <= cpu_size;
-                        cur_wdata  <= cpu_wdata;
-                        cur_we     <= cpu_we;
-                        cur_split  <= ({1'b0, cpu_addr[2:0]} + {1'b0, cpu_size}) > 4'd8;
+                    cpu_beat2 <= 1'b0;
+                    if (cpu_req && !cpu_ready) begin
+                        cpu_lat_addr  <= cpu_addr;
+                        cpu_lat_size  <= cpu_size;
+                        cpu_lat_wdata <= cpu_wdata;
+                        cpu_lat_split <= ({1'b0, cpu_addr[2:0]} + {1'b0, cpu_size}) > 4'd8;
                         if (cpu_we) begin
-                            w128_tmp       = pack_be128(cpu_addr[2:0], cpu_size, cpu_wdata);
-                            s16_tmp        = pack_strb16(cpu_addr[2:0], cpu_size);
+                            cpu_w128       = pack_be128(cpu_addr[2:0], cpu_size, cpu_wdata);
+                            cpu_s16        = pack_strb16(cpu_addr[2:0], cpu_size);
                             m_axi_awaddr  <= to_axi_addr(cpu_addr);
                             m_axi_awvalid <= 1'b1;
-                            m_axi_wdata   <= w128_tmp[63:0];
-                            m_axi_wstrb   <= s16_tmp[7:0];
+                            m_axi_wdata   <= cpu_w128[63:0];
+                            m_axi_wstrb   <= cpu_s16[7:0];
                             m_axi_wvalid  <= 1'b1;
-                            aw_done       <= 1'b0;
-                            w_done        <= 1'b0;
-                            ast           <= A_AW_W;
+                            cpu_aw_done   <= 1'b0;
+                            cpu_w_done    <= 1'b0;
+                            cpu_st        <= A_AW_W;
                         end else begin
                             m_axi_araddr  <= to_axi_addr(cpu_addr);
                             m_axi_arvalid <= 1'b1;
-                            ast           <= A_AR;
+                            cpu_st        <= A_AR;
                         end
                     end
                 end
-
                 A_AR: begin
                     if (m_axi_arready) begin
                         m_axi_arvalid <= 1'b0;
                         m_axi_rready  <= 1'b1;
-                        ast           <= A_R;
+                        cpu_st        <= A_R;
                     end
                 end
-
                 A_R: begin
                     if (m_axi_rvalid) begin
                         m_axi_rready <= 1'b0;
-                        if (cur_split && !beat2) begin
-                            beat1_rdata   <= m_axi_rdata;
-                            beat2         <= 1'b1;
-                            m_axi_araddr  <= to_axi_addr(cur_addr + 25'd8);
-                            m_axi_arvalid <= 1'b1;
-                            ast           <= A_AR;
+                        if (cpu_lat_split && !cpu_beat2) begin
+                            cpu_beat1_rdata <= m_axi_rdata;
+                            cpu_beat2       <= 1'b1;
+                            m_axi_araddr    <= to_axi_addr(cpu_lat_addr + 25'd8);
+                            m_axi_arvalid   <= 1'b1;
+                            cpu_st          <= A_AR;
                         end else begin
-                            rd_final = unpack_be128(
-                                cur_addr[2:0], cur_size,
-                                beat2 ? {m_axi_rdata, beat1_rdata} : {64'd0, m_axi_rdata}
+                            cpu_ready   <= 1'b1;
+                            cpu_rdata   <= unpack_be128(
+                                cpu_lat_addr[2:0], cpu_lat_size,
+                                cpu_beat2 ? {m_axi_rdata, cpu_beat1_rdata} : {64'd0, m_axi_rdata}
                             );
-                            case (cur_master)
-                                3'd0: begin vi_ready    <= 1'b1; vi_rdata    <= rd_final; end
-                                3'd1: begin gx_ready    <= 1'b1; gx_rdata    <= rd_final; end
-                                3'd2: begin gx_rd_ready <= 1'b1; gx_rd_rdata <= rd_final; end
-                                3'd3: begin dma_ready   <= 1'b1; dma_rdata   <= rd_final; end
-                                3'd4: begin cpu_ready   <= 1'b1; cpu_rdata   <= rd_final; cpu_rdata64 <= m_axi_rdata; end
-                                default: ;
-                            endcase
-                            ast <= A_IDLE;
+                            cpu_rdata64 <= m_axi_rdata;
+                            cpu_st      <= A_IDLE;
                         end
                     end
                 end
-
                 A_AW_W: begin
-                    if (m_axi_awvalid && m_axi_awready) begin
-                        m_axi_awvalid <= 1'b0;
-                        aw_done       <= 1'b1;
-                    end
-                    if (m_axi_wvalid && m_axi_wready) begin
-                        m_axi_wvalid <= 1'b0;
-                        w_done       <= 1'b1;
-                    end
-                    if ((aw_done || (m_axi_awvalid && m_axi_awready)) &&
-                        (w_done  || (m_axi_wvalid  && m_axi_wready))) begin
+                    if (m_axi_awvalid && m_axi_awready) begin m_axi_awvalid <= 1'b0; cpu_aw_done <= 1'b1; end
+                    if (m_axi_wvalid  && m_axi_wready)  begin m_axi_wvalid  <= 1'b0; cpu_w_done  <= 1'b1; end
+                    if ((cpu_aw_done || (m_axi_awvalid && m_axi_awready)) &&
+                        (cpu_w_done  || (m_axi_wvalid  && m_axi_wready))) begin
                         m_axi_bready <= 1'b1;
-                        ast          <= A_B;
+                        cpu_st       <= A_B;
                     end
                 end
-
                 A_B: begin
                     if (m_axi_bvalid) begin
                         m_axi_bready <= 1'b0;
-                        if (cur_split && !beat2) begin
-                            beat2         <= 1'b1;
-                            w128_tmp       = pack_be128(cur_addr[2:0], cur_size, cur_wdata);
-                            s16_tmp        = pack_strb16(cur_addr[2:0], cur_size);
-                            m_axi_awaddr  <= to_axi_addr(cur_addr + 25'd8);
-                            m_axi_awvalid <= 1'b1;
-                            m_axi_wdata   <= w128_tmp[127:64];
-                            m_axi_wstrb   <= s16_tmp[15:8];
-                            m_axi_wvalid  <= 1'b1;
-                            aw_done       <= 1'b0;
-                            w_done        <= 1'b0;
-                            ast           <= A_AW_W;
+                        if (cpu_lat_split && !cpu_beat2) begin
+                            cpu_beat2      <= 1'b1;
+                            cpu_w128        = pack_be128(cpu_lat_addr[2:0], cpu_lat_size, cpu_lat_wdata);
+                            cpu_s16         = pack_strb16(cpu_lat_addr[2:0], cpu_lat_size);
+                            m_axi_awaddr   <= to_axi_addr(cpu_lat_addr + 25'd8);
+                            m_axi_awvalid  <= 1'b1;
+                            m_axi_wdata    <= cpu_w128[127:64];
+                            m_axi_wstrb    <= cpu_s16[15:8];
+                            m_axi_wvalid   <= 1'b1;
+                            cpu_aw_done    <= 1'b0;
+                            cpu_w_done     <= 1'b0;
+                            cpu_st         <= A_AW_W;
                         end else begin
-                            case (cur_master)
-                                3'd1: gx_ready  <= 1'b1;
-                                3'd3: dma_ready <= 1'b1;
-                                3'd4: cpu_ready <= 1'b1;
-                                default: ;
-                            endcase
-                            ast <= A_IDLE;
+                            cpu_ready <= 1'b1;
+                            cpu_st    <= A_IDLE;
                         end
                     end
                 end
-
-                default: ast <= A_IDLE;
+                default: cpu_st <= A_IDLE;
             endcase
+        end
+    end
+
+    // =========================================================================
+    // PORT 1 (HP2): Dedicated Flipper GX (EFB Copy + CP/Vtx/Tex) + VI Engine
+    // =========================================================================
+    axi_st_t     gx_st;
+    logic [1:0]  gx_master; // 0=VI, 1=GX_COPY, 2=GX_RD
+    logic [24:0] gx_lat_addr;
+    logic [2:0]  gx_lat_size;
+    logic [31:0] gx_lat_wdata;
+    logic        gx_lat_split, gx_beat2;
+    logic [63:0] gx_beat1_rdata;
+    logic        gx_aw_done, gx_w_done;
+    logic [127:0] gx_w128;
+    logic [15:0]  gx_s16;
+    logic [31:0]  gx_rd_final;
+    logic         gx_snoop_pulse;
+    logic [24:0]  gx_snoop_addr_r;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            gx_st           <= A_IDLE;
+            gx_master       <= 2'd0;
+            gx_lat_addr     <= 25'd0;
+            gx_lat_size     <= 3'd4;
+            gx_lat_wdata    <= 32'd0;
+            gx_lat_split    <= 1'b0;
+            gx_beat2        <= 1'b0;
+            gx_beat1_rdata  <= 64'd0;
+            gx_aw_done      <= 1'b0;
+            gx_w_done       <= 1'b0;
+            m_axi_gx_awaddr <= 32'd0;
+            m_axi_gx_awvalid<= 1'b0;
+            m_axi_gx_wdata  <= 64'd0;
+            m_axi_gx_wstrb  <= 8'd0;
+            m_axi_gx_wvalid <= 1'b0;
+            m_axi_gx_bready <= 1'b0;
+            m_axi_gx_araddr <= 32'd0;
+            m_axi_gx_arvalid<= 1'b0;
+            m_axi_gx_rready <= 1'b0;
+            vi_ready        <= 1'b0; vi_rdata    <= 32'd0;
+            gx_ready        <= 1'b0; gx_rdata    <= 32'd0;
+            gx_rd_ready     <= 1'b0; gx_rd_rdata <= 32'd0;
+            gx_snoop_pulse  <= 1'b0; gx_snoop_addr_r <= 25'd0;
+        end else begin
+            vi_ready       <= 1'b0;
+            gx_ready       <= 1'b0;
+            gx_rd_ready    <= 1'b0;
+            gx_snoop_pulse <= 1'b0;
+
+            case (gx_st)
+                A_IDLE: begin
+                    gx_beat2 <= 1'b0;
+                    if (vi_req && !vi_ready) begin
+                        gx_master       <= 2'd0;
+                        gx_lat_addr     <= vi_addr;
+                        gx_lat_size     <= 3'd4;
+                        gx_lat_split    <= ({1'b0, vi_addr[2:0]} + 4'd4) > 4'd8;
+                        m_axi_gx_araddr <= to_axi_addr(vi_addr);
+                        m_axi_gx_arvalid<= 1'b1;
+                        gx_st           <= A_AR;
+                    end else if (gx_req && !gx_ready) begin
+                        gx_master       <= 2'd1;
+                        gx_lat_addr     <= gx_addr;
+                        gx_lat_size     <= 3'd4;
+                        gx_lat_wdata    <= gx_wdata;
+                        gx_lat_split    <= ({1'b0, gx_addr[2:0]} + 4'd4) > 4'd8;
+                        if (gx_we) begin
+                            gx_w128          = pack_be128(gx_addr[2:0], 3'd4, gx_wdata);
+                            gx_s16           = pack_strb16(gx_addr[2:0], 3'd4);
+                            m_axi_gx_awaddr <= to_axi_addr(gx_addr);
+                            m_axi_gx_awvalid<= 1'b1;
+                            m_axi_gx_wdata  <= gx_w128[63:0];
+                            m_axi_gx_wstrb  <= gx_s16[7:0];
+                            m_axi_gx_wvalid <= 1'b1;
+                            gx_aw_done      <= 1'b0;
+                            gx_w_done       <= 1'b0;
+                            gx_snoop_pulse  <= 1'b1;
+                            gx_snoop_addr_r <= gx_addr;
+                            gx_st           <= A_AW_W;
+                        end else begin
+                            m_axi_gx_araddr <= to_axi_addr(gx_addr);
+                            m_axi_gx_arvalid<= 1'b1;
+                            gx_st           <= A_AR;
+                        end
+                    end else if (gx_rd_req && !gx_rd_ready) begin
+                        gx_master       <= 2'd2;
+                        gx_lat_addr     <= gx_rd_addr;
+                        gx_lat_size     <= gx_rd_size;
+                        gx_lat_split    <= ({1'b0, gx_rd_addr[2:0]} + {1'b0, gx_rd_size}) > 4'd8;
+                        m_axi_gx_araddr <= to_axi_addr(gx_rd_addr);
+                        m_axi_gx_arvalid<= 1'b1;
+                        gx_st           <= A_AR;
+                    end
+                end
+                A_AR: begin
+                    if (m_axi_gx_arready) begin
+                        m_axi_gx_arvalid <= 1'b0;
+                        m_axi_gx_rready  <= 1'b1;
+                        gx_st            <= A_R;
+                    end
+                end
+                A_R: begin
+                    if (m_axi_gx_rvalid) begin
+                        m_axi_gx_rready <= 1'b0;
+                        if (gx_lat_split && !gx_beat2) begin
+                            gx_beat1_rdata  <= m_axi_gx_rdata;
+                            gx_beat2        <= 1'b1;
+                            m_axi_gx_araddr <= to_axi_addr(gx_lat_addr + 25'd8);
+                            m_axi_gx_arvalid<= 1'b1;
+                            gx_st           <= A_AR;
+                        end else begin
+                            gx_rd_final = unpack_be128(
+                                gx_lat_addr[2:0], gx_lat_size,
+                                gx_beat2 ? {m_axi_gx_rdata, gx_beat1_rdata} : {64'd0, m_axi_gx_rdata}
+                            );
+                            case (gx_master)
+                                2'd0: begin vi_ready    <= 1'b1; vi_rdata    <= gx_rd_final; end
+                                2'd1: begin gx_ready    <= 1'b1; gx_rdata    <= gx_rd_final; end
+                                2'd2: begin gx_rd_ready <= 1'b1; gx_rd_rdata <= gx_rd_final; end
+                                default: ;
+                            endcase
+                            gx_st <= A_IDLE;
+                        end
+                    end
+                end
+                A_AW_W: begin
+                    if (m_axi_gx_awvalid && m_axi_gx_awready) begin m_axi_gx_awvalid <= 1'b0; gx_aw_done <= 1'b1; end
+                    if (m_axi_gx_wvalid  && m_axi_gx_wready)  begin m_axi_gx_wvalid  <= 1'b0; gx_w_done  <= 1'b1; end
+                    if ((gx_aw_done || (m_axi_gx_awvalid && m_axi_gx_awready)) &&
+                        (gx_w_done  || (m_axi_gx_wvalid  && m_axi_gx_wready))) begin
+                        m_axi_gx_bready <= 1'b1;
+                        gx_st           <= A_B;
+                    end
+                end
+                A_B: begin
+                    if (m_axi_gx_bvalid) begin
+                        m_axi_gx_bready <= 1'b0;
+                        if (gx_lat_split && !gx_beat2) begin
+                            gx_beat2        <= 1'b1;
+                            gx_w128          = pack_be128(gx_lat_addr[2:0], gx_lat_size, gx_lat_wdata);
+                            gx_s16           = pack_strb16(gx_lat_addr[2:0], gx_lat_size);
+                            m_axi_gx_awaddr <= to_axi_addr(gx_lat_addr + 25'd8);
+                            m_axi_gx_awvalid<= 1'b1;
+                            m_axi_gx_wdata  <= gx_w128[127:64];
+                            m_axi_gx_wstrb  <= gx_s16[15:8];
+                            m_axi_gx_wvalid <= 1'b1;
+                            gx_aw_done      <= 1'b0;
+                            gx_w_done       <= 1'b0;
+                            gx_st           <= A_AW_W;
+                        end else begin
+                            gx_ready <= 1'b1;
+                            gx_st    <= A_IDLE;
+                        end
+                    end
+                end
+                default: gx_st <= A_IDLE;
+            endcase
+        end
+    end
+
+    // =========================================================================
+    // PORT 2 (HP3): Dedicated DSP / AI / ARAM-DMA / DI / EXI-MemCard Engine
+    // =========================================================================
+    axi_st_t     dma_st;
+    logic [25:0] dma_lat_addr;
+    logic [31:0] dma_lat_wdata;
+    logic        dma_lat_split, dma_beat2;
+    logic [63:0] dma_beat1_rdata;
+    logic        dma_aw_done, dma_w_done;
+    logic [127:0] dma_w128;
+    logic [15:0]  dma_s16;
+    logic         dma_snoop_pulse;
+    logic [24:0]  dma_snoop_addr_r;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dma_st           <= A_IDLE;
+            dma_lat_addr     <= 26'd0;
+            dma_lat_wdata    <= 32'd0;
+            dma_lat_split    <= 1'b0;
+            dma_beat2        <= 1'b0;
+            dma_beat1_rdata  <= 64'd0;
+            dma_aw_done      <= 1'b0;
+            dma_w_done       <= 1'b0;
+            m_axi_dma_awaddr <= 32'd0;
+            m_axi_dma_awvalid<= 1'b0;
+            m_axi_dma_wdata  <= 64'd0;
+            m_axi_dma_wstrb  <= 8'd0;
+            m_axi_dma_wvalid <= 1'b0;
+            m_axi_dma_bready <= 1'b0;
+            m_axi_dma_araddr <= 32'd0;
+            m_axi_dma_arvalid<= 1'b0;
+            m_axi_dma_rready <= 1'b0;
+            dma_ready        <= 1'b0;
+            dma_rdata        <= 32'd0;
+            dma_snoop_pulse  <= 1'b0;
+            dma_snoop_addr_r <= 25'd0;
+        end else begin
+            dma_ready       <= 1'b0;
+            dma_snoop_pulse <= 1'b0;
+
+            case (dma_st)
+                A_IDLE: begin
+                    dma_beat2 <= 1'b0;
+                    if (dma_req && !dma_ready) begin
+                        dma_lat_addr  <= dma_addr;
+                        dma_lat_wdata <= dma_wdata;
+                        dma_lat_split <= ({1'b0, dma_addr[2:0]} + 4'd4) > 4'd8;
+                        if (dma_we) begin
+                            dma_w128          = pack_be128(dma_addr[2:0], 3'd4, dma_wdata);
+                            dma_s16           = pack_strb16(dma_addr[2:0], 3'd4);
+                            m_axi_dma_awaddr <= to_axi_addr26(dma_addr);
+                            m_axi_dma_awvalid<= 1'b1;
+                            m_axi_dma_wdata  <= dma_w128[63:0];
+                            m_axi_dma_wstrb  <= dma_s16[7:0];
+                            m_axi_dma_wvalid <= 1'b1;
+                            dma_aw_done      <= 1'b0;
+                            dma_w_done       <= 1'b0;
+                            dma_snoop_pulse  <= !dma_addr[25];
+                            dma_snoop_addr_r <= dma_addr[24:0];
+                            dma_st           <= A_AW_W;
+                        end else begin
+                            m_axi_dma_araddr <= to_axi_addr26(dma_addr);
+                            m_axi_dma_arvalid<= 1'b1;
+                            dma_st           <= A_AR;
+                        end
+                    end
+                end
+                A_AR: begin
+                    if (m_axi_dma_arready) begin
+                        m_axi_dma_arvalid <= 1'b0;
+                        m_axi_dma_rready  <= 1'b1;
+                        dma_st            <= A_R;
+                    end
+                end
+                A_R: begin
+                    if (m_axi_dma_rvalid) begin
+                        m_axi_dma_rready <= 1'b0;
+                        if (dma_lat_split && !dma_beat2) begin
+                            dma_beat1_rdata  <= m_axi_dma_rdata;
+                            dma_beat2        <= 1'b1;
+                            m_axi_dma_araddr <= to_axi_addr26(dma_lat_addr + 26'd8);
+                            m_axi_dma_arvalid<= 1'b1;
+                            dma_st           <= A_AR;
+                        end else begin
+                            dma_ready <= 1'b1;
+                            dma_rdata <= unpack_be128(
+                                dma_lat_addr[2:0], 3'd4,
+                                dma_beat2 ? {m_axi_dma_rdata, dma_beat1_rdata} : {64'd0, m_axi_dma_rdata}
+                            );
+                            dma_st <= A_IDLE;
+                        end
+                    end
+                end
+                A_AW_W: begin
+                    if (m_axi_dma_awvalid && m_axi_dma_awready) begin m_axi_dma_awvalid <= 1'b0; dma_aw_done <= 1'b1; end
+                    if (m_axi_dma_wvalid  && m_axi_dma_wready)  begin m_axi_dma_wvalid  <= 1'b0; dma_w_done  <= 1'b1; end
+                    if ((dma_aw_done || (m_axi_dma_awvalid && m_axi_dma_awready)) &&
+                        (dma_w_done  || (m_axi_dma_wvalid  && m_axi_dma_wready))) begin
+                        m_axi_dma_bready <= 1'b1;
+                        dma_st           <= A_B;
+                    end
+                end
+                A_B: begin
+                    if (m_axi_dma_bvalid) begin
+                        m_axi_dma_bready <= 1'b0;
+                        if (dma_lat_split && !dma_beat2) begin
+                            dma_beat2        <= 1'b1;
+                            dma_w128          = pack_be128(dma_lat_addr[2:0], 3'd4, dma_lat_wdata);
+                            dma_s16           = pack_strb16(dma_lat_addr[2:0], 3'd4);
+                            m_axi_dma_awaddr <= to_axi_addr26(dma_lat_addr + 26'd8);
+                            m_axi_dma_awvalid<= 1'b1;
+                            m_axi_dma_wdata  <= dma_w128[127:64];
+                            m_axi_dma_wstrb  <= dma_s16[15:8];
+                            m_axi_dma_wvalid <= 1'b1;
+                            dma_aw_done      <= 1'b0;
+                            dma_w_done       <= 1'b0;
+                            dma_st           <= A_AW_W;
+                        end else begin
+                            dma_ready <= 1'b1;
+                            dma_st    <= A_IDLE;
+                        end
+                    end
+                end
+                default: dma_st <= A_IDLE;
+            endcase
+        end
+    end
+
+    // =========================================================================
+    // Combined L2 Cache Snoop Arbiter (1-entry buffer so simultaneous GX+DMA
+    // MEM1 writes NEVER drop an L2 snoop invalidation)
+    // =========================================================================
+    logic        snoop_pend;
+    logic [24:0] snoop_pend_addr;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            l2_snoop_inval  <= 1'b0;
+            l2_snoop_addr   <= 25'd0;
+            snoop_pend      <= 1'b0;
+            snoop_pend_addr <= 25'd0;
+        end else begin
+            l2_snoop_inval <= 1'b0;
+            if (gx_snoop_pulse && dma_snoop_pulse) begin
+                l2_snoop_inval  <= 1'b1;
+                l2_snoop_addr   <= gx_snoop_addr_r;
+                snoop_pend      <= 1'b1;
+                snoop_pend_addr <= dma_snoop_addr_r;
+            end else if (gx_snoop_pulse) begin
+                l2_snoop_inval <= 1'b1;
+                l2_snoop_addr  <= gx_snoop_addr_r;
+            end else if (dma_snoop_pulse) begin
+                l2_snoop_inval <= 1'b1;
+                l2_snoop_addr  <= dma_snoop_addr_r;
+            end else if (snoop_pend) begin
+                l2_snoop_inval <= 1'b1;
+                l2_snoop_addr  <= snoop_pend_addr;
+                snoop_pend     <= 1'b0;
+            end
         end
     end
 

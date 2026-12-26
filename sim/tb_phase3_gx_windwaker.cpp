@@ -16,10 +16,12 @@ static constexpr uint32_t MEM1_SIZE     = 24u * 1024u * 1024u;
 
 struct AxiMem {
     std::vector<uint8_t> mem;
-    bool ar_pend = false, aw_pend = false, w_pend = false, b_pend = false;
-    uint32_t ar_addr = 0, aw_addr = 0;
-    uint64_t w_data = 0;
-    uint8_t  w_strb = 0;
+    struct Port {
+        bool ar_pend = false, aw_pend = false, w_pend = false, b_pend = false;
+        uint32_t ar_addr = 0, aw_addr = 0;
+        uint64_t w_data = 0;
+        uint8_t  w_strb = 0;
+    } p_cpu, p_gx, p_dma;
 
     AxiMem() : mem(MEM1_SIZE, 0) {}
 
@@ -37,52 +39,43 @@ struct AxiMem {
                (uint32_t(mem[off+2]) << 8) | uint32_t(mem[off+3]);
     }
 
-    void tick(Vgamecube_top* dut) {
-        dut->m_axi_arready = !ar_pend;
-        if (dut->m_axi_arvalid && dut->m_axi_arready) {
-            ar_pend = true;
-            ar_addr = dut->m_axi_araddr;
-        }
-        if (ar_pend) {
+    void tick_one(Port& p,
+        uint8_t& arready, uint8_t arvalid, uint32_t araddr, uint8_t& rvalid, uint64_t& rdata, uint8_t& rresp, uint8_t& rlast, uint8_t rready,
+        uint8_t& awready, uint8_t awvalid, uint32_t awaddr, uint8_t& wready, uint8_t wvalid, uint64_t wdata, uint8_t wstrb,
+        uint8_t& bvalid, uint8_t& bresp, uint8_t bready) {
+        arready = !p.ar_pend;
+        if (arvalid && arready) { p.ar_pend = true; p.ar_addr = araddr; }
+        if (p.ar_pend) {
             uint64_t d = 0;
-            uint32_t off = (ar_addr - DDR_MEM1_BASE) & ~7u;
-            if (ar_addr >= DDR_MEM1_BASE && off + 8 <= MEM1_SIZE) {
+            uint32_t off = (p.ar_addr - DDR_MEM1_BASE) & ~7u;
+            if (p.ar_addr >= DDR_MEM1_BASE && off + 8 <= MEM1_SIZE)
                 for (int i = 0; i < 8; ++i) d |= (uint64_t(mem[off + i]) << (i * 8));
-            }
-            dut->m_axi_rvalid = 1;
-            dut->m_axi_rdata  = d;
-            dut->m_axi_rresp  = 0;
-            dut->m_axi_rlast  = 1;
-            if (dut->m_axi_rready) ar_pend = false;
-        } else {
-            dut->m_axi_rvalid = 0;
+            rvalid = 1; rdata = d; rresp = 0; rlast = 1;
+            if (rready) p.ar_pend = false;
+        } else { rvalid = 0; }
+        awready = !p.aw_pend;
+        if (awvalid && awready) { p.aw_pend = true; p.aw_addr = awaddr; }
+        wready = !p.w_pend;
+        if (wvalid && wready) { p.w_pend = true; p.w_data = wdata; p.w_strb = wstrb; }
+        if (p.aw_pend && p.w_pend && !p.b_pend) {
+            uint32_t off = (p.aw_addr - DDR_MEM1_BASE) & ~7u;
+            if (p.aw_addr >= DDR_MEM1_BASE && off + 8 <= MEM1_SIZE)
+                for (int i = 0; i < 8; ++i) if (p.w_strb & (1u << i)) mem[off + i] = uint8_t((p.w_data >> (i * 8)) & 0xFFu);
+            p.aw_pend = false; p.w_pend = false; p.b_pend = true;
         }
-
-        dut->m_axi_awready = !aw_pend;
-        if (dut->m_axi_awvalid && dut->m_axi_awready) {
-            aw_pend = true;
-            aw_addr = dut->m_axi_awaddr;
-        }
-        dut->m_axi_wready = !w_pend;
-        if (dut->m_axi_wvalid && dut->m_axi_wready) {
-            w_pend = true;
-            w_data = dut->m_axi_wdata;
-            w_strb = dut->m_axi_wstrb;
-        }
-        if (aw_pend && w_pend && !b_pend) {
-            uint32_t off = (aw_addr - DDR_MEM1_BASE) & ~7u;
-            if (aw_addr >= DDR_MEM1_BASE && off + 8 <= MEM1_SIZE) {
-                for (int i = 0; i < 8; ++i) {
-                    if (w_strb & (1u << i)) mem[off + i] = uint8_t((w_data >> (i * 8)) & 0xFFu);
-                }
-            }
-            aw_pend = false;
-            w_pend  = false;
-            b_pend  = true;
-        }
-        dut->m_axi_bvalid = b_pend ? 1 : 0;
-        dut->m_axi_bresp  = 0;
-        if (b_pend && dut->m_axi_bready) b_pend = false;
+        bvalid = p.b_pend ? 1 : 0; bresp = 0;
+        if (p.b_pend && bready) p.b_pend = false;
+    }
+    void tick(Vgamecube_top* dut) {
+        tick_one(p_cpu, dut->m_axi_arready, dut->m_axi_arvalid, dut->m_axi_araddr, dut->m_axi_rvalid, dut->m_axi_rdata, dut->m_axi_rresp, dut->m_axi_rlast, dut->m_axi_rready,
+                 dut->m_axi_awready, dut->m_axi_awvalid, dut->m_axi_awaddr, dut->m_axi_wready, dut->m_axi_wvalid, dut->m_axi_wdata, dut->m_axi_wstrb,
+                 dut->m_axi_bvalid, dut->m_axi_bresp, dut->m_axi_bready);
+        tick_one(p_gx,  dut->m_axi_gx_arready, dut->m_axi_gx_arvalid, dut->m_axi_gx_araddr, dut->m_axi_gx_rvalid, dut->m_axi_gx_rdata, dut->m_axi_gx_rresp, dut->m_axi_gx_rlast, dut->m_axi_gx_rready,
+                 dut->m_axi_gx_awready, dut->m_axi_gx_awvalid, dut->m_axi_gx_awaddr, dut->m_axi_gx_wready, dut->m_axi_gx_wvalid, dut->m_axi_gx_wdata, dut->m_axi_gx_wstrb,
+                 dut->m_axi_gx_bvalid, dut->m_axi_gx_bresp, dut->m_axi_gx_bready);
+        tick_one(p_dma, dut->m_axi_dma_arready, dut->m_axi_dma_arvalid, dut->m_axi_dma_araddr, dut->m_axi_dma_rvalid, dut->m_axi_dma_rdata, dut->m_axi_dma_rresp, dut->m_axi_dma_rlast, dut->m_axi_dma_rready,
+                 dut->m_axi_dma_awready, dut->m_axi_dma_awvalid, dut->m_axi_dma_awaddr, dut->m_axi_dma_wready, dut->m_axi_dma_wvalid, dut->m_axi_dma_wdata, dut->m_axi_dma_wstrb,
+                 dut->m_axi_dma_bvalid, dut->m_axi_dma_bresp, dut->m_axi_dma_bready);
     }
 };
 

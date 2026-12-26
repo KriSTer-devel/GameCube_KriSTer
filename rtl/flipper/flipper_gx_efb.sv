@@ -765,7 +765,12 @@ module flipper_gx_efb
                 end
 
                 ST_TRI_SETUP: begin
-                    a2_tmp = (32'(vx1 - vx0) * 32'(vy2 - vy0)) - (32'(vy1 - vy0) * 32'(vx2 - vx0));
+                    begin
+                        (* use_dsp = "yes" *) logic signed [31:0] a2_dsp;
+                        a2_dsp = 32'((17'(vx1) - 17'(vx0)) * (17'(vy2) - 17'(vy0))) -
+                                 32'((17'(vy1) - 17'(vy0)) * (17'(vx2) - 17'(vx0)));
+                        a2_tmp = a2_dsp;
+                    end
                     area2 <= a2_tmp;
                     // Triangle-normalize FP32 inv_w0..2 -> Q1.15 q0..q2 ([1..65535], max >= 32768)
                     max_e = vinvw0[30:23];
@@ -810,22 +815,32 @@ module flipper_gx_efb
                             min_y <= by0[9:0]; max_y <= by1[9:0];
                             px    <= bx0[9:0]; py    <= by0[9:0];
 
-                            if (a2_tmp > 32'sd0) begin
-                                de0_dx <= 32'(vy1 - vy2); de0_dy <= 32'(vx2 - vx1);
-                                de1_dx <= 32'(vy2 - vy0); de1_dy <= 32'(vx0 - vx2);
-                                de2_dx <= 32'(vy0 - vy1); de2_dy <= 32'(vx1 - vx0);
-                                e0_t = (32'(vx2 - vx1) * 32'(by0 - vy1)) - (32'(vy2 - vy1) * 32'(bx0 - vx1));
-                                e1_t = (32'(vx0 - vx2) * 32'(by0 - vy2)) - (32'(vy0 - vy2) * 32'(bx0 - vx2));
-                                e2_t = (32'(vx1 - vx0) * 32'(by0 - vy0)) - (32'(vy1 - vy0) * 32'(bx0 - vx0));
-                                abs_area = a2_tmp;
-                            end else begin
-                                de0_dx <= 32'(vy2 - vy1); de0_dy <= 32'(vx1 - vx2);
-                                de1_dx <= 32'(vy0 - vy2); de1_dy <= 32'(vx2 - vx0);
-                                de2_dx <= 32'(vy1 - vy0); de2_dy <= 32'(vx0 - vx1);
-                                e0_t = -((32'(vx2 - vx1) * 32'(by0 - vy1)) - (32'(vy2 - vy1) * 32'(bx0 - vx1)));
-                                e1_t = -((32'(vx0 - vx2) * 32'(by0 - vy2)) - (32'(vy0 - vy2) * 32'(bx0 - vx2)));
-                                e2_t = -((32'(vx1 - vx0) * 32'(by0 - vy0)) - (32'(vy1 - vy0) * 32'(bx0 - vx0)));
-                                abs_area = -a2_tmp;
+                            begin
+                                (* use_dsp = "yes" *) logic signed [31:0] e0_raw, e1_raw, e2_raw;
+                                logic signed [16:0] d21x, d21y, d02x, d02y, d10x, d10y;
+                                logic signed [16:0] b1x, b1y, b2x, b2y, b0x, b0y;
+                                d21x = 17'(vx2) - 17'(vx1); d21y = 17'(vy2) - 17'(vy1);
+                                d02x = 17'(vx0) - 17'(vx2); d02y = 17'(vy0) - 17'(vy2);
+                                d10x = 17'(vx1) - 17'(vx0); d10y = 17'(vy1) - 17'(vy0);
+                                b1x  = 17'(bx0) - 17'(vx1); b1y  = 17'(by0) - 17'(vy1);
+                                b2x  = 17'(bx0) - 17'(vx2); b2y  = 17'(by0) - 17'(vy2);
+                                b0x  = 17'(bx0) - 17'(vx0); b0y  = 17'(by0) - 17'(vy0);
+                                e0_raw = 32'(d21x * b1y) - 32'(d21y * b1x);
+                                e1_raw = 32'(d02x * b2y) - 32'(d02y * b2x);
+                                e2_raw = 32'(d10x * b0y) - 32'(d10y * b0x);
+                                if (a2_tmp > 32'sd0) begin
+                                    de0_dx <= 32'(vy1 - vy2); de0_dy <= 32'(vx2 - vx1);
+                                    de1_dx <= 32'(vy2 - vy0); de1_dy <= 32'(vx0 - vx2);
+                                    de2_dx <= 32'(vy0 - vy1); de2_dy <= 32'(vx1 - vx0);
+                                    e0_t = e0_raw; e1_t = e1_raw; e2_t = e2_raw;
+                                    abs_area = a2_tmp;
+                                end else begin
+                                    de0_dx <= 32'(vy2 - vy1); de0_dy <= 32'(vx1 - vx2);
+                                    de1_dx <= 32'(vy0 - vy2); de1_dy <= 32'(vx2 - vx0);
+                                    de2_dx <= 32'(vy1 - vy0); de2_dy <= 32'(vx0 - vx1);
+                                    e0_t = -e0_raw; e1_t = -e1_raw; e2_t = -e2_raw;
+                                    abs_area = -a2_tmp;
+                                end
                             end
                             e0_row <= e0_t; e1_row <= e1_t; e2_row <= e2_t;
                             e0_cur <= e0_t; e1_cur <= e1_t; e2_cur <= e2_t;

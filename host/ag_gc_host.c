@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <errno.h>
@@ -62,6 +63,8 @@
 #define LPD_SLCR_AFI_PHYS  0xFF419000UL
 #define AFIFM2_PHYS        0xFD380000UL  /* S_AXI_HP0_FPD */
 #define AFIFM3_PHYS        0xFD390000UL  /* S_AXI_HP1_FPD (2-BRAM DP scaler) */
+#define AFIFM4_PHYS        0xFD3A0000UL  /* S_AXI_HP2_FPD (Flipper GX + VI) */
+#define AFIFM5_PHYS        0xFD3B0000UL  /* S_AXI_HP3_FPD (DSP/ARAM/AI/DI/MemCard) */
 #define AFIFM_RDCTRL       (0x00 / 4)
 #define AFIFM_WRCTRL       (0x14 / 4)
 
@@ -187,6 +190,61 @@ static ssize_t ddr_pread(int fd, uint8_t *dst, size_t len, off_t off) {
     return (ssize_t)done;
 }
 
+
+/* Phase 5: 16 MB A53 DVD ISO RAM Read-Ahead Pre-Buffer (64 x 256 KB slots) */
+#define ISO_CACHE_SLOTS   64U
+#define ISO_CACHE_BLK_SH  18U /* 256 KB */
+#define ISO_CACHE_BLK_SZ  (1U << ISO_CACHE_BLK_SH)
+typedef struct {
+    uint64_t tag;   /* block index, UINT64_MAX = invalid */
+    size_t   valid; /* valid bytes loaded */
+    uint8_t *buf;
+} iso_cache_slot_t;
+static iso_cache_slot_t g_iso_cache[ISO_CACHE_SLOTS];
+static uint64_t g_iso_hits = 0, g_iso_misses = 0;
+
+static void iso_cache_init(void) {
+    for (uint32_t i = 0; i < ISO_CACHE_SLOTS; i++) {
+        g_iso_cache[i].tag   = ~0ULL;
+        g_iso_cache[i].valid = 0;
+        g_iso_cache[i].buf   = (uint8_t *)malloc(ISO_CACHE_BLK_SZ);
+    }
+}
+static void iso_cache_free(void) {
+    for (uint32_t i = 0; i < ISO_CACHE_SLOTS; i++) {
+        free(g_iso_cache[i].buf);
+        g_iso_cache[i].buf = NULL;
+    }
+}
+static ssize_t ddr_pread_cached(int fd, uint8_t *dst, size_t n, uint64_t off) {
+    size_t done = 0;
+    while (done < n) {
+        uint64_t cur   = off + done;
+        uint64_t blk   = cur >> ISO_CACHE_BLK_SH;
+        uint32_t boff  = (uint32_t)(cur & (ISO_CACHE_BLK_SZ - 1U));
+        uint32_t slot  = (uint32_t)(blk & (ISO_CACHE_SLOTS - 1U));
+        iso_cache_slot_t *s = &g_iso_cache[slot];
+        if (!s->buf) {
+            ssize_t r = ddr_pread(fd, dst + done, n - done, (off_t)cur);
+            return (r > 0) ? (ssize_t)(done + (size_t)r) : (ssize_t)done;
+        }
+        if (s->tag != blk) {
+            ssize_t r = pread(fd, s->buf, ISO_CACHE_BLK_SZ, (off_t)(blk << ISO_CACHE_BLK_SH));
+            s->tag   = blk;
+            s->valid = (r > 0) ? (size_t)r : 0;
+            g_iso_misses++;
+        } else {
+            g_iso_hits++;
+        }
+        if (boff >= s->valid) break;
+        size_t avail = s->valid - boff;
+        size_t chunk = (n - done < avail) ? (n - done) : avail;
+        ddr_memcpy_to(dst + done, s->buf + boff, chunk);
+        done += chunk;
+    }
+    return (ssize_t)done;
+}
+
 static ssize_t ddr_pwrite(int fd, const uint8_t *src, size_t len, off_t off) {
     static uint8_t bounce[65536];
     size_t done = 0;
@@ -254,6 +312,26 @@ static int configure_ps_for_pl(int memfd) {
     printf("[ag_gc_host] AFIFM3 (HP1 64-bit): RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
            rd3, fm3[AFIFM_RDCTRL], wr3, fm3[AFIFM_WRCTRL]);
     munmap((void *)fm3, 0x1000);
+
+    volatile uint32_t *fm4 = map_page(memfd, AFIFM4_PHYS);
+    if (!fm4) return -1;
+    uint32_t rd4 = fm4[AFIFM_RDCTRL];
+    uint32_t wr4 = fm4[AFIFM_WRCTRL];
+    fm4[AFIFM_RDCTRL] = (rd4 & ~3u) | 1u; /* 64-bit S_AXI_HP2_FPD (GX + VI) */
+    fm4[AFIFM_WRCTRL] = (wr4 & ~3u) | 1u;
+    printf("[ag_gc_host] AFIFM4 (HP2 64-bit): RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
+           rd4, fm4[AFIFM_RDCTRL], wr4, fm4[AFIFM_WRCTRL]);
+    munmap((void *)fm4, 0x1000);
+
+    volatile uint32_t *fm5 = map_page(memfd, AFIFM5_PHYS);
+    if (!fm5) return -1;
+    uint32_t rd5 = fm5[AFIFM_RDCTRL];
+    uint32_t wr5 = fm5[AFIFM_WRCTRL];
+    fm5[AFIFM_RDCTRL] = (rd5 & ~3u) | 1u; /* 64-bit S_AXI_HP3_FPD (DSP/ARAM/AI/DI) */
+    fm5[AFIFM_WRCTRL] = (wr5 & ~3u) | 1u;
+    printf("[ag_gc_host] AFIFM5 (HP3 64-bit): RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
+           rd5, fm5[AFIFM_RDCTRL], wr5, fm5[AFIFM_WRCTRL]);
+    munmap((void *)fm5, 0x1000);
 
     usleep(10000);
     return 0;
@@ -662,8 +740,15 @@ int main(int argc, char **argv) {
     uint32_t pad_btns_raw = 0;
     uint32_t pad_hat_btns = 0;
     uint8_t  sx = 128, sy = 128, cx = 128, cy = 128, lt = 0, rt = 0;
+    iso_cache_init();
     uint64_t di_reads = 0;
     int ticks = 0;
+    struct timespec ts_start, ts_last;
+    clock_gettime(CLOCK_MONOTONIC, &ts_start);
+    ts_last = ts_start;
+    uint32_t frames0 = mmio[REG_STAT] >> 16;
+    uint32_t prev_frames_raw = frames0;
+    uint64_t frames_total = 0;
 
     while (g_run) {
         /* 1. Service PL flipper_di_dma ISO Read Request */
@@ -673,7 +758,7 @@ int main(int argc, char **argv) {
             uint32_t dst_pa   = mmio[REG_DI_MEM_ADDR] & 0x01FFFFFFU;
             uint32_t len      = mmio[REG_DI_LENGTH];
             if (len > 0 && dst_pa + len <= GC_MEM1_SIZE) {
-                ssize_t got = ddr_pread(media_fd, ddr + dst_pa, len, (off_t)disc_off);
+                ssize_t got = ddr_pread_cached(media_fd, ddr + dst_pa, len, disc_off);
                 if (got < 0) got = 0;
                 if ((uint32_t)got < len) ddr_memset(ddr + dst_pa + got, 0, len - (uint32_t)got);
             }
@@ -803,14 +888,26 @@ int main(int argc, char **argv) {
         }
 
         usleep(500);
-        if (++ticks % 2000 == 0) {
+        ticks++;
+        struct timespec ts_now;
+        clock_gettime(CLOCK_MONOTONIC, &ts_now);
+        double dt_last = (ts_now.tv_sec - ts_last.tv_sec) + (ts_now.tv_nsec - ts_last.tv_nsec) * 1e-9;
+        if (dt_last >= 1.0) {
+            double elapsed = (ts_now.tv_sec - ts_start.tv_sec) + (ts_now.tv_nsec - ts_start.tv_nsec) * 1e-9;
+            uint32_t cur_fr = mmio[REG_STAT] >> 16;
+            uint32_t df = (cur_fr - prev_frames_raw) & 0xFFFFU;
+            frames_total += df;
+            prev_frames_raw = cur_fr;
+            double fps = (elapsed > 0.01) ? ((double)frames_total / elapsed) : 0.0;
             uint32_t dim = mmio[REG_VI_DIM];
-            printf("[ag_gc_host] t=%ds PC=0x%08X insns=%u DSP_PC=0x%04X VI=%ux%u frames=%u crc=0x%08X DI_rds=%llu AXI_ERR=%u\n",
-                   ticks / 2000, mmio[REG_DBG_PC], mmio[REG_DBG_INSNS], mmio[REG_DBG_DSP_PC] & 0xFFFFU,
-                   dim >> 16, dim & 0xFFFFU, st >> 16, mmio[REG_VI_CRC],
-                   (unsigned long long)di_reads, (st >> 1) & 1U);
+            printf("[ag_gc_host] t=%.1fs PC=0x%08X insns=%u DSP_PC=0x%04X VI=%ux%u frames=%llu (%.2f fps) crc=0x%08X DI_rds=%llu (hit=%llu/%llu) AXI_ERR=%u\n",
+                   elapsed, mmio[REG_DBG_PC], mmio[REG_DBG_INSNS], mmio[REG_DBG_DSP_PC] & 0xFFFFU,
+                   dim >> 16, dim & 0xFFFFU, (unsigned long long)frames_total, fps, mmio[REG_VI_CRC],
+                   (unsigned long long)di_reads, (unsigned long long)g_iso_hits,
+                   (unsigned long long)(g_iso_hits + g_iso_misses), (st >> 1) & 1U);
             fflush(stdout);
-            if (run_secs > 0 && (ticks / 2000) >= run_secs) break;
+            ts_last = ts_now;
+            if (run_secs > 0 && elapsed >= (double)run_secs) break;
         }
     }
 
@@ -831,6 +928,7 @@ int main(int argc, char **argv) {
     }
     if (dp_state.active) dp_restore_fb(&dp_state);
 
+    iso_cache_free();
     if (js_fd >= 0) close(js_fd);
     munmap((void *)mmio, GC_MMIO_SIZE);
     munmap(ddr, GC_DDR_SIZE);

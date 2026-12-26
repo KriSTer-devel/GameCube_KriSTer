@@ -331,12 +331,12 @@ module gekko_fpu_ps (
     integer      i, k;
 
     // Shared FPR read wires & shared FP conversion/compare units (reclaims ~15K LUTs)
-    wire [63:0] ra_ps0_w = ra_ps0_w;
-    wire [63:0] rb_ps0_w = rb_ps0_w;
-    wire [63:0] rc_ps0_w = rc_ps0_w;
-    wire [31:0] ra_ps1_w = ra_ps1_w;
-    wire [31:0] rb_ps1_w = rb_ps1_w;
-    wire [31:0] rc_ps1_w = rc_ps1_w;
+    wire [63:0] ra_ps0_w = fpr_ps0[req_fra];
+    wire [63:0] rb_ps0_w = fpr_ps0[req_frb];
+    wire [63:0] rc_ps0_w = fpr_ps0[req_frc];
+    wire [31:0] ra_ps1_w = fpr_ps1[req_fra];
+    wire [31:0] rb_ps1_w = fpr_ps1[req_frb];
+    wire [31:0] rc_ps1_w = fpr_ps1[req_frc];
 
     wire [31:0] wr_f32_in = (fpr_wr_mode == 2'd0) ? fpr_wr_data[31:0] : fpr_wr_data[63:32];
     wire [63:0] wr_f64_w  = fp32_to_fp64(wr_f32_in);

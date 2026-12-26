@@ -19,10 +19,11 @@ static constexpr uint32_t MCARD_SIZE     = 2u * 1024u * 1024u;
 
 struct AxiMem {
     std::vector<uint8_t> mem, aram, mcard;
-    bool ar_p = false, aw_p = false, w_p = false, b_p = false;
-    uint32_t ar_addr = 0, aw_addr = 0;
-    uint64_t w_data = 0;
-    uint8_t  w_strb = 0;
+    struct Port {
+        bool ar_p = false, aw_p = false, w_p = false, b_p = false;
+        uint32_t ar_addr = 0, aw_addr = 0;
+        uint64_t w_data = 0; uint8_t w_strb = 0;
+    } p_cpu, p_gx, p_dma;
 
     AxiMem() : mem(MEM1_SIZE, 0), aram(ARAM_SIZE, 0), mcard(MCARD_SIZE, 0xFF) {}
 
@@ -69,29 +70,35 @@ struct AxiMem {
         for (int i = 0; i < 8; ++i) if (s & (1u << i)) mem[o + i] = (d >> (i * 8)) & 0xFFu;
     }
 
+    void step_one(Port& p,
+        uint8_t& arready, uint8_t arvalid, uint32_t araddr, uint8_t& rvalid, uint64_t& rdata, uint8_t& rlast, uint8_t& rresp, uint8_t rready,
+        uint8_t& awready, uint8_t awvalid, uint32_t awaddr, uint8_t& wready, uint8_t wvalid, uint64_t wdata, uint8_t wstrb,
+        uint8_t& bvalid, uint8_t& bresp, uint8_t bready) {
+        arready = !p.ar_p; awready = !p.aw_p; wready = !p.w_p;
+        if (arvalid && arready) { p.ar_p = true; p.ar_addr = araddr; }
+        if (p.ar_p) {
+            rvalid = 1; rdata = read64(p.ar_addr); rlast = 1; rresp = 0;
+            if (rready) p.ar_p = false;
+        } else { rvalid = 0; }
+        if (awvalid && awready) { p.aw_p = true; p.aw_addr = awaddr; }
+        if (wvalid  && wready)  { p.w_p  = true; p.w_data  = wdata; p.w_strb = wstrb; }
+        if (p.aw_p && p.w_p && !p.b_p) {
+            write64(p.aw_addr, p.w_data, p.w_strb);
+            p.aw_p = false; p.w_p = false; p.b_p = true;
+        }
+        bvalid = p.b_p ? 1 : 0; bresp = 0;
+        if (p.b_p && bready) p.b_p = false;
+    }
     void step(Vgamecube_top* top) {
-        top->m_axi_arready = !ar_p;
-        top->m_axi_awready = !aw_p;
-        top->m_axi_wready  = !w_p;
-        if (top->m_axi_arvalid && top->m_axi_arready) { ar_p = true; ar_addr = top->m_axi_araddr; }
-        if (ar_p) {
-            top->m_axi_rvalid = 1;
-            top->m_axi_rdata  = read64(ar_addr);
-            top->m_axi_rlast  = 1;
-            top->m_axi_rresp  = 0;
-            if (top->m_axi_rready) ar_p = false;
-        } else {
-            top->m_axi_rvalid = 0;
-        }
-        if (top->m_axi_awvalid && top->m_axi_awready) { aw_p = true; aw_addr = top->m_axi_awaddr; }
-        if (top->m_axi_wvalid  && top->m_axi_wready)  { w_p  = true; w_data = top->m_axi_wdata; w_strb = top->m_axi_wstrb; }
-        if (aw_p && w_p && !b_p) {
-            write64(aw_addr, w_data, w_strb);
-            aw_p = false; w_p = false; b_p = true;
-        }
-        top->m_axi_bvalid = b_p ? 1 : 0;
-        top->m_axi_bresp  = 0;
-        if (b_p && top->m_axi_bready) b_p = false;
+        step_one(p_cpu, top->m_axi_arready, top->m_axi_arvalid, top->m_axi_araddr, top->m_axi_rvalid, top->m_axi_rdata, top->m_axi_rlast, top->m_axi_rresp, top->m_axi_rready,
+                 top->m_axi_awready, top->m_axi_awvalid, top->m_axi_awaddr, top->m_axi_wready, top->m_axi_wvalid, top->m_axi_wdata, top->m_axi_wstrb,
+                 top->m_axi_bvalid, top->m_axi_bresp, top->m_axi_bready);
+        step_one(p_gx,  top->m_axi_gx_arready, top->m_axi_gx_arvalid, top->m_axi_gx_araddr, top->m_axi_gx_rvalid, top->m_axi_gx_rdata, top->m_axi_gx_rlast, top->m_axi_gx_rresp, top->m_axi_gx_rready,
+                 top->m_axi_gx_awready, top->m_axi_gx_awvalid, top->m_axi_gx_awaddr, top->m_axi_gx_wready, top->m_axi_gx_wvalid, top->m_axi_gx_wdata, top->m_axi_gx_wstrb,
+                 top->m_axi_gx_bvalid, top->m_axi_gx_bresp, top->m_axi_gx_bready);
+        step_one(p_dma, top->m_axi_dma_arready, top->m_axi_dma_arvalid, top->m_axi_dma_araddr, top->m_axi_dma_rvalid, top->m_axi_dma_rdata, top->m_axi_dma_rlast, top->m_axi_dma_rresp, top->m_axi_dma_rready,
+                 top->m_axi_dma_awready, top->m_axi_dma_awvalid, top->m_axi_dma_awaddr, top->m_axi_dma_wready, top->m_axi_dma_wvalid, top->m_axi_dma_wdata, top->m_axi_dma_wstrb,
+                 top->m_axi_dma_bvalid, top->m_axi_dma_bresp, top->m_axi_dma_bready);
     }
 };
 

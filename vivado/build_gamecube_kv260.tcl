@@ -48,8 +48,8 @@ set_property -dict [list \
   CONFIG.PSU__FPGA_PL0_ENABLE {1} CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ {100} \
   CONFIG.PSU__FPGA_PL1_ENABLE {1} CONFIG.PSU__CRL_APB__PL1_REF_CTRL__FREQMHZ {100} \
   CONFIG.PSU__USE__M_AXI_GP0 {0} CONFIG.PSU__USE__M_AXI_GP1 {0} CONFIG.PSU__USE__M_AXI_GP2 {1} \
-  CONFIG.PSU__USE__S_AXI_GP2 {1} CONFIG.PSU__USE__S_AXI_GP3 {1} CONFIG.PSU__USE__S_AXI_GP4 {0} CONFIG.PSU__USE__S_AXI_GP5 {0} \
-  CONFIG.PSU__SAXIGP2__DATA_WIDTH {64} CONFIG.PSU__SAXIGP3__DATA_WIDTH {64} \
+  CONFIG.PSU__USE__S_AXI_GP2 {1} CONFIG.PSU__USE__S_AXI_GP3 {1} CONFIG.PSU__USE__S_AXI_GP4 {1} CONFIG.PSU__USE__S_AXI_GP5 {1} \
+  CONFIG.PSU__SAXIGP2__DATA_WIDTH {64} CONFIG.PSU__SAXIGP3__DATA_WIDTH {64} CONFIG.PSU__SAXIGP4__DATA_WIDTH {64} CONFIG.PSU__SAXIGP5__DATA_WIDTH {64} \
   CONFIG.PSU__DISPLAYPORT__PERIPHERAL__ENABLE {1} CONFIG.PSU__USE__VIDEO {1} CONFIG.PSU__USE__AUDIO {1} \
 ] $ps
 
@@ -58,7 +58,7 @@ set rst_ps [create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* rst_ps_
 
 connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins rst_ps_100m/slowest_sync_clk]
 connect_bd_net [get_bd_pins zynq_ps/pl_resetn0] [get_bd_pins rst_ps_100m/ext_reset_in]
-connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins gc_0/pl_clk0] [get_bd_pins zynq_ps/maxihpm0_lpd_aclk] [get_bd_pins zynq_ps/saxihp0_fpd_aclk] [get_bd_pins zynq_ps/saxihp1_fpd_aclk]
+connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins gc_0/pl_clk0] [get_bd_pins zynq_ps/maxihpm0_lpd_aclk] [get_bd_pins zynq_ps/saxihp0_fpd_aclk] [get_bd_pins zynq_ps/saxihp1_fpd_aclk] [get_bd_pins zynq_ps/saxihp2_fpd_aclk] [get_bd_pins zynq_ps/saxihp3_fpd_aclk]
 connect_bd_net [get_bd_pins zynq_ps/pl_clk1] [get_bd_pins gc_0/pl_clk1]
 connect_bd_net [get_bd_pins zynq_ps/pl_resetn0] [get_bd_pins gc_0/pl_resetn]
 
@@ -94,6 +94,24 @@ connect_bd_net [get_bd_pins gc_0/clk_dp_out] [get_bd_pins sc_dp/aclk1]
 connect_bd_net [get_bd_pins rst_ps_100m/peripheral_aresetn] [get_bd_pins sc_dp/aresetn]
 connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_dp] [get_bd_intf_pins sc_dp/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins sc_dp/M00_AXI] [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
+
+# Dedicated HP2_FPD SmartConnect for Flipper GX + VI (81 MHz -> 100 MHz)
+set sc_gx [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:* sc_gx]
+set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}] $sc_gx
+connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins sc_gx/aclk]
+connect_bd_net [get_bd_pins gc_0/clk_gc_out] [get_bd_pins sc_gx/aclk1]
+connect_bd_net [get_bd_pins rst_ps_100m/peripheral_aresetn] [get_bd_pins sc_gx/aresetn]
+connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_gx] [get_bd_intf_pins sc_gx/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins sc_gx/M00_AXI] [get_bd_intf_pins zynq_ps/S_AXI_HP2_FPD]
+
+# Dedicated HP3_FPD SmartConnect for DSP/ARAM/AI/DI/MemCard (81 MHz -> 100 MHz)
+set sc_dma [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:* sc_dma]
+set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}] $sc_dma
+connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins sc_dma/aclk]
+connect_bd_net [get_bd_pins gc_0/clk_gc_out] [get_bd_pins sc_dma/aclk1]
+connect_bd_net [get_bd_pins rst_ps_100m/peripheral_aresetn] [get_bd_pins sc_dma/aresetn]
+connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_dma] [get_bd_intf_pins sc_dma/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins sc_dma/M00_AXI] [get_bd_intf_pins zynq_ps/S_AXI_HP3_FPD]
 
 assign_bd_address
 set ctrl_seg [get_bd_addr_segs -of_objects [get_bd_addr_spaces zynq_ps/Data] -filter {NAME =~ *gc_0*}]
