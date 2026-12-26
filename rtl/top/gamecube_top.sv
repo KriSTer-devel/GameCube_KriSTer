@@ -103,9 +103,11 @@ module gamecube_top
     // -------------------------------------------------------------------------
     // Internal Interconnect Wires
     // -------------------------------------------------------------------------
-    logic        cpu_bus_req, cpu_bus_we, cpu_bus_ready;
+    logic        cpu_bus_req, cpu_bus_we, cpu_bus_cached, cpu_bus_ready;
     logic [2:0]  cpu_bus_size;
     logic [31:0] cpu_bus_addr, cpu_bus_wdata, cpu_bus_rdata;
+    logic        cpu_inval_en;
+    logic [24:0] cpu_inval_addr;
 
     logic        wgp_wr_en, wgp_wr_ready, wgp_flush, wgp_burst32;
     logic [2:0]  wgp_wr_size;
@@ -132,8 +134,11 @@ module gamecube_top
         .bus_req      (cpu_bus_req),
         .bus_we       (cpu_bus_we),
         .bus_size     (cpu_bus_size),
-        .bus_addr     (cpu_bus_addr),
-        .bus_wdata    (cpu_bus_wdata),
+        .bus_addr         (cpu_bus_addr),
+        .bus_cached       (cpu_bus_cached),
+        .cache_inval_en   (cpu_inval_en),
+        .cache_inval_addr (cpu_inval_addr),
+        .bus_wdata        (cpu_bus_wdata),
         .bus_ready    (cpu_bus_ready),
         .bus_rdata    (cpu_bus_rdata),
         .wgp_wr_en    (wgp_wr_en),
@@ -299,9 +304,17 @@ module gamecube_top
     // -------------------------------------------------------------------------
     // Flipper MI + 64-bit AXI4 MEM1 Controller
     // -------------------------------------------------------------------------
-    wire        mi_cpu_req  = cpu_bus_req && !is_mmio_space;
-    logic       mi_cpu_ready;
-    logic [31:0] mi_cpu_rdata;
+    wire        l2_cpu_req = cpu_bus_req && !is_mmio_space;
+    logic       l2_cpu_ready;
+    logic [31:0] l2_cpu_rdata;
+
+    logic        mi_cpu_req, mi_cpu_we, mi_cpu_ready;
+    logic [2:0]  mi_cpu_size;
+    logic [24:0] mi_cpu_addr;
+    logic [31:0] mi_cpu_wdata, mi_cpu_rdata;
+    logic [63:0] mi_cpu_rdata64;
+    logic        l2_snoop_inval;
+    logic [24:0] l2_snoop_addr;
 
     logic        vi_dma_req, vi_dma_ready;
     logic [24:0] vi_dma_addr;
@@ -311,37 +324,91 @@ module gamecube_top
     logic [24:0] gx_dma_addr;
     logic [31:0] gx_dma_wdata, gx_dma_rdata;
 
-    assign cpu_bus_ready = is_mmio_space ? mmio_done_r  : mi_cpu_ready;
-    assign cpu_bus_rdata = is_mmio_space ? mmio_rdata_r : mi_cpu_rdata;
+    logic        gx_rd_req, gx_rd_ready;
+    logic [2:0]  gx_rd_size;
+    logic [24:0] gx_rd_addr;
+    logic [31:0] gx_rd_rdata;
+    assign gx_rd_req  = 1'b0;
+    assign gx_rd_size = 3'd4;
+    assign gx_rd_addr = 25'd0;
+
+    logic        sys_dma_req, sys_dma_we, sys_dma_ready;
+    logic [24:0] sys_dma_addr;
+    logic [31:0] sys_dma_wdata, sys_dma_rdata;
+    assign sys_dma_req   = 1'b0;
+    assign sys_dma_we    = 1'b0;
+    assign sys_dma_addr  = 25'd0;
+    assign sys_dma_wdata = 32'd0;
+
+    assign cpu_bus_ready = is_mmio_space ? mmio_done_r  : l2_cpu_ready;
+    assign cpu_bus_rdata = is_mmio_space ? mmio_rdata_r : l2_cpu_rdata;
+
+    // 8-URAM288 (256 KB) Write-Through Gekko L2 Cache (56 EFB + 8 L2 = 64/64 KV260 URAM288!)
+    gekko_l2_cache u_l2_cache (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .cpu_req    (l2_cpu_req),
+        .cpu_we     (cpu_bus_we),
+        .cpu_cached (cpu_bus_cached),
+        .cpu_size   (cpu_bus_size),
+        .cpu_addr   (cpu_bus_addr[24:0]),
+        .cpu_wdata  (cpu_bus_wdata),
+        .cpu_ready  (l2_cpu_ready),
+        .cpu_rdata  (l2_cpu_rdata),
+        .inval_en   (cpu_inval_en | l2_snoop_inval),
+        .inval_addr (l2_snoop_inval ? l2_snoop_addr : cpu_inval_addr),
+        .mi_req     (mi_cpu_req),
+        .mi_we      (mi_cpu_we),
+        .mi_size    (mi_cpu_size),
+        .mi_addr    (mi_cpu_addr),
+        .mi_wdata   (mi_cpu_wdata),
+        .mi_ready   (mi_cpu_ready),
+        .mi_rdata   (mi_cpu_rdata),
+        .mi_rdata64 (mi_cpu_rdata64)
+    );
 
     flipper_mi #(
         .DDR_BASE_ADDR (DDR_BASE_ADDR)
     ) u_mi (
-        .clk           (clk),
-        .rst_n         (rst_n),
-        .mmio_req      (sel_mi),
-        .mmio_we       (sub_we),
-        .mmio_off      (sub_off),
-        .mmio_wdata    (sub_wdata16),
-        .mmio_rdata    (mi_rdata),
-        .mi_irq        (irq_mi),
-        .vi_req        (vi_dma_req),
-        .vi_addr       (vi_dma_addr),
-        .vi_ready      (vi_dma_ready),
-        .vi_rdata      (vi_dma_rdata),
-        .gx_req        (gx_dma_req),
-        .gx_we         (gx_dma_we),
-        .gx_addr       (gx_dma_addr),
-        .gx_wdata      (gx_dma_wdata),
-        .gx_ready      (gx_dma_ready),
-        .gx_rdata      (gx_dma_rdata),
-        .cpu_req       (mi_cpu_req),
-        .cpu_we        (cpu_bus_we),
-        .cpu_size      (cpu_bus_size),
-        .cpu_addr      (cpu_bus_addr[24:0]),
-        .cpu_wdata     (cpu_bus_wdata),
-        .cpu_ready     (mi_cpu_ready),
-        .cpu_rdata     (mi_cpu_rdata),
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .mmio_req       (sel_mi),
+        .mmio_we        (sub_we),
+        .mmio_off       (sub_off),
+        .mmio_wdata     (sub_wdata16),
+        .mmio_rdata     (mi_rdata),
+        .mi_irq         (irq_mi),
+        .vi_req         (vi_dma_req),
+        .vi_addr        (vi_dma_addr),
+        .vi_ready       (vi_dma_ready),
+        .vi_rdata       (vi_dma_rdata),
+        .gx_req         (gx_dma_req),
+        .gx_we          (gx_dma_we),
+        .gx_addr        (gx_dma_addr),
+        .gx_wdata       (gx_dma_wdata),
+        .gx_ready       (gx_dma_ready),
+        .gx_rdata       (gx_dma_rdata),
+        .gx_rd_req      (gx_rd_req),
+        .gx_rd_size     (gx_rd_size),
+        .gx_rd_addr     (gx_rd_addr),
+        .gx_rd_ready    (gx_rd_ready),
+        .gx_rd_rdata    (gx_rd_rdata),
+        .dma_req        (sys_dma_req),
+        .dma_we         (sys_dma_we),
+        .dma_addr       (sys_dma_addr),
+        .dma_wdata      (sys_dma_wdata),
+        .dma_ready      (sys_dma_ready),
+        .dma_rdata      (sys_dma_rdata),
+        .cpu_req        (mi_cpu_req),
+        .cpu_we         (mi_cpu_we),
+        .cpu_size       (mi_cpu_size),
+        .cpu_addr       (mi_cpu_addr),
+        .cpu_wdata      (mi_cpu_wdata),
+        .cpu_ready      (mi_cpu_ready),
+        .cpu_rdata      (mi_cpu_rdata),
+        .cpu_rdata64    (mi_cpu_rdata64),
+        .l2_snoop_inval (l2_snoop_inval),
+        .l2_snoop_addr  (l2_snoop_addr),
         .m_axi_awid    (m_axi_awid),
         .m_axi_awaddr  (m_axi_awaddr),
         .m_axi_awlen   (m_axi_awlen),

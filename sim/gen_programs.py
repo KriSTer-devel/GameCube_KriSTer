@@ -322,6 +322,103 @@ def build_isa_test(out_dir: str):
     a.lwz(8, 0x80, 17)
     check(8, 0x12348080)
 
+    # 55-66: Sprint A Commercial Gekko Tests (FP64, fdiv, fctiwz+stfiwx, fsel, GQR S16+scale, lwarx/stwcx., lswi/stswi, unaligned, mtsr/mfsr)
+    a.load32(15, 0x80010300)
+    # 55-56: FP64 double precision: 10.0 / 4.0 = 2.5 (0x4004_0000_0000_0000), 2.5 * 3.0 + 1.25 = 8.75 (0x4021_8000_0000_0000)
+    a.load32(6, 0x40240000); a.stw(6, 0, 15); a.li(6, 0); a.stw(6, 4, 15)     # 10.0d
+    a.load32(6, 0x40100000); a.stw(6, 8, 15); a.li(6, 0); a.stw(6, 12, 15)    # 4.0d
+    a.load32(6, 0x40080000); a.stw(6, 16, 15); a.li(6, 0); a.stw(6, 20, 15)   # 3.0d
+    a.load32(6, 0x3FF40000); a.stw(6, 24, 15); a.li(6, 0); a.stw(6, 28, 15)   # 1.25d
+    a.lfd(14, 0, 15)
+    a.lfd(15, 8, 15)
+    a.fdiv(16, 14, 15)          # 10.0 / 4.0 = 2.5d
+    a.stfd(16, 32, 15)
+    a.lwz(8, 32, 15)
+    check(8, 0x40040000)
+    a.lfd(17, 16, 15)
+    a.lfd(18, 24, 15)
+    a.fmadd(19, 16, 17, 18)     # 2.5 * 3.0 + 1.25 = 8.75d -> fctiwz = 8!
+    a.stfd(19, 40, 15)
+    a.lwz(8, 40, 15)
+    check(8, 0x40218000)
+
+    # 57: fctiwz + stfiwx (exact C float->int cast sequence used by Dolphin SDK / libogc!)
+    a.fctiwz(20, 19)
+    a.li(7, 48)
+    a.stfiwx(20, 15, 7)
+    a.lwz(8, 48, 15)
+    check(8, 8)
+
+    # 58: fsel (if f16 >= 0 then f17 else f18 -> 3.0d)
+    a.fsel(21, 16, 17, 18)
+    a.stfd(21, 52, 15)
+    a.lwz(8, 52, 15)
+    check(8, 0x40080000)
+
+    # 59: frsqrte(4.0) ~= 0.5 (check top exponent+sign bits ~0x3FE0 or 0x3FDF)
+    a.frsqrte(22, 15)           # 1/sqrt(4.0) = 0.5
+    a.stfd(22, 60, 15)
+    a.lwz(8, 60, 15)
+    a.rlwinm(8, 8, 12, 20, 31)  # extract exponent [62:52] -> 1022 (0x3FE) or 1021 (0x3FD)
+    a.addi(8, 8, -0x3FD)
+    a.rlwinm(8, 8, 0, 31, 31)   # 0 or 1 -> compare <= 1 via mask
+    a.li(9, 1)
+    a.cmpl(0, 8, 9)
+    a.li(8, 1)
+    check(8, 1)
+
+    # 60-61: GQR1 Quantized psq_l / psq_st (S16 type=7, scale=2 -> divide by 4 on load, multiply by 4 on store!)
+    a.load32(6, (2 << 24) | (7 << 16) | (2 << 8) | 7)
+    a.mtspr(913, 6)             # GQR1 = LD(S16, scale=2), ST(S16, scale=2)
+    a.load32(6, 0x0014FFF8)     # S16 pair: (+20, -8) -> /4 => (+5.0f, -2.0f)
+    a.stw(6, 64, 15)
+    a.psq_l(23, 64, 15, w=0, i=1)
+    a.ps_add(24, 23, 23)        # (+10.0f, -4.0f)
+    a.psq_st(24, 68, 15, w=0, i=1) # *4 => (+40 = 0x0028, -16 = 0xFFF0)
+    a.lwz(8, 68, 15)
+    check(8, 0x0028FFF0)
+
+    # 62: lwarx + stwcx. atomic update
+    a.load32(6, 0x11112222)
+    a.stw(6, 72, 15)
+    a.li(7, 72)
+    a.lwarx(8, 15, 7)
+    a.addi(8, 8, 1)
+    a.stwcx_(8, 15, 7)
+    a.bne("lwarx_bad")
+    a.lwz(8, 72, 15)
+    a.b("lwarx_ok")
+    a.label("lwarx_bad")
+    a.li(8, 0)
+    a.label("lwarx_ok")
+    check(8, 0x11112223)
+
+    # 63: mtsr / mfsr segment register roundtrip
+    a.load32(6, 0x20001234)
+    a.mtsr(3, 6)
+    a.mfsr(8, 3)
+    check(8, 0x20001234)
+
+    # 64: lswi / stswi (6-byte string copy)
+    a.load32(6, 0x41424344)     # "ABCD"
+    a.load32(7, 0x45460000)     # "EF"
+    a.stw(6, 80, 15)
+    a.stw(7, 84, 15)
+    a.addi(9, 15, 80)
+    a.lswi(20, 9, 6)            # r20="ABCD", r21="EF\0\0"
+    a.addi(9, 15, 92)
+    a.stswi(20, 9, 6)
+    a.lwz(8, 92, 15)
+    check(8, 0x41424344)
+
+    # 65-66: Unaligned cross-8-byte-boundary load & store (offset +6 -> spans 0x6..0x9!)
+    a.load32(6, 0xDEADBEEF)
+    a.stw(6, 102, 15)           # 102 % 8 == 6 -> crosses 8-byte AXI line boundary!
+    a.lwz(8, 102, 15)
+    check(8, 0xDEADBEEF)
+    a.lbz(8, 104, 15)           # Byte 2 of 0xDEADBEEF = 0xBE
+    check(8, 0xBE)
+
     emit_uart_str(a, "GEKKO_ISA_SUITE_COMPLETE\n")
     a.mr(3, 28)
     a.mr(4, 29)

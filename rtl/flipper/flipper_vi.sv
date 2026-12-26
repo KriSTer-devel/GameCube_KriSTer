@@ -87,6 +87,7 @@ module flipper_vi #(
     logic [9:0]  dma_line_y;
 
     // Active linebuffer read (dedicated reset-free SDP BRAM inference)
+    logic        de_d1, hs_d1, vs_d1;
     wire         disp_bank   = v_cnt[0];
     wire [8:0]   disp_pair   = h_cnt[9:1];
     wire         lb_wr_en    = dma_busy && dma_req && dma_ready;
@@ -103,7 +104,6 @@ module flipper_vi #(
 
     wire [31:0]  yuy2_word   = (vi_enb && (xfb_base != 25'd0) && de_d1) ? lb_rdata : 32'h1080_1080;
     logic        pix_odd_d1;
-    logic        de_d1, hs_d1, vs_d1;
     logic [9:0]  x_d1, y_d1;
 
     // BT.601 Studio-Range YCbCr -> RGB888 Converter (DSP-friendly integer math)

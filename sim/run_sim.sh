@@ -28,6 +28,7 @@ mkdir -p "$BUILD/obj_dir" "$BUILD/obj_o"
   "$REPO/rtl/common/gc_types_pkg.sv" \
   "$REPO/rtl/gekko/gekko_fpu_ps.sv" \
   "$REPO/rtl/gekko/gekko_wgp.sv" \
+  "$REPO/rtl/gekko/gekko_l2_cache.sv" \
   "$REPO/rtl/gekko/gekko_cpu.sv" \
   "$REPO/rtl/flipper/flipper_pi.sv" \
   "$REPO/rtl/flipper/flipper_mi.sv" \
