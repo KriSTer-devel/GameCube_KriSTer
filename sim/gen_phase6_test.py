@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Generate Phase 6 PowerPC bare-metal test proving:
+  1) GP FIFO wrap-around with unaligned CP_FIFO_END = base + size - 4 (0x000800FC) + PE_FINISH IRQ
+  2) Dolphin-OS +342 scissor (BP[20]=0x156156, BP[21]=0x3D5334, NO BP[59]) + Red IA8 Ortho Quad (133..509, 188..292) -> EFB->XFB (0x00100000)
+  3) AI DMA (0xCC005030..36) stereo 16-bit PCM streaming out of MEM1 (0x00090000)
+"""
+import os, struct, sys
+from ppc_asm import PPCAsm
+
+def build_phase6_test(out_dir):
+    a = PPCAsm(0x80003100)
+    # r20 = WGP (0xCC008000), r21 = CP (0xCC000000), r22 = PE (0xCC001000)
+    # r23 = PI (0xCC003000), r24 = DSP (0xCC005000), r25 = VI (0xCC002000), r26 = result @ 0x80002000
+    a.load32(20, 0xCC008000)
+    a.load32(21, 0xCC000000)
+    a.load32(22, 0xCC001000)
+    a.load32(23, 0xCC003000)
+    a.load32(24, 0xCC005000)
+    a.load32(25, 0xCC002000)
+    a.load32(26, 0x80002000)
+
+    def wgp_u8(v):
+        a.li(3, v & 0xFF); a.stb(3, 0, 20)
+    def wgp_u16(v):
+        a.li(3, v & 0xFFFF); a.sth(3, 0, 20)
+    def wgp_u32(v):
+        a.load32(3, v & 0xFFFFFFFF); a.stw(3, 0, 20)
+    def gx_bp(reg, val):
+        wgp_u8(0x61); wgp_u32(((reg & 0xFF) << 24) | (val & 0xFFFFFF))
+    def gx_cp(reg, val):
+        wgp_u8(0x08); wgp_u8(reg); wgp_u32(val)
+    def gx_xf(addr, words):
+        wgp_u8(0x10); wgp_u32(((len(words) - 1) << 16) | (addr & 0xFFFF))
+        for w in words:
+            wgp_u32(w)
+    def gx_flush():
+        # Flush 32B WGP burst with NOPs (8 x 4B = 32B)
+        for _ in range(8):
+            wgp_u32(0)
+
+    # ---- 1. Configure 256-byte Linked GP FIFO with UNALIGNED END = base + 256 - 4 (0x000800FC)! ----
+    # PI FIFO: BASE=0x00080000, END=0x000800FC, WPTR=0x00080000
+    a.load32(3, 0x00080000); a.stw(3, 0x0C, 23)
+    a.load32(3, 0x000800FC); a.stw(3, 0x10, 23)
+    a.load32(3, 0x00080000); a.stw(3, 0x14, 23)
+    # CP FIFO: disable read/link first, set BASE/END(unaligned!)/WPTR/RPTR, then enable GP_LINK_EN | GP_READ_EN (0x11)
+    a.li(3, 0x0000); a.sth(3, 0x02, 21)
+    a.li(3, 0x0000); a.sth(3, 0x20, 21); a.li(3, 0x0008); a.sth(3, 0x22, 21) # BASE = 0x00080000
+    a.li(3, 0x00FC); a.sth(3, 0x24, 21); a.li(3, 0x0008); a.sth(3, 0x26, 21) # END  = 0x000800FC (UNALIGNED!)
+    a.li(3, 0x0000); a.sth(3, 0x34, 21); a.li(3, 0x0008); a.sth(3, 0x36, 21) # WPTR = 0x00080000
+    a.li(3, 0x0000); a.sth(3, 0x38, 21); a.li(3, 0x0008); a.sth(3, 0x3A, 21) # RPTR = 0x00080000
+    a.li(3, 0x0011); a.sth(3, 0x02, 21) # GP_LINK_EN=1, GP_READ_EN=1
+    # Enable PE_FINISH IRQ in PE_ICR (0xCC00100A: bit1=FINISH_EN, bit3=clear FINISH_ST)
+    a.li(3, 0x000A); a.sth(3, 0x0A, 22)
+
+    # ---- 2. Emit >640 bytes of GX setup (wrapping the 256B FIFO >2.5x!) + Nintendo-logo-style Red IA8 Quad ----
+    # Dolphin OS +342 scissor WITHOUT writing BP[59]!
+    gx_bp(0x20, 0x156156) # x0=342, y0=342
+    gx_bp(0x21, 0x3D5334) # x1=981, y1=820
+    gx_bp(0x40, 0x000006) # Z disabled
+    gx_bp(0x41, 0x00F4BD) # BLEND enabled, color+alpha update, SRCALPHA/INVSRCALPHA
+    gx_bp(0xF3, 0x3F0000) # Alpha test ALWAYS
+    # Clear color = black
+    gx_bp(0x4F, 0x000000)
+    gx_bp(0x50, 0x000000)
+    gx_bp(0x51, 0xFFFFFF)
+
+    # Viewport & Ortho projection (exact Wind Waker Nintendo logo setup!)
+    def f32(x): return struct.unpack(">I", struct.pack(">f", x))[0]
+    gx_xf(0x101A, [f32(320.0), f32(-240.0), f32(16777215.0), f32(662.0), f32(582.0), f32(16777215.0)])
+    gx_xf(0x1020, [f32(1.0/320.0), f32(-1.0), f32(-1.0/240.0), f32(1.0), f32(0.0), f32(-0.5), 1])
+    # Identity ModelView + translation (133.0, 188.0, 0.0)
+    gx_xf(0x0000, [f32(1.0), f32(0.0), f32(0.0), f32(133.0),
+                   f32(0.0), f32(1.0), f32(0.0), f32(188.0),
+                   f32(0.0), f32(0.0), f32(1.0), f32(0.0)])
+    gx_xf(0x1009, [1]) # 1 color channel
+    gx_xf(0x103F, [1]) # 1 texgen
+    gx_xf(0x100E, [0x00000401]) # COLOR0 = vertex color
+    gx_xf(0x1040, [0x00000280]) # TEXCOORD0 src=TEX0
+    gx_cp(0x30, 0x3CF3CF00)
+    gx_xf(0x1018, [0x3CF3CF00])
+
+    # TEX0: 4x4 IA8 solid white (alpha=0xFF, intensity=0xFF) at MEM1 0x000A0000 (0x000A0000 >> 5 = 0x5000)
+    gx_bp(0x80, 0x000000) # nearest, clamp
+    gx_bp(0x84, 0x000000)
+    gx_bp(0x88, (3 << 20) | (3 << 10) | 3) # IA8 (3), 4x4
+    gx_bp(0x94, 0x005000) # addr = 0x000A0000
+    gx_bp(0x30, 0x000003) # SU_SSIZE0 = 3 (4)
+    gx_bp(0x31, 0x000003) # SU_TSIZE0 = 3 (4)
+
+    # 2-Stage TEV (exact Wind Waker Nintendo logo: Stage0=TEX, Stage1=lerp(C0=black, C1=red(220,0,0), PREV)!)
+    gx_bp(0x00, 0x000411) # 2 TEV stages, 1 texgen, 1 color
+    gx_bp(0x28, 0x3803C0) # stage0 & stage1 tex0 enabled
+    gx_bp(0xE2, 0x000000); gx_bp(0xE3, 0x000000) # C0 = (0,0,0,0)
+    gx_bp(0xE4, 0x0FF0DC); gx_bp(0xE5, 0x000000) # C1 = (220,0,0,255) RED!
+    gx_bp(0xC0, 0x088FFF); gx_bp(0xC1, 0x089FF0) # Stage 0: C=TEXC, A=TEXA
+    gx_bp(0xC2, 0x08240F); gx_bp(0xC3, 0x082870) # Stage 1: C=lerp(C0,C1,CPREV), A=lerp(A0,A1,APREV)
+
+    # VCD/VAT0: POS(XYZ, F32), CLR0(RGBA8), TEX0(ST, U16, shft=15)
+    gx_cp(0x50, 0x00002200)
+    gx_cp(0x60, 0x00000001)
+    gx_cp(0x70, 0x5EB77009)
+    gx_cp(0x80, 0xB9DCEEF5)
+    gx_cp(0x90, 0x3B9DCEE7)
+
+    # Draw 376x104 Quad at (133,188)..(509,292) — COMPLETELY ABOVE y=342!
+    wgp_u8(0x80); wgp_u16(4) # GX_QUADS, VAT0, 4 verts
+    for (px, py, tu, tv) in [(0.0, 0.0, 0, 0), (376.0, 0.0, 0x8000, 0),
+                              (376.0, 104.0, 0x8000, 0x8000), (0.0, 104.0, 0, 0x8000)]:
+        wgp_u32(f32(px)); wgp_u32(f32(py)); wgp_u32(f32(0.0))
+        wgp_u32(0xFFFFFFFF)
+        wgp_u16(tu); wgp_u16(tv)
+
+    # Copy EFB -> XFB at 0x00100000 (0x00100000 >> 5 = 0x8000), 640x480, stride=40 (1280B), clear=1
+    gx_bp(0x49, 0x000000) # src (0,0)
+    gx_bp(0x4A, (479 << 10) | 639) # 640x480
+    gx_bp(0x4B, 0x008000) # dst = 0x00100000
+    gx_bp(0x4D, 40)       # stride = 40 * 32 = 1280B
+    gx_bp(0x52, 0x004803) # copy_to_xfb=1, copy_clear=1
+    # GXDrawDone (BP 0x45 = 2) AFTER >2.5x FIFO wraps!
+    gx_bp(0x45, 0x000002)
+    gx_flush()
+
+    # ---- 3. Wait for PE_FINISH IRQ (PI_INTSR bit 10 = 0x400) ----
+    a.label("wait_pe")
+    a.lwz(4, 0x00, 23) # PI_INTSR
+    a.andi_(5, 4, 0x0400)
+    a.beq("wait_pe")
+    # Record PI_INTSR and CP_FIFO_RW_DIST
+    a.stw(4, 0x04, 26)
+    a.lhz(5, 0x30, 21) # CP_FIFO_RW_DIST_LO
+    a.stw(5, 0x08, 26)
+
+    # ---- 4. Point VI at XFB 0x00100000 and enable VI ----
+    # VI_TFBL = (1 << 28) | (0x00100000 >> 5) = 0x10008000 -> hi=0x1000, lo=0x8000
+    a.li(3, 0x1000); a.sth(3, 0x1C, 25)
+    a.li(3, 0x8000); a.sth(3, 0x1E, 25)
+    a.li(3, 0x0001); a.sth(3, 0x02, 25) # VI_DCR = ENB
+
+    # ---- 5. Start AI DMA on 0x00090000 (4 x 32B blocks = 128B = 32 stereo samples) ----
+    a.li(3, 0x0009); a.sth(3, 0x30, 24) # AI_DMA_START_H
+    a.li(3, 0x0000); a.sth(3, 0x32, 24) # AI_DMA_START_L
+    a.li(3, 0x8004); a.sth(3, 0x36, 24) # AI_DMA_CTRL: EN=1, 4 blocks
+
+    # Signal done magic 0x50483621 ("PH6!") at 0x80002000
+    a.load32(3, 0x50483621); a.stw(3, 0x00, 26)
+    a.label("spin")
+    a.b("spin")
+
+    code = a.finalize()
+    mem = bytearray(0x000B0000)
+    mem[0x3100:0x3100+len(code)] = code
+    # Fill 4x4 IA8 solid white texture at 0x000A0000 (32 bytes = 16 x 0xFFFF)
+    for i in range(0, 32, 2):
+        mem[0x000A0000 + i]     = 0xFF
+        mem[0x000A0000 + i + 1] = 0xFF
+    # Fill 128B stereo PCM test tone at 0x00090000: L=+12000 (0x2EE0), R=-12000 (0xD120)
+    for i in range(0, 128, 4):
+        struct.pack_into(">hh", mem, 0x00090000 + i, 12000, -12000)
+
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, "phase6_test.bin")
+    with open(out_path, "wb") as f:
+        f.write(mem)
+    print(f"Wrote {out_path} ({len(mem)} bytes, code={len(code)} bytes)")
+
+if __name__ == "__main__":
+    build_phase6_test(sys.argv[1] if len(sys.argv) > 1 else "/tmp/gc_p6_sim")

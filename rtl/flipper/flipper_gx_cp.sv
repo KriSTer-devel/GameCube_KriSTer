@@ -143,6 +143,7 @@ module flipper_gx_cp
     // Internal BP Control Registers
     // -------------------------------------------------------------------------
     logic [23:0] r_genmode, r_scis_tl, r_scis_br, r_scis_off, r_zmode, r_blend;
+    logic        r_scis_off_set;
     logic [23:0] r_copy_src, r_copy_size, r_copy_dst, r_copy_stride;
     logic [23:0] r_clear_ar, r_clear_gb, r_clear_z;
 
@@ -151,9 +152,11 @@ module flipper_gx_cp
     assign bp_z_update     = r_zmode[4];
     assign bp_color_update = r_blend[3];
     assign bp_cull_mode    = r_genmode[15:14];
-    // Authentic Flipper Scissor: 11-bit coordinates minus 2x BP_SCISSOR_OFFSET (0x59, typically 171*2 = 342)
-    wire signed [12:0] sc_off_x = {2'b00, r_scis_off[9:0],  1'b0};
-    wire signed [12:0] sc_off_y = {2'b00, r_scis_off[19:10], 1'b0};
+    // Authentic Flipper Scissor: 11-bit coordinates minus 2x BP_SCISSOR_OFFSET (0x59, typically 171*2 = 342).
+    // If BP[59] has not been written yet but BP[20] uses Dolphin SDK's +342 coordinates, apply the default 342 offset.
+    wire               auto_scis_342 = !r_scis_off_set && ((r_scis_tl[22:12] >= 11'd342) || (r_scis_tl[10:0] >= 11'd342));
+    wire signed [12:0] sc_off_x = auto_scis_342 ? 13'sd342 : {2'b00, r_scis_off[9:0],  1'b0};
+    wire signed [12:0] sc_off_y = auto_scis_342 ? 13'sd342 : {2'b00, r_scis_off[19:10], 1'b0};
     wire signed [12:0] sc_x0_s  = {2'b00, r_scis_tl[22:12]} - sc_off_x;
     wire signed [12:0] sc_y0_s  = {2'b00, r_scis_tl[10:0]}  - sc_off_y;
     wire signed [12:0] sc_x1_s  = {2'b00, r_scis_br[22:12]} - sc_off_x;
@@ -283,6 +286,9 @@ module flipper_gx_cp
     wire [24:0] cp_base_full = {cp_fifo_base_hi[8:0], cp_fifo_base_lo};
     wire [24:0] cp_end_full  = {cp_fifo_end_hi[8:0],  cp_fifo_end_lo};
     wire        ring_has_data = cp_cr[0] && (cp_rptr_full != cp_wptr_full);
+    wire [24:0] cp_ring_size  = (cp_end_full >= cp_base_full) ? (cp_end_full - cp_base_full + 25'd32) : 25'd0;
+    wire [24:0] cp_rw_dist    = (cp_wptr_full >= cp_rptr_full) ? (cp_wptr_full - cp_rptr_full)
+                                                               : (cp_ring_size - (cp_rptr_full - cp_wptr_full));
 
     logic [31:0] ring_buf;
     logic [2:0]  ring_buf_cnt;
@@ -431,8 +437,8 @@ module flipper_gx_cp
                 8'h2A: cp_mmio_rdata = cp_fifo_hiwm_hi;
                 8'h2C: cp_mmio_rdata = cp_fifo_lowm_lo;
                 8'h2E: cp_mmio_rdata = cp_fifo_lowm_hi;
-                8'h30: cp_mmio_rdata = cp_fifo_dist_lo;
-                8'h32: cp_mmio_rdata = cp_fifo_dist_hi;
+                8'h30: cp_mmio_rdata = cp_rw_dist[15:0];
+                8'h32: cp_mmio_rdata = {7'd0, cp_rw_dist[24:16]};
                 8'h34: cp_mmio_rdata = cp_fifo_wptr_lo;
                 8'h36: cp_mmio_rdata = cp_fifo_wptr_hi;
                 8'h38: cp_mmio_rdata = cp_fifo_rptr_lo;
@@ -648,6 +654,7 @@ module flipper_gx_cp
             r_scis_tl     <= 24'd0;
             r_scis_br     <= {2'd0, 10'd639, 2'd0, 10'd479};
             r_scis_off    <= 24'd0;
+            r_scis_off_set <= 1'b0;
             r_zmode       <= 24'h00_0017;
             r_blend       <= 24'h00_0008;
             r_copy_src    <= 24'd0;
@@ -717,7 +724,7 @@ module flipper_gx_cp
 
             // Linked Mode (CP_CR[4]=GP_LINK_EN): advance CP_FIFO_WP by 32B on each WGP MEM1 burst
             if (cp_cr[4] && wgp_burst32 && (cp_end_full != 25'd0)) begin
-                if (cp_wptr_full == cp_end_full) begin
+                if (cp_wptr_full >= cp_end_full) begin
                     cp_fifo_wptr_lo <= cp_fifo_base_lo;
                     cp_fifo_wptr_hi <= cp_fifo_base_hi;
                 end else begin
@@ -728,26 +735,26 @@ module flipper_gx_cp
                 end
             end
 
-            // MMIO Writes (CP + PE)
+            // MMIO Writes (CP + PE) — hardware 32-byte alignment (& 16'hFFE0) matches Flipper & flipper_pi.sv!
             if (cp_mmio_req && cp_mmio_we) begin
                 case (cp_mmio_off[7:0])
                     8'h02: cp_cr           <= cp_mmio_wdata;
-                    8'h20: cp_fifo_base_lo <= cp_mmio_wdata;
-                    8'h22: cp_fifo_base_hi <= cp_mmio_wdata;
-                    8'h24: cp_fifo_end_lo  <= cp_mmio_wdata;
-                    8'h26: cp_fifo_end_hi  <= cp_mmio_wdata;
-                    8'h28: cp_fifo_hiwm_lo <= cp_mmio_wdata;
-                    8'h2A: cp_fifo_hiwm_hi <= cp_mmio_wdata;
-                    8'h2C: cp_fifo_lowm_lo <= cp_mmio_wdata;
-                    8'h2E: cp_fifo_lowm_hi <= cp_mmio_wdata;
-                    8'h30: cp_fifo_dist_lo <= cp_mmio_wdata;
-                    8'h32: cp_fifo_dist_hi <= cp_mmio_wdata;
-                    8'h34: cp_fifo_wptr_lo <= cp_mmio_wdata;
-                    8'h36: cp_fifo_wptr_hi <= cp_mmio_wdata;
-                    8'h38: cp_fifo_rptr_lo <= cp_mmio_wdata;
-                    8'h3A: cp_fifo_rptr_hi <= cp_mmio_wdata;
-                    8'h3C: cp_fifo_bp_lo   <= cp_mmio_wdata;
-                    8'h3E: cp_fifo_bp_hi   <= cp_mmio_wdata;
+                    8'h20: cp_fifo_base_lo <= cp_mmio_wdata & 16'hFFE0;
+                    8'h22: cp_fifo_base_hi <= cp_mmio_wdata & 16'h01FF;
+                    8'h24: cp_fifo_end_lo  <= cp_mmio_wdata & 16'hFFE0;
+                    8'h26: cp_fifo_end_hi  <= cp_mmio_wdata & 16'h01FF;
+                    8'h28: cp_fifo_hiwm_lo <= cp_mmio_wdata & 16'hFFE0;
+                    8'h2A: cp_fifo_hiwm_hi <= cp_mmio_wdata & 16'h01FF;
+                    8'h2C: cp_fifo_lowm_lo <= cp_mmio_wdata & 16'hFFE0;
+                    8'h2E: cp_fifo_lowm_hi <= cp_mmio_wdata & 16'h01FF;
+                    8'h30: cp_fifo_dist_lo <= cp_mmio_wdata & 16'hFFE0;
+                    8'h32: cp_fifo_dist_hi <= cp_mmio_wdata & 16'h01FF;
+                    8'h34: cp_fifo_wptr_lo <= cp_mmio_wdata & 16'hFFE0;
+                    8'h36: cp_fifo_wptr_hi <= cp_mmio_wdata & 16'h01FF;
+                    8'h38: cp_fifo_rptr_lo <= cp_mmio_wdata & 16'hFFE0;
+                    8'h3A: cp_fifo_rptr_hi <= cp_mmio_wdata & 16'h01FF;
+                    8'h3C: cp_fifo_bp_lo   <= cp_mmio_wdata & 16'hFFE0;
+                    8'h3E: cp_fifo_bp_hi   <= cp_mmio_wdata & 16'h01FF;
                     default: ;
                 endcase
             end
@@ -987,7 +994,7 @@ module flipper_gx_cp
                                     BP_GENMODE:     r_genmode     <= bp_val_w;
                                     BP_SCISSOR_TL:  r_scis_tl     <= bp_val_w;
                                     BP_SCISSOR_BR:  r_scis_br     <= bp_val_w;
-                                    8'h59:          r_scis_off    <= bp_val_w;
+                                    8'h59:          begin r_scis_off <= bp_val_w; r_scis_off_set <= 1'b1; end
                                     BP_ZMODE:       r_zmode       <= bp_val_w;
                                     BP_BLEND:       r_blend       <= bp_val_w;
                                     BP_COPY_SRC:    r_copy_src    <= bp_val_w;
