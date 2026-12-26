@@ -80,6 +80,24 @@ module flipper_gx_cp
     assign pe_token_irq  = pe_token_pending  & pe_token_en;
     assign pe_finish_irq = pe_finish_pending & pe_finish_en;
 
+    typedef enum logic [3:0] {
+        P_OP,
+        P_LOAD_CP_REG,
+        P_LOAD_CP_VAL,
+        P_LOAD_XF_HDR,
+        P_LOAD_XF_DATA,
+        P_LOAD_BP,
+        P_DRAW_CNT,
+        P_DRAW_VTX,
+        P_EMIT_TRI,
+        P_EMIT_QUAD2,
+        P_WAIT_EFB_COPY,
+        P_WAIT_EFB_DONE,
+        P_WAIT_EFB_TOKEN
+    } parse_st_t;
+
+    parse_st_t pst;
+
     // CP Status (0x00): bit 2 = GP idle, bit 3 = GP cmd idle
     wire cp_is_idle = (pst == P_OP) && !fifo_valid && !efb_busy;
     wire [15:0] cp_status_val = {12'd0, cp_is_idle, cp_is_idle, 2'b00};
@@ -124,23 +142,7 @@ module flipper_gx_cp
     // -------------------------------------------------------------------------
     // GX FIFO Command Parser State Machine
     // -------------------------------------------------------------------------
-    typedef enum logic [3:0] {
-        P_OP,
-        P_LOAD_CP_REG,
-        P_LOAD_CP_VAL,
-        P_LOAD_XF_HDR,
-        P_LOAD_XF_DATA,
-        P_LOAD_BP,
-        P_DRAW_CNT,
-        P_DRAW_VTX,
-        P_EMIT_TRI,
-        P_EMIT_QUAD2,
-        P_WAIT_EFB_COPY,
-        P_WAIT_EFB_DONE,
-        P_WAIT_EFB_TOKEN
-    } parse_st_t;
-
-    parse_st_t pst;
+    // parse_st_t / pst declared above for zero forward-reference warnings
 
     // Working parser regs
     logic [7:0]  cur_op;

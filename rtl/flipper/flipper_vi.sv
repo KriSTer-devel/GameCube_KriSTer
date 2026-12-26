@@ -79,17 +79,29 @@ module flipper_vi #(
     wire [10:0] vct_1based = {1'b0, v_cnt} + 11'd1;
     wire [9:0]  hct_1based = h_cnt + 10'd1;
 
-    // Ping-Pong YUY2 Linebuffer (2 banks x 320 x 32-bit YUY2 pairs = 1 RAMB36E2)
-    (* ram_style = "block" *) logic [31:0] linebuf [0:1][0:319];
+    // Ping-Pong YUY2 Linebuffer: flat 1D 1024 x 32-bit SDP BRAM (1 x RAMB36E2, no reset!)
+    (* ram_style = "block" *) logic [31:0] linebuf [0:1023];
     logic        dma_busy;
     logic        dma_bank;
     logic [8:0]  dma_pair_idx; // 0..319 (320 pairs = 640 pixels)
     logic [9:0]  dma_line_y;
 
-    // Active linebuffer read
+    // Active linebuffer read (dedicated reset-free SDP BRAM inference)
     wire         disp_bank   = v_cnt[0];
     wire [8:0]   disp_pair   = h_cnt[9:1];
-    logic [31:0] yuy2_word;
+    wire         lb_wr_en    = dma_busy && dma_req && dma_ready;
+    wire [9:0]   lb_wr_addr  = {dma_bank, dma_pair_idx};
+    wire [9:0]   lb_rd_addr  = {disp_bank, disp_pair};
+    logic [31:0] lb_rdata;
+
+    always_ff @(posedge clk) begin
+        if (lb_wr_en)
+            linebuf[lb_wr_addr] <= dma_rdata;
+        if (pix_ce)
+            lb_rdata <= linebuf[lb_rd_addr];
+    end
+
+    wire [31:0]  yuy2_word   = (vi_enb && (xfb_base != 25'd0) && de_d1) ? lb_rdata : 32'h1080_1080;
     logic        pix_odd_d1;
     logic        de_d1, hs_d1, vs_d1;
     logic [9:0]  x_d1, y_d1;
@@ -136,7 +148,6 @@ module flipper_vi #(
             dma_bank     <= 1'b0;
             dma_pair_idx <= 9'd0;
             dma_line_y   <= 10'd0;
-            yuy2_word    <= 32'h1080_1080; // Black in BT.601 YUY2 (Y=16, Cb=128, Cr=128)
             pix_odd_d1   <= 1'b0;
             de_d1        <= 1'b0;
             hs_d1        <= 1'b0;
@@ -178,7 +189,6 @@ module flipper_vi #(
             // XFB Linebuffer Prefetch DMA Engine
             if (dma_busy) begin
                 if (dma_req && dma_ready) begin
-                    linebuf[dma_bank][dma_pair_idx] <= dma_rdata;
                     if (dma_pair_idx == 9'd319) begin
                         dma_req  <= 1'b0;
                         dma_busy <= 1'b0;
@@ -237,9 +247,7 @@ module flipper_vi #(
                     end
                 end
 
-                // Stage 1: Fetch YUY2 Pair from Active Linebuffer Bank
-                yuy2_word  <= (vi_enb && xfb_base != 25'd0 && h_cnt < H_ACTIVE && v_cnt < V_ACTIVE)
-                              ? linebuf[disp_bank][disp_pair] : 32'h1080_1080;
+                // Stage 1: Synchronous BRAM read happens in SDP block above alongside de_d1
                 pix_odd_d1 <= h_cnt[0];
                 de_d1      <= (h_cnt < H_ACTIVE) && (v_cnt < V_ACTIVE);
                 hs_d1      <= (h_cnt >= (H_ACTIVE + H_FP)) && (h_cnt < (H_ACTIVE + H_FP + H_SYNC));

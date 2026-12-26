@@ -3,6 +3,28 @@
 // 16 KB Locked Cache Scratchpad BRAM + IEEE-754 FPU/Paired-Singles + Write-Gather Pipe.
 `timescale 1ns / 1ps
 
+// Dedicated UG901-compliant 16 KB (4096 x 32-bit) Locked Cache BRAM (4 x RAMB36E2)
+module gekko_lcache_bram (
+    input  logic        clk,
+    input  logic        en,
+    input  logic [3:0]  we,
+    input  logic [11:0] addr,
+    input  logic [31:0] wdata,
+    output logic [31:0] rdata
+);
+    (* ram_style = "block" *) logic [31:0] mem [0:4095];
+    integer b;
+    always_ff @(posedge clk) begin
+        if (en) begin
+            for (b = 0; b < 4; b = b + 1) begin
+                if (we[b])
+                    mem[addr][b*8 +: 8] <= wdata[b*8 +: 8];
+            end
+            rdata <= mem[addr];
+        end
+    end
+endmodule
+
 module gekko_cpu
     import gc_types_pkg::*;
 #(
@@ -61,8 +83,21 @@ module gekko_cpu
     logic [31:0] dbat_u [0:3], dbat_l [0:3];
     logic [31:0] gqr [0:7];
 
-    // 16 KB Locked D-Cache Scratchpad (0xE000_0000..0xE000_3FFF -> 4 RAMB36E2)
-    (* ram_style = "block" *) logic [31:0] lcache_mem [0:4095];
+    // 16 KB Locked D-Cache Scratchpad (0xE000_0000..0xE000_3FFF -> 4 x RAMB36E2)
+    logic        lc_en;
+    logic [3:0]  lc_we;
+    logic [11:0] lc_addr;
+    logic [31:0] lc_wdata;
+    logic [31:0] lc_rdata;
+
+    gekko_lcache_bram u_lcache (
+        .clk   (clk),
+        .en    (lc_en),
+        .we    (lc_we),
+        .addr  (lc_addr),
+        .wdata (lc_wdata),
+        .rdata (lc_rdata)
+    );
 
     assign dbg_pc = pc;
     assign dbg_r3 = gpr[3];
@@ -252,8 +287,84 @@ module gekko_cpu
     logic        div_zero;
     logic        div_ovf;
 
-    // Locked Cache read working reg
-    logic [31:0] lc_rdata_reg;
+    // Single-Port Synchronous Locked Cache BRAM Control (active in ST_EXEC)
+    logic [31:0] lc_ea_x, lc_ea_d;
+    logic [15:0] lc_hw_x;
+    always_comb begin
+        lc_en    = 1'b0;
+        lc_we    = 4'b0000;
+        lc_addr  = 12'd0;
+        lc_wdata = 32'd0;
+        lc_ea_x  = val_ra0 + val_rb;
+        lc_ea_d  = val_ra0 + simm;
+        lc_hw_x  = (xo10 == 10'd918) ? bswap16(val_rs[15:0]) : val_rs[15:0];
+
+        if (state == ST_EXEC) begin
+            if (opcd == 6'd31) begin
+                case (xo10)
+                    // Indexed Loads
+                    10'd23, 10'd55, 10'd87, 10'd119, 10'd279, 10'd311, 10'd343, 10'd375, 10'd534, 10'd790: begin
+                        if (is_lcache_addr(lc_ea_x)) begin
+                            lc_en   = 1'b1;
+                            lc_addr = lc_ea_x[13:2];
+                        end
+                    end
+                    // Indexed Stores
+                    10'd151, 10'd183, 10'd215, 10'd247, 10'd407, 10'd439, 10'd662, 10'd918: begin
+                        if (is_lcache_addr(lc_ea_x)) begin
+                            lc_en   = 1'b1;
+                            lc_addr = lc_ea_x[13:2];
+                            if (xo10 == 10'd215 || xo10 == 10'd247) begin
+                                lc_wdata = {4{val_rs[7:0]}};
+                                case (lc_ea_x[1:0])
+                                    2'd0: lc_we = 4'b1000;
+                                    2'd1: lc_we = 4'b0100;
+                                    2'd2: lc_we = 4'b0010;
+                                    2'd3: lc_we = 4'b0001;
+                                endcase
+                            end else if (xo10 == 10'd407 || xo10 == 10'd439 || xo10 == 10'd918) begin
+                                lc_wdata = {lc_hw_x, lc_hw_x};
+                                lc_we    = lc_ea_x[1] ? 4'b0011 : 4'b1100;
+                            end else begin
+                                lc_wdata = (xo10 == 10'd662) ? bswap32(val_rs) : val_rs;
+                                lc_we    = 4'b1111;
+                            end
+                        end
+                    end
+                    default: ;
+                endcase
+            end else if (opcd == 6'd32 || opcd == 6'd33 || opcd == 6'd34 || opcd == 6'd35 ||
+                         opcd == 6'd40 || opcd == 6'd41 || opcd == 6'd42 || opcd == 6'd43) begin
+                // D-Form Loads
+                if (is_lcache_addr(lc_ea_d)) begin
+                    lc_en   = 1'b1;
+                    lc_addr = lc_ea_d[13:2];
+                end
+            end else if (opcd == 6'd36 || opcd == 6'd37 || opcd == 6'd38 || opcd == 6'd39 ||
+                         opcd == 6'd44 || opcd == 6'd45) begin
+                // D-Form Stores
+                if (is_lcache_addr(lc_ea_d)) begin
+                    lc_en   = 1'b1;
+                    lc_addr = lc_ea_d[13:2];
+                    if (opcd == 6'd38 || opcd == 6'd39) begin
+                        lc_wdata = {4{val_rs[7:0]}};
+                        case (lc_ea_d[1:0])
+                            2'd0: lc_we = 4'b1000;
+                            2'd1: lc_we = 4'b0100;
+                            2'd2: lc_we = 4'b0010;
+                            2'd3: lc_we = 4'b0001;
+                        endcase
+                    end else if (opcd == 6'd44 || opcd == 6'd45) begin
+                        lc_wdata = {val_rs[15:0], val_rs[15:0]};
+                        lc_we    = lc_ea_d[1] ? 4'b0011 : 4'b1100;
+                    end else begin
+                        lc_wdata = val_rs;
+                        lc_we    = 4'b1111;
+                    end
+                end
+            end
+        end
+    end
 
     // Interrupt detection (MSR[EE] = bit 15)
     wire irq_take_ext = msr[15] && ext_irq;
@@ -377,7 +488,6 @@ module gekko_cpu
             div_quot      <= 32'd0;
             div_zero      <= 1'b0;
             div_ovf       <= 1'b0;
-            lc_rdata_reg  <= 32'd0;
 
             dbg_insn    <= 32'd0;
             dbg_retired <= 1'b0;
@@ -895,7 +1005,6 @@ module gekko_cpu
                                                     (xo10 == 10'd279 || xo10 == 10'd311 || xo10 == 10'd343 || xo10 == 10'd375 || xo10 == 10'd790) ? 3'd2 : 3'd4;
                                     dbg_retired  <= 1'b0;
                                     if (is_lcache_addr(ea_calc)) begin
-                                        lc_rdata_reg <= lcache_mem[ea_calc[13:2]];
                                         state        <= ST_LCACHE_RD;
                                     end else begin
                                         bus_req  <= 1'b1;
@@ -923,22 +1032,7 @@ module gekko_cpu
                                     if (is_wgp_addr(ea_calc, wpar)) begin
                                         state <= ST_WGP_WAIT;
                                     end else if (is_lcache_addr(ea_calc)) begin
-                                        // Locked cache write
-                                        if (xo10 == 10'd215 || xo10 == 10'd247) begin
-                                            case (ea_calc[1:0])
-                                                2'd0: lcache_mem[ea_calc[13:2]][31:24] <= val_rs[7:0];
-                                                2'd1: lcache_mem[ea_calc[13:2]][23:16] <= val_rs[7:0];
-                                                2'd2: lcache_mem[ea_calc[13:2]][15:8]  <= val_rs[7:0];
-                                                2'd3: lcache_mem[ea_calc[13:2]][7:0]   <= val_rs[7:0];
-                                            endcase
-                                        end else if (xo10 == 10'd407 || xo10 == 10'd439 || xo10 == 10'd918) begin
-                                            if (ea_calc[1] == 1'b0)
-                                                lcache_mem[ea_calc[13:2]][31:16] <= (xo10 == 10'd918) ? bswap16(val_rs[15:0]) : val_rs[15:0];
-                                            else
-                                                lcache_mem[ea_calc[13:2]][15:0]  <= (xo10 == 10'd918) ? bswap16(val_rs[15:0]) : val_rs[15:0];
-                                        end else begin
-                                            lcache_mem[ea_calc[13:2]] <= (xo10 == 10'd662) ? bswap32(val_rs) : val_rs;
-                                        end
+                                        // Synchronous write performed by u_lcache on this clock edge
                                         if (xo10 == 10'd183 || xo10 == 10'd247 || xo10 == 10'd439)
                                             gpr[rA] <= ea_calc;
                                         dbg_retired <= 1'b1;
@@ -1096,7 +1190,6 @@ module gekko_cpu
                                             (opcd >= 6'd40)                  ? 3'd2 : 3'd4;
                             dbg_retired  <= 1'b0;
                             if (is_lcache_addr(ea_calc)) begin
-                                lc_rdata_reg <= lcache_mem[ea_calc[13:2]];
                                 state        <= ST_LCACHE_RD;
                             end else begin
                                 bus_req  <= 1'b1;
@@ -1126,21 +1219,7 @@ module gekko_cpu
                             if (is_wgp_addr(ea_calc, wpar)) begin
                                 state <= ST_WGP_WAIT;
                             end else if (is_lcache_addr(ea_calc)) begin
-                                if (opcd == 6'd38 || opcd == 6'd39) begin
-                                    case (ea_calc[1:0])
-                                        2'd0: lcache_mem[ea_calc[13:2]][31:24] <= val_rs[7:0];
-                                        2'd1: lcache_mem[ea_calc[13:2]][23:16] <= val_rs[7:0];
-                                        2'd2: lcache_mem[ea_calc[13:2]][15:8]  <= val_rs[7:0];
-                                        2'd3: lcache_mem[ea_calc[13:2]][7:0]   <= val_rs[7:0];
-                                    endcase
-                                end else if (opcd == 6'd44 || opcd == 6'd45) begin
-                                    if (ea_calc[1] == 1'b0)
-                                        lcache_mem[ea_calc[13:2]][31:16] <= val_rs[15:0];
-                                    else
-                                        lcache_mem[ea_calc[13:2]][15:0]  <= val_rs[15:0];
-                                end else begin
-                                    lcache_mem[ea_calc[13:2]] <= val_rs;
-                                end
+                                // Synchronous write performed by u_lcache on this clock edge
                                 if (opcd[0]) gpr[rA] <= ea_calc;
                                 dbg_retired <= 1'b1;
                                 state       <= ST_FETCH_REQ;
@@ -1290,14 +1369,14 @@ module gekko_cpu
                     case (mem_sz)
                         3'd1: begin
                             case (mem_ea[1:0])
-                                2'd0: load_val = {24'd0, lc_rdata_reg[31:24]};
-                                2'd1: load_val = {24'd0, lc_rdata_reg[23:16]};
-                                2'd2: load_val = {24'd0, lc_rdata_reg[15:8]};
-                                2'd3: load_val = {24'd0, lc_rdata_reg[7:0]};
+                                2'd0: load_val = {24'd0, lc_rdata[31:24]};
+                                2'd1: load_val = {24'd0, lc_rdata[23:16]};
+                                2'd2: load_val = {24'd0, lc_rdata[15:8]};
+                                2'd3: load_val = {24'd0, lc_rdata[7:0]};
                             endcase
                         end
                         3'd2: begin
-                            load_word = mem_ea[1] ? {16'd0, lc_rdata_reg[15:0]} : {16'd0, lc_rdata_reg[31:16]};
+                            load_word = mem_ea[1] ? {16'd0, lc_rdata[15:0]} : {16'd0, lc_rdata[31:16]};
                             if (mem_bswap)
                                 load_val = {16'd0, bswap16(load_word[15:0])};
                             else if (mem_sign_ext)
@@ -1306,7 +1385,7 @@ module gekko_cpu
                                 load_val = load_word;
                         end
                         default: begin
-                            load_val = mem_bswap ? bswap32(lc_rdata_reg) : lc_rdata_reg;
+                            load_val = mem_bswap ? bswap32(lc_rdata) : lc_rdata;
                         end
                     endcase
                     gpr[mem_reg] <= load_val;
