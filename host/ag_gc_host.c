@@ -61,8 +61,17 @@
 #define CRL_PL1_REF_CTRL   (0x0C4 / 4)
 #define LPD_SLCR_AFI_PHYS  0xFF419000UL
 #define AFIFM2_PHYS        0xFD380000UL  /* S_AXI_HP0_FPD */
+#define AFIFM3_PHYS        0xFD390000UL  /* S_AXI_HP1_FPD (2-BRAM DP scaler) */
 #define AFIFM_RDCTRL       (0x00 / 4)
 #define AFIFM_WRCTRL       (0x14 / 4)
+
+#define DP_TX_PHYS                 0xFD4A0000UL
+#define DP_TX_LINK_BW_SET          (0x000 / 4)
+#define DP_TX_AUDIO_CONTROL        (0x300 / 4)
+#define DP_TX_AUDIO_CHANNELS       (0x304 / 4)
+#define DP_TX_AUDIO_INFO_DATA0     (0x308 / 4)
+#define DP_TX_M_AUD                (0x328 / 4)
+#define DP_TX_N_AUD                (0x32C / 4)
 
 #define V_BLEND_PHYS               0xFD4AA000UL
 #define AV_BUF_PHYS                0xFD4AB000UL
@@ -156,14 +165,26 @@ static int configure_ps_for_pl(int memfd) {
            rd, fm[AFIFM_RDCTRL], wr, fm[AFIFM_WRCTRL]);
     munmap((void *)fm, 0x1000);
 
+    volatile uint32_t *fm3 = map_page(memfd, AFIFM3_PHYS);
+    if (!fm3) return -1;
+    uint32_t rd3 = fm3[AFIFM_RDCTRL];
+    uint32_t wr3 = fm3[AFIFM_WRCTRL];
+    fm3[AFIFM_RDCTRL] = (rd3 & ~3u) | 1u; /* 64-bit S_AXI_HP1_FPD (DP scaler) */
+    fm3[AFIFM_WRCTRL] = (wr3 & ~3u) | 1u;
+    printf("[ag_gc_host] AFIFM3 (HP1 64-bit): RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
+           rd3, fm3[AFIFM_RDCTRL], wr3, fm3[AFIFM_WRCTRL]);
+    munmap((void *)fm3, 0x1000);
+
     usleep(10000);
     return 0;
 }
 
 typedef struct {
     bool active;
+    volatile uint32_t *dptx;
     volatile uint32_t *blend;
     volatile uint32_t *avbuf;
+    uint32_t dp_aud_ctrl, dp_aud_ch, dp_m_aud, dp_n_aud, dp_aud_info[8];
     uint32_t av_output, av_clk_src, av_live_cfg, av_live_sf[3];
     uint32_t bl_alpha, bl_out_fmt, bl_l0_ctrl, bl_l1_ctrl;
     uint32_t bl_in1_coeff[9], bl_in1_off[3], bl_in2_coeff[9], bl_in2_off[3];
@@ -171,9 +192,16 @@ typedef struct {
 
 static int dp_enable_live_video(int memfd, dp_live_state_t *s) {
     memset(s, 0, sizeof(*s));
+    s->dptx  = map_page(memfd, DP_TX_PHYS);
     s->blend = map_page(memfd, V_BLEND_PHYS);
     s->avbuf = map_page(memfd, AV_BUF_PHYS);
-    if (!s->blend || !s->avbuf) return -1;
+    if (!s->dptx || !s->blend || !s->avbuf) return -1;
+
+    s->dp_aud_ctrl = s->dptx[DP_TX_AUDIO_CONTROL];
+    s->dp_aud_ch   = s->dptx[DP_TX_AUDIO_CHANNELS];
+    s->dp_m_aud    = s->dptx[DP_TX_M_AUD];
+    s->dp_n_aud    = s->dptx[DP_TX_N_AUD];
+    for (int i = 0; i < 8; i++) s->dp_aud_info[i] = s->dptx[DP_TX_AUDIO_INFO_DATA0 + i];
 
     s->av_output   = s->avbuf[AV_BUF_OUTPUT];
     s->av_clk_src  = s->avbuf[AV_BUF_CLK_SRC];
@@ -190,10 +218,26 @@ static int dp_enable_live_video(int memfd, dp_live_state_t *s) {
     for (int i = 0; i < 3; i++) s->bl_in2_off[i]   = s->blend[V_BLEND_IN2CSC_OFFSET0 + i];
 
     s->avbuf[AV_BUF_SRST_REG] = 0x2u;
-    s->avbuf[AV_BUF_CLK_SRC]  = 0x2u; /* PL live video clock */
+    s->avbuf[AV_BUF_CLK_SRC]  = 0x0u; /* PL live video clock + PL live audio clock (dp_s_axis_audio_clk) + PL timing */
     s->avbuf[AV_BUF_LIVE_VID_CONFIG] = 0x1u; /* RGB 8bpc */
     for (int i = 0; i < 3; i++) s->avbuf[AV_BUF_LIVE_VID_SF0 + i] = 0x10101u;
     s->avbuf[AV_BUF_OUTPUT] = 0x00u; /* VID1/2=PL live, AUD1=PL live S_AXIS_AUDIO */
+
+    /* Configure ZynqMP DisplayPort TX Live Audio (2ch 48 kHz L-PCM from PL S_AXIS_AUDIO) */
+    uint32_t link_bw = s->dptx[DP_TX_LINK_BW_SET] & 0xFFu;
+    if (link_bw == 0) link_bw = 0x14u; /* default HBR2 5.4 Gbps (540 MHz ls_clk) */
+    uint64_t ls_clk = (uint64_t)link_bw * 27000000ULL;
+    uint32_t n_aud  = 32768u;
+    uint32_t m_aud  = (uint32_t)(((uint64_t)24545455ULL * (uint64_t)n_aud + (ls_clk / 2ULL)) / ls_clk);
+    s->dptx[DP_TX_AUDIO_CONTROL]  = 0x0u;
+    s->dptx[DP_TX_AUDIO_CHANNELS] = 0x1u; /* 2 channels (N-1) */
+    s->dptx[DP_TX_M_AUD]          = m_aud;
+    s->dptx[DP_TX_N_AUD]          = n_aud;
+    /* CEA-861 Audio InfoFrame SDP: HB0=0x00, HB1=0x84, HB2=0x1B, HB3=0x48; DB0=0x01 (2ch) */
+    s->dptx[DP_TX_AUDIO_INFO_DATA0 + 0] = 0x481B8400u;
+    s->dptx[DP_TX_AUDIO_INFO_DATA0 + 1] = 0x00000001u;
+    for (int i = 2; i < 8; i++) s->dptx[DP_TX_AUDIO_INFO_DATA0 + i] = 0x0u;
+    s->dptx[DP_TX_AUDIO_CONTROL]  = 0x1u; /* Enable DP TX Audio */
 
     s->blend[V_BLEND_OUTPUT_VID_FMT]   = 0x0u;
     s->blend[V_BLEND_LAYER0_CTRL]      = 0x2u;
@@ -212,8 +256,9 @@ static int dp_enable_live_video(int memfd, dp_live_state_t *s) {
     usleep(1000);
     s->avbuf[AV_BUF_SRST_REG] = 0x0u;
     s->active = true;
-    printf("[ag_gc_host] DisplayPort switched to PL Live Video + Live Audio (AV_OUT=0x%08X)\n",
-           s->avbuf[AV_BUF_OUTPUT]);
+    printf("[ag_gc_host] DisplayPort switched to PL Live Video + Live Audio (AV_OUT=0x%08X CLK=0x%X AUD_CTRL=0x%X M=%u N=%u BW=0x%02X)\n",
+           s->avbuf[AV_BUF_OUTPUT], s->avbuf[AV_BUF_CLK_SRC], s->dptx[DP_TX_AUDIO_CONTROL],
+           m_aud, n_aud, link_bw);
     return 0;
 }
 
@@ -237,8 +282,15 @@ static void dp_restore_fb(dp_live_state_t *s) {
         s->blend[V_BLEND_IN1CSC_OFFSET0 + i] = s->bl_in1_off[i];
         s->blend[V_BLEND_IN2CSC_OFFSET0 + i] = s->bl_in2_off[i];
     }
+    s->dptx[DP_TX_AUDIO_CONTROL]  = 0x0u;
+    s->dptx[DP_TX_AUDIO_CHANNELS] = s->dp_aud_ch;
+    s->dptx[DP_TX_M_AUD]          = s->dp_m_aud;
+    s->dptx[DP_TX_N_AUD]          = s->dp_n_aud;
+    for (int i = 0; i < 8; i++) s->dptx[DP_TX_AUDIO_INFO_DATA0 + i] = s->dp_aud_info[i];
+    s->dptx[DP_TX_AUDIO_CONTROL]  = s->dp_aud_ctrl;
     usleep(1000);
     s->avbuf[AV_BUF_SRST_REG] = 0x0u;
+    munmap((void *)s->dptx,  0x1000);
     munmap((void *)s->blend, 0x1000);
     munmap((void *)s->avbuf, 0x1000);
     s->active = false;
@@ -416,6 +468,7 @@ int main(int argc, char **argv) {
     const char *dsp_coef   = NULL;
     const char *font_path  = NULL;
     const char *mcard_path = NULL;
+    const char *pad_file   = NULL;
     int selftest = 0;
     int run_secs = 0;
     int use_dp   = 1;
@@ -428,6 +481,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--dsp-coef") && i + 1 < argc) dsp_coef = argv[++i];
         else if (!strcmp(argv[i], "--font") && i + 1 < argc) font_path = argv[++i];
         else if (!strcmp(argv[i], "--memcard") && i + 1 < argc) mcard_path = argv[++i];
+        else if (!strcmp(argv[i], "--pad-file") && i + 1 < argc) pad_file = argv[++i];
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) run_secs = atoi(argv[++i]);
         else if (!media_path) media_path = argv[i];
     }
@@ -655,6 +709,16 @@ int main(int argc, char **argv) {
             if (rt_out >= 200U) pad_btns |= GC_BTN_R;
             mmio[REG_PAD0_LO] = ((pad_btns & 0xFFFFU) << 16) | ((uint32_t)sx << 8) | sy;
             mmio[REG_PAD0_HI] = ((uint32_t)cx << 24) | ((uint32_t)cy << 16) | ((uint32_t)lt_out << 8) | rt_out;
+        } else if (pad_file && (ticks % 40 == 0)) {
+            FILE *pf = fopen(pad_file, "r");
+            if (pf) {
+                unsigned int pb = 0, psx = 128, psy = 128, pcx = 128, pcy = 128, plt = 0, prt = 0;
+                if (fscanf(pf, "%x %u %u %u %u %u %u", &pb, &psx, &psy, &pcx, &pcy, &plt, &prt) >= 1) {
+                    mmio[REG_PAD0_LO] = ((pb & 0xFFFFU) << 16) | ((psx & 0xFFU) << 8) | (psy & 0xFFU);
+                    mmio[REG_PAD0_HI] = ((pcx & 0xFFU) << 24) | ((pcy & 0xFFU) << 16) | ((plt & 0xFFU) << 8) | (prt & 0xFFU);
+                }
+                fclose(pf);
+            }
         }
 
         usleep(500);
