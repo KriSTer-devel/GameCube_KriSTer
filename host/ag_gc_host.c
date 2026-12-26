@@ -116,10 +116,90 @@ static inline uint32_t rd_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 static inline void wr_be32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)(v);
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    vp[0] = (uint8_t)(v >> 24);
+    vp[1] = (uint8_t)(v >> 16);
+    vp[2] = (uint8_t)(v >> 8);
+    vp[3] = (uint8_t)(v);
+}
+
+
+/* Safe Device-nGnRnE DDR4 accessors (avoids ARM64 dc zva / unaligned stp SIGBUS on /dev/mem O_SYNC) */
+static void ddr_memset(uint8_t *dst, uint8_t val, size_t n) {
+    size_t i = 0;
+    while (i < n && (((uintptr_t)(dst + i)) & 3U) != 0) {
+        ((volatile uint8_t *)dst)[i] = val;
+        i++;
+    }
+    uint32_t w = (uint32_t)val | ((uint32_t)val << 8) | ((uint32_t)val << 16) | ((uint32_t)val << 24);
+    volatile uint32_t *d32 = (volatile uint32_t *)(dst + i);
+    size_t words = (n - i) >> 2;
+    for (size_t j = 0; j < words; j++) d32[j] = w;
+    i += words << 2;
+    while (i < n) {
+        ((volatile uint8_t *)dst)[i] = val;
+        i++;
+    }
+}
+
+static void ddr_memcpy_to(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t i = 0;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 3U) == 0) {
+        volatile uint32_t *d32 = (volatile uint32_t *)dst;
+        const uint32_t *s32 = (const uint32_t *)src;
+        size_t words = n >> 2;
+        for (size_t j = 0; j < words; j++) d32[j] = s32[j];
+        i = words << 2;
+    }
+    while (i < n) {
+        ((volatile uint8_t *)dst)[i] = src[i];
+        i++;
+    }
+}
+
+static void ddr_memcpy_from(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t i = 0;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 3U) == 0) {
+        uint32_t *d32 = (uint32_t *)dst;
+        const volatile uint32_t *s32 = (const volatile uint32_t *)src;
+        size_t words = n >> 2;
+        for (size_t j = 0; j < words; j++) d32[j] = s32[j];
+        i = words << 2;
+    }
+    while (i < n) {
+        dst[i] = ((const volatile uint8_t *)src)[i];
+        i++;
+    }
+}
+
+static ssize_t ddr_pread(int fd, uint8_t *dst, size_t len, off_t off) {
+    static uint8_t bounce[65536];
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > sizeof(bounce)) chunk = sizeof(bounce);
+        ssize_t r = pread(fd, bounce, chunk, off + (off_t)done);
+        if (r < 0) return done > 0 ? (ssize_t)done : -1;
+        if (r == 0) break;
+        ddr_memcpy_to(dst + done, bounce, (size_t)r);
+        done += (size_t)r;
+    }
+    return (ssize_t)done;
+}
+
+static ssize_t ddr_pwrite(int fd, const uint8_t *src, size_t len, off_t off) {
+    static uint8_t bounce[65536];
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > sizeof(bounce)) chunk = sizeof(bounce);
+        ddr_memcpy_from(bounce, src + done, chunk);
+        ssize_t w = pwrite(fd, bounce, chunk, off + (off_t)done);
+        if (w < 0) return done > 0 ? (ssize_t)done : -1;
+        if (w == 0) break;
+        done += (size_t)w;
+    }
+    return (ssize_t)done;
 }
 
 static volatile uint32_t *map_page(int memfd, uint64_t phys) {
@@ -347,7 +427,7 @@ static int load_dol_into_mem1(int fd, uint32_t dol_off, uint8_t *mem1, gc_boot_i
     if (bss_size) {
         uint32_t pa = bss_addr & 0x01FFFFFFU;
         if (pa + bss_size <= GC_MEM1_SIZE)
-            memset(mem1 + pa, 0, bss_size);
+            ddr_memset(mem1 + pa, 0, bss_size);
         if (bss_addr + bss_size > max_end) max_end = bss_addr + bss_size;
     }
     for (int i = 0; i < 18; i++) {
@@ -360,7 +440,7 @@ static int load_dol_into_mem1(int fd, uint32_t dol_off, uint8_t *mem1, gc_boot_i
             fprintf(stderr, "ERROR: DOL section %d (0x%08X + 0x%X) exceeds 24 MB MEM1\n", i, addr, size);
             return -1;
         }
-        ssize_t got = pread(fd, mem1 + pa, size, dol_off + foff);
+        ssize_t got = ddr_pread(fd, mem1 + pa, size, dol_off + foff);
         if (got != (ssize_t)size) {
             fprintf(stderr, "ERROR: short read on DOL section %d (%zd/%u)\n", i, got, size);
             return -1;
@@ -374,7 +454,7 @@ static int load_dol_into_mem1(int fd, uint32_t dol_off, uint8_t *mem1, gc_boot_i
 
 static int stage_media_into_mem1(int fd, const char *path, uint8_t *mem1, gc_boot_info_t *info) {
     memset(info, 0, sizeof(*info));
-    memset(mem1, 0, 0x3100);
+    ddr_memset(mem1, 0, 0x3100);
 
     struct stat st;
     if (fstat(fd, &st) != 0) { perror("fstat"); return -1; }
@@ -395,16 +475,16 @@ static int stage_media_into_mem1(int fd, const char *path, uint8_t *mem1, gc_boo
         uint32_t fst_max = rd_be32(probe + 0x42C);
         if (fst_max < info->fst_size) fst_max = info->fst_size;
 
-        memcpy(mem1, probe, 0x20);
+        ddr_memcpy_to(mem1, probe, 0x20);
         uint32_t fst_pa = (GC_MEM1_SIZE - ((fst_max + 0xFFU) & ~0xFFU)) & ~0x1FU;
         if (info->fst_size > 0 && fst_pa + info->fst_size <= GC_MEM1_SIZE) {
-            if (pread(fd, mem1 + fst_pa, info->fst_size, info->fst_off) != (ssize_t)info->fst_size) {
+            if (ddr_pread(fd, mem1 + fst_pa, info->fst_size, info->fst_off) != (ssize_t)info->fst_size) {
                 perror("pread FST");
                 return -1;
             }
         }
         uint32_t bi2_pa = (fst_pa - 0x2000U) & ~0x1FU;
-        (void)pread(fd, mem1 + bi2_pa, 0x2000, 0x0440);
+        (void)ddr_pread(fd, mem1 + bi2_pa, 0x2000, 0x0440);
 
         if (load_dol_into_mem1(fd, info->dol_off, mem1, info) != 0) return -1;
 
@@ -463,6 +543,7 @@ static void load_bram_file(volatile uint32_t *mmio, uint32_t target_sel, const c
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     const char *media_path = NULL;
     const char *dsp_rom    = NULL;
     const char *dsp_coef   = NULL;
@@ -538,11 +619,11 @@ int main(int argc, char **argv) {
     load_bram_file(mmio, 2, font_path, 4);
 
     /* Stage 2 MB EXI Slot A Memory Card at 0x4300_0000 (blank 0xFF or loaded from --memcard) */
-    memset(ddr + GC_MCARD_OFF, 0xFF, GC_MCARD_SIZE);
+    ddr_memset(ddr + GC_MCARD_OFF, 0xFF, GC_MCARD_SIZE);
     if (mcard_path) {
         int mc_fd = open(mcard_path, O_RDONLY);
         if (mc_fd >= 0) {
-            ssize_t got = pread(mc_fd, ddr + GC_MCARD_OFF, GC_MCARD_SIZE, 0);
+            ssize_t got = ddr_pread(mc_fd, ddr + GC_MCARD_OFF, GC_MCARD_SIZE, 0);
             close(mc_fd);
             printf("[ag_gc_host] Loaded %zd bytes into Slot A MemCard (0x43000000) from %s\n",
                    got > 0 ? got : 0, mcard_path);
@@ -592,9 +673,9 @@ int main(int argc, char **argv) {
             uint32_t dst_pa   = mmio[REG_DI_MEM_ADDR] & 0x01FFFFFFU;
             uint32_t len      = mmio[REG_DI_LENGTH];
             if (len > 0 && dst_pa + len <= GC_MEM1_SIZE) {
-                ssize_t got = pread(media_fd, ddr + dst_pa, len, (off_t)disc_off);
+                ssize_t got = ddr_pread(media_fd, ddr + dst_pa, len, (off_t)disc_off);
                 if (got < 0) got = 0;
-                if ((uint32_t)got < len) memset(ddr + dst_pa + got, 0, len - (uint32_t)got);
+                if ((uint32_t)got < len) ddr_memset(ddr + dst_pa + got, 0, len - (uint32_t)got);
             }
             __sync_synchronize();
             mmio[REG_CTRL] = 3; /* di_done_pulse=1, gc_rst_n=1 */
@@ -739,7 +820,7 @@ int main(int argc, char **argv) {
     if (mcard_path) {
         int mc_fd = open(mcard_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (mc_fd >= 0) {
-            ssize_t wr = pwrite(mc_fd, ddr + GC_MCARD_OFF, GC_MCARD_SIZE, 0);
+            ssize_t wr = ddr_pwrite(mc_fd, ddr + GC_MCARD_OFF, GC_MCARD_SIZE, 0);
             fsync(mc_fd);
             close(mc_fd);
             printf("[ag_gc_host] Saved %zd bytes from Slot A MemCard -> %s\n",
