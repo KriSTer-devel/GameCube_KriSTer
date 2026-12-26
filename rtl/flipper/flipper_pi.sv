@@ -27,6 +27,7 @@ module flipper_pi
     input  logic        irq_pe_token,
     input  logic        irq_pe_finish,
     input  logic        irq_cp,
+    input  logic        pi_err_pulse,
 
     // Write-Gather Pipe 32-Byte Burst Pulse
     input  logic        wgp_burst32,
@@ -86,6 +87,7 @@ module flipper_pi
             pi_fifo_reset_pulse <= 1'b0;
         end else begin
             pi_fifo_reset_pulse <= 1'b0;
+            if (pi_err_pulse) latched_err <= 1'b1;
 
             // Advance PI FIFO write pointer on 32-byte gather burst
             if (wgp_burst32) begin

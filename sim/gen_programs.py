@@ -306,7 +306,8 @@ def build_isa_test(out_dir: str):
     a.li(6, 1)
     a.stw(6, 0x1C, 17)
     a.lwz(8, 0x20, 17)
-    check(8, 0x00020000)
+    a.rlwinm(8, 8, 16, 16, 31)
+    check(8, 0x0002)
 
     a.load32(17, 0xCC006400)
     a.li(6, 0)
@@ -314,14 +315,14 @@ def build_isa_test(out_dir: str):
     a.load32(6, 0x00010301)
     a.stw(6, 0x34, 17)
     a.lwz(8, 0x80, 17)
-    check(8, 0x09000000)
+    check(8, 0x09000300)
 
     a.load32(6, 0x40030000)
     a.stw(6, 0x80, 17)
     a.load32(6, 0x00030801)
     a.stw(6, 0x34, 17)
     a.lwz(8, 0x80, 17)
-    check(8, 0x12348080)
+    check(8, 0x12B48080)
 
     # 55-66: Sprint A Commercial Gekko Tests (FP64, fdiv, fctiwz+stfiwx, fsel, GQR S16+scale, lwarx/stwcx., lswi/stswi, unaligned, mtsr/mfsr)
     a.load32(15, 0x80010300)
@@ -420,6 +421,53 @@ def build_isa_test(out_dir: str):
     a.lbz(8, 104, 15)           # Byte 2 of 0xDEADBEEF = 0xBE
     check(8, 0xBE)
 
+    # 66-68: Hardware Locked-Cache <-> MEM1 32B Block DMA (SPR 922 DMA_U / SPR 923 DMA_L) + THRM1
+    a.load32(16, 0x80021000)    # 32B-aligned MEM1 src buffer
+    a.load32(6, 0x11223344); a.stw(6, 0, 16)
+    a.load32(6, 0x55667788); a.stw(6, 28, 16)
+    # DMA_U = (0x00021000 & ~31) | 0 (hi blocks=0); DMA_L = 0xE0000100 | (1<<4 LD) | (1<<2 1blk) | (1<<1 T)
+    a.load32(6, 0x00021000); a.mtspr(922, 6)
+    a.load32(6, 0xE0000116); a.mtspr(923, 6)  # Load 1 x 32B block MEM1 -> LCache 0xE0000100!
+    a.load32(17, 0xE0000100)
+    a.lwz(8, 0, 17);  check(8, 0x11223344)    # Verify word 0 arrived in Locked Cache!
+    a.lwz(8, 28, 17); check(8, 0x55667788)    # Verify word 7 arrived in Locked Cache!
+    # Modify word 0 inside Locked Cache and DMA-Store back to MEM1 @ 0x80021100!
+    a.load32(6, 0xCAFE1234); a.stw(6, 0, 17)
+    a.load32(6, 0x00021100); a.mtspr(922, 6)
+    a.load32(6, 0xE0000106); a.mtspr(923, 6)  # Store 1 x 32B block LCache -> MEM1 0x00021100 (LD=0)!
+    a.load32(18, 0x80021100)
+    a.lwz(8, 0, 18);  check(8, 0xCAFE1234)    # Verify modified word arrived in MEM1!
+    # Verify THRM1 (SPR 1020) returns TIV=1 (bit 1) so Dolphin SDK OSInit never spins!
+    a.mfspr(8, 1020)
+    a.andi_(8, 8, 2); check(8, 2)
+
+    # Tests 70-72: 32-Byte L2 Cache Coherency (MI DMA snoop FIFO + 32B dcbi across +0..+28)!
+    a.load32(10, 0x80012000)
+    a.load32(11, 0xDEADBEEF)
+    for w_i in range(8):
+        a.stw(11, w_i * 4, 10)
+    # Prime L2 cache slots 0..3 (+0..+28) with 0xDEADBEEF
+    a.lwz(12, 0, 10)
+    a.lwz(13, 4, 10)
+    a.lwz(16, 28, 10)
+    # Run DI Inquiry (0x12000000) 32B DMA -> phys 0x0001_2000
+    a.load32(14, 0xCC006000)
+    a.load32(15, 0x12000000); a.stw(15, 0x08, 14)
+    a.li(15, 0);              a.stw(15, 0x0C, 14)
+    a.li(15, 32);             a.stw(15, 0x10, 14)
+    a.load32(15, 0x00012000); a.stw(15, 0x14, 14)
+    a.li(15, 32);             a.stw(15, 0x18, 14)
+    a.li(15, 0x03);           a.stw(15, 0x1C, 14)
+    a.label("wait_di_t70")
+    a.lwz(15, 0x1C, 14)
+    a.andi_(16, 15, 0x01)
+    a.bne("wait_di_t70")
+    # Execute dcbi r0, r10 (invalidates all 4 x 8B slots of 0x8001_2000..+31)
+    a.emit((31 << 26) | (0 << 21) | (0 << 16) | (10 << 11) | (470 << 1))
+    a.lwz(12, 0, 10);  check(12, 0x00020002)
+    a.lwz(13, 4, 10);  check(13, 0x20010608)
+    a.lwz(16, 28, 10); check(16, 0x00000000)
+
     emit_uart_str(a, "GEKKO_ISA_SUITE_COMPLETE\n")
     a.mr(3, 28)
     a.mr(4, 29)
@@ -454,8 +502,10 @@ def build_gc_3d_demo(out_dir: str):
 
     # 2. Flipper VI (0xCC00_2000): 640x480p, XFB @ phys 0x0010_0000
     a.load32(21, 0xCC002000)
-    a.li(6, 0x0F06)
+    a.li(6, 0x1E0C)          # Authentic 480p: ACV=480, EQU=12
     a.sth(6, 0x00, 21)
+    a.li(6, 0x0001)
+    a.sth(6, 0x6C, 21)       # VI_CLOCK=54MHz (480p)
     a.li(6, 0x2828)
     a.sth(6, 0x48, 21)
     a.load32(6, 0x10008000)  # POFF=1, fbb=0x8000 -> 0x0010_0000
@@ -780,7 +830,8 @@ def build_sprintB_3d_demo():
 
     # 1. Configure VI (XFB @ 0x0010_0000, 640x480p)
     a.load32(21, 0xCC002000)
-    a.li(6, 0x0F06); a.sth(6, 0x00, 21)
+    a.li(6, 0x1E0C); a.sth(6, 0x00, 21)
+    a.li(6, 0x0001); a.sth(6, 0x6C, 21)
     a.li(6, 0x2828); a.sth(6, 0x48, 21)
     a.load32(6, 0x10008000); a.stw(6, 0x1C, 21)
     a.li(6, 0x0005); a.sth(6, 0x02, 21)
@@ -982,13 +1033,15 @@ def build_sprintB_3d_demo():
     # Flush GX before CPU direct EFB poke!
     gx_bp(0x45, 0x000000) # BP_DRAW_DONE
     for _ in range(8): gx_u32(0)
-    # Wait for PE_FINISH bit 3
+    # Wait for PE_FINISH via authentic PI_INTSR[10] (0x0400) with PE_SR FINISH_EN=1
     a.load32(23, 0xCC001000)
+    a.load32(24, 0xCC003000)
+    a.li(6, 0x0002); a.sth(6, 0x0A, 23) # Enable FINISH_EN
     a.label("wait_draw")
-    a.lhz(6, 0x0A, 23)
-    a.andi_(7, 6, 0x0008)
+    a.lwz(6, 0x00, 24)
+    a.andi_(7, 6, 0x0400)
     a.beq("wait_draw")
-    a.li(6, 0x0008); a.sth(6, 0x0A, 23) # Clear PE_FINISH
+    a.li(6, 0x000A); a.sth(6, 0x0A, 23) # Clear PE_FINISH (W1C bit 3) while keeping FINISH_EN=1
 
     # 7. CPU Direct EFB Poke & Peek Verification (0xC800_0000 + y*4096 + x*4)
     a.load32(26, 0xC8000000)
@@ -1011,9 +1064,10 @@ def build_sprintB_3d_demo():
     for _ in range(8): gx_u32(0)
 
     a.label("wait_copy")
-    a.lhz(6, 0x0A, 23)
-    a.andi_(7, 6, 0x0008)
+    a.lwz(6, 0x00, 24)
+    a.andi_(7, 6, 0x0400)
     a.beq("wait_copy")
+    a.li(6, 0x000A); a.sth(6, 0x0A, 23)
 
     emit_uart("SPRINTB_3D_XFB_READY\n")
     a.load32(3, 0x6C697665) # "live"

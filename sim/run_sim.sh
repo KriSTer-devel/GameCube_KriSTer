@@ -21,7 +21,7 @@ python3 "$REPO/sim/gen_programs.py" "$BUILD"
 echo "[2/4] Verilating 100% PL GameCube RTL (gamecube_top) -> C++..."
 rm -rf "$BUILD/obj_dir" "$BUILD/obj_o"
 mkdir -p "$BUILD/obj_dir" "$BUILD/obj_o"
-"$VERILATOR" --cc --exe --compiler gcc -O2 --output-split 10000 --output-split-cfuncs 500 \
+"$VERILATOR" --cc --exe --compiler gcc -O3 --x-assign fast --x-initial fast --output-split 10000 --output-split-cfuncs 500 \
   --Mdir "$BUILD/obj_dir" \
   -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME -Wno-WIDTHEXPAND \
   --top-module gamecube_top \
@@ -33,9 +33,12 @@ mkdir -p "$BUILD/obj_dir" "$BUILD/obj_o"
   "$REPO/rtl/flipper/flipper_pi.sv" \
   "$REPO/rtl/flipper/flipper_mi.sv" \
   "$REPO/rtl/flipper/flipper_vi.sv" \
-  "$REPO/rtl/flipper/flipper_exi.sv" \
+  "$REPO/rtl/flipper/flipper_exi_dma.sv" \
   "$REPO/rtl/flipper/flipper_si.sv" \
-  "$REPO/rtl/flipper/flipper_di.sv" \
+  "$REPO/rtl/flipper/flipper_di_dma.sv" \
+  "$REPO/rtl/flipper/flipper_ai.sv" \
+  "$REPO/rtl/flipper/flipper_dsp_core.sv" \
+  "$REPO/rtl/flipper/flipper_dsp.sv" \
   "$REPO/rtl/flipper/flipper_gx_xf.sv" \
   "$REPO/rtl/flipper/flipper_gx_tex.sv" \
   "$REPO/rtl/flipper/flipper_gx_tev.sv" \
@@ -52,7 +55,7 @@ for f in "${SRCS[@]}"; do
   base=$(basename "$f" .cpp)
   obj="$BUILD/obj_o/${base}.o"
   OBJS+=("$obj")
-  OPT="-O2"
+  OPT="-O3 -march=native"
   if [ "$(stat -c%s "$f")" -gt 3000000 ]; then OPT="-O1"; fi
   g++ $OPT -std=gnu++20 -pthread -I"$BUILD/obj_dir" -I"$VINC" -I"$VINC/vltstd" \
     -DVERILATOR=1 -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 \

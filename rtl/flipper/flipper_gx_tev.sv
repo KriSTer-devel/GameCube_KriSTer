@@ -23,6 +23,7 @@ module flipper_gx_tev (
     output logic        out_valid,
     output logic        out_alpha_pass,
     output logic [7:0]  out_r, out_g, out_b, out_a,
+    output logic [23:0] out_ztex,
 
     // Per-stage Texture Fetch Interface (to flipper_gx_tex)
     output logic        tex_req_valid,
@@ -42,6 +43,8 @@ module flipper_gx_tev (
     logic [23:0] tev_order     [0:7];     // BP 0x28..0x2F (2 stages per reg)
     logic [23:0] tev_ksel      [0:7];     // BP 0xF6..0xFD (2 stages per reg)
     logic [23:0] bp_alpha_test;           // BP 0xF3
+    logic [23:0] bp_ztex0;                // BP 0xF4: ZTex 24-bit bias
+    logic [1:0]  bp_ztex_type;            // BP 0xF5[1:0]: 0=Z8, 1=Z16, 2=Z24
 
     // 4 TEV Color Registers (CPrev=0, C0=1, C1=2, C2=3) + 4 Konst Colors (K0..K3)
     logic signed [11:0] creg_init_r [0:3], creg_init_g [0:3], creg_init_b [0:3], creg_init_a [0:3];
@@ -62,10 +65,12 @@ module flipper_gx_tev (
             end
             for (idx = 0; idx < 8; idx = idx + 1) begin
                 tev_order[idx] <= 24'd0;
-                tev_ksel[idx]  <= 24'd0;
+                tev_ksel[idx]  <= idx[0] ? 24'h00000E : 24'h000004; // Identity swap table (R=0,G=1,B=2,A=3)
             end
             // Default Alpha Test: comp0=ALWAYS(7), comp1=ALWAYS(7), logic=AND(0) -> always pass
             bp_alpha_test <= 24'h3F0000;
+            bp_ztex0      <= 24'd0;
+            bp_ztex_type  <= 2'd0;
             for (idx = 0; idx < 4; idx = idx + 1) begin
                 creg_init_r[idx] <= 12'sd0; creg_init_g[idx] <= 12'sd0;
                 creg_init_b[idx] <= 12'sd0; creg_init_a[idx] <= 12'sd255;
@@ -104,6 +109,10 @@ module flipper_gx_tev (
                 end
             end else if (bp_reg == 8'hF3) begin
                 bp_alpha_test <= bp_val;
+            end else if (bp_reg == 8'hF4) begin
+                bp_ztex0 <= bp_val;
+            end else if (bp_reg == 8'hF5) begin
+                bp_ztex_type <= bp_val[1:0];
             end else if (bp_reg >= 8'hF6 && bp_reg <= 8'hFD) begin
                 tev_ksel[bp_reg[2:0] - 3'd6] <= bp_val;
             end
@@ -184,11 +193,13 @@ module flipper_gx_tev (
     // -------------------------------------------------------------------------
     // Sequential 1-Stage-Per-Clock TEV Evaluator + On-Demand Multi-Map TEX Fetch
     // -------------------------------------------------------------------------
-    typedef enum logic [1:0] {
+    typedef enum logic [2:0] {
         TEV_IDLE,
         TEV_CHECK_TEX,
         TEV_WAIT_TEX,
-        TEV_EXEC
+        TEV_LOAD_IN,
+        TEV_EXEC,
+        TEV_FINAL
     } tev_state_t;
 
     tev_state_t tst;
@@ -256,6 +267,27 @@ module flipper_gx_tev (
         endcase
     end
 
+    // TEV Swap Table (BP 0xF6..0xFD bits [3:0], indexed by aenv[1:0] rswap / aenv[3:2] tswap)
+    function automatic logic [7:0] swap_ch(input logic [1:0] sel, input logic [7:0] r, input logic [7:0] g, input logic [7:0] b, input logic [7:0] a);
+        case (sel)
+            2'd0: swap_ch = r;
+            2'd1: swap_ch = g;
+            2'd2: swap_ch = b;
+            2'd3: swap_ch = a;
+        endcase
+    endfunction
+
+    wire [1:0] rswap_id = aenv[1:0];
+    wire [1:0] tswap_id = aenv[3:2];
+    wire [7:0] sw_ras_r = swap_ch(tev_ksel[{rswap_id, 1'b0}][1:0], l_ras_r, l_ras_g, l_ras_b, l_ras_a);
+    wire [7:0] sw_ras_g = swap_ch(tev_ksel[{rswap_id, 1'b0}][3:2], l_ras_r, l_ras_g, l_ras_b, l_ras_a);
+    wire [7:0] sw_ras_b = swap_ch(tev_ksel[{rswap_id, 1'b1}][1:0], l_ras_r, l_ras_g, l_ras_b, l_ras_a);
+    wire [7:0] sw_ras_a = swap_ch(tev_ksel[{rswap_id, 1'b1}][3:2], l_ras_r, l_ras_g, l_ras_b, l_ras_a);
+    wire [7:0] sw_tex_r = swap_ch(tev_ksel[{tswap_id, 1'b0}][1:0], l_tex_r, l_tex_g, l_tex_b, l_tex_a);
+    wire [7:0] sw_tex_g = swap_ch(tev_ksel[{tswap_id, 1'b0}][3:2], l_tex_r, l_tex_g, l_tex_b, l_tex_a);
+    wire [7:0] sw_tex_b = swap_ch(tev_ksel[{tswap_id, 1'b1}][1:0], l_tex_r, l_tex_g, l_tex_b, l_tex_a);
+    wire [7:0] sw_tex_a = swap_ch(tev_ksel[{tswap_id, 1'b1}][3:2], l_tex_r, l_tex_g, l_tex_b, l_tex_a);
+
     function automatic logic [23:0] sel_c_in(input logic [3:0] s);
         case (s)
             4'd0:  sel_c_in = {clamp8_s12(cr[0]), clamp8_s12(cg[0]), clamp8_s12(cb[0])};
@@ -266,10 +298,10 @@ module flipper_gx_tev (
             4'd5:  sel_c_in = {3{clamp8_s12(ca[2])}};
             4'd6:  sel_c_in = {clamp8_s12(cr[3]), clamp8_s12(cg[3]), clamp8_s12(cb[3])};
             4'd7:  sel_c_in = {3{clamp8_s12(ca[3])}};
-            4'd8:  sel_c_in = {l_tex_r, l_tex_g, l_tex_b};
-            4'd9:  sel_c_in = {3{l_tex_a}};
-            4'd10: sel_c_in = {l_ras_r, l_ras_g, l_ras_b};
-            4'd11: sel_c_in = {3{l_ras_a}};
+            4'd8:  sel_c_in = {sw_tex_r, sw_tex_g, sw_tex_b};
+            4'd9:  sel_c_in = {3{sw_tex_a}};
+            4'd10: sel_c_in = {sw_ras_r, sw_ras_g, sw_ras_b};
+            4'd11: sel_c_in = {3{sw_ras_a}};
             4'd12: sel_c_in = 24'hFF_FF_FF;
             4'd13: sel_c_in = 24'h80_80_80;
             4'd14: sel_c_in = {konst_r, konst_g, konst_b};
@@ -283,8 +315,8 @@ module flipper_gx_tev (
             3'd1: sel_a_in = clamp8_s12(ca[1]);
             3'd2: sel_a_in = clamp8_s12(ca[2]);
             3'd3: sel_a_in = clamp8_s12(ca[3]);
-            3'd4: sel_a_in = l_tex_a;
-            3'd5: sel_a_in = l_ras_a;
+            3'd4: sel_a_in = sw_tex_a;
+            3'd5: sel_a_in = sw_ras_a;
             3'd6: sel_a_in = konst_a;
             3'd7: sel_a_in = 8'd0;
         endcase
@@ -322,10 +354,16 @@ module flipper_gx_tev (
         endcase
     end
 
-    wire signed [11:0] next_r = tev_stage_calc(ca_rgb[23:16], cb_rgb[23:16], cc_rgb[23:16], cd_r, cenv[18], cenv[17:16], cenv[21:20], cenv[19]);
-    wire signed [11:0] next_g = tev_stage_calc(ca_rgb[15:8],  cb_rgb[15:8],  cc_rgb[15:8],  cd_g, cenv[18], cenv[17:16], cenv[21:20], cenv[19]);
-    wire signed [11:0] next_b = tev_stage_calc(ca_rgb[7:0],   cb_rgb[7:0],   cc_rgb[7:0],   cd_b, cenv[18], cenv[17:16], cenv[21:20], cenv[19]);
-    wire signed [11:0] next_a = tev_stage_calc(aa_v, ab_v, ac_v, ad_s, aenv[18], aenv[17:16], aenv[21:20], aenv[19]);
+    // Pipeline stage registers between input/swap/konst mux and DSP combiner (108 MHz timing closure!)
+    logic [23:0]        ca_rgb_r, cb_rgb_r, cc_rgb_r;
+    logic signed [11:0] cd_r_r, cd_g_r, cd_b_r, ad_s_r;
+    logic [7:0]         aa_r, ab_r, ac_r;
+    logic [23:0]        cenv_r, aenv_r;
+
+    wire signed [11:0] next_r = tev_stage_calc(ca_rgb_r[23:16], cb_rgb_r[23:16], cc_rgb_r[23:16], cd_r_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+    wire signed [11:0] next_g = tev_stage_calc(ca_rgb_r[15:8],  cb_rgb_r[15:8],  cc_rgb_r[15:8],  cd_g_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+    wire signed [11:0] next_b = tev_stage_calc(ca_rgb_r[7:0],   cb_rgb_r[7:0],   cc_rgb_r[7:0],   cd_b_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+    wire signed [11:0] next_a = tev_stage_calc(aa_r, ab_r, ac_r, ad_s_r, aenv_r[18], aenv_r[17:16], aenv_r[21:20], aenv_r[19]);
 
     integer     idx2;
     logic [7:0] fin_a;
@@ -338,6 +376,7 @@ module flipper_gx_tev (
             out_valid      <= 1'b0;
             out_alpha_pass <= 1'b1;
             out_r <= 8'd0; out_g <= 8'd0; out_b <= 8'd0; out_a <= 8'd255;
+            out_ztex <= 24'd0;
             l_ras_r <= 0; l_ras_g <= 0; l_ras_b <= 0; l_ras_a <= 0;
             l_tex_r <= 8'hFF; l_tex_g <= 8'hFF; l_tex_b <= 8'hFF; l_tex_a <= 8'hFF;
             l_u <= 16'sd0; l_v <= 16'sd0;
@@ -347,6 +386,10 @@ module flipper_gx_tev (
             tex_req_v     <= 16'sd0;
             tex_valid_cur <= 1'b0;
             tex_map_cur   <= 3'd0;
+            ca_rgb_r <= 24'd0; cb_rgb_r <= 24'd0; cc_rgb_r <= 24'd0;
+            cd_r_r <= 12'sd0; cd_g_r <= 12'sd0; cd_b_r <= 12'sd0; ad_s_r <= 12'sd0;
+            aa_r <= 8'd0; ab_r <= 8'd0; ac_r <= 8'd0;
+            cenv_r <= 24'd0; aenv_r <= 24'd0;
             for (idx2 = 0; idx2 < 4; idx2 = idx2 + 1) begin
                 cr[idx2] <= 0; cg[idx2] <= 0; cb[idx2] <= 0; ca[idx2] <= 0;
             end
@@ -381,7 +424,7 @@ module flipper_gx_tev (
                         tex_map_cur   <= stg_tex_map;
                         tst           <= TEV_WAIT_TEX;
                     end else begin
-                        tst <= TEV_EXEC;
+                        tst <= TEV_LOAD_IN;
                     end
                 end
 
@@ -392,39 +435,60 @@ module flipper_gx_tev (
                         l_tex_b       <= tex_resp_b;
                         l_tex_a       <= tex_resp_a;
                         tex_valid_cur <= 1'b1;
-                        tst           <= TEV_EXEC;
+                        tst           <= TEV_LOAD_IN;
                     end
                 end
 
+                TEV_LOAD_IN: begin
+                    ca_rgb_r <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
+                    cd_r_r   <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
+                    aa_r     <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
+                    ad_s_r   <= ad_s;
+                    cenv_r   <= cenv;   aenv_r   <= aenv;
+                    tst      <= TEV_EXEC;
+                end
+
                 TEV_EXEC: begin
-                    cr[cenv[23:22]] <= next_r;
-                    cg[cenv[23:22]] <= next_g;
-                    cb[cenv[23:22]] <= next_b;
-                    ca[aenv[23:22]] <= next_a;
+                    cr[cenv_r[23:22]] <= next_r;
+                    cg[cenv_r[23:22]] <= next_g;
+                    cb[cenv_r[23:22]] <= next_b;
+                    ca[aenv_r[23:22]] <= next_a;
 
                     if (stg == num_stages_m1) begin
-                        tst <= TEV_IDLE;
-                        out_r <= (cenv[23:22] == 2'd0) ? clamp8_s12(next_r) : clamp8_s12(cr[0]);
-                        out_g <= (cenv[23:22] == 2'd0) ? clamp8_s12(next_g) : clamp8_s12(cg[0]);
-                        out_b <= (cenv[23:22] == 2'd0) ? clamp8_s12(next_b) : clamp8_s12(cb[0]);
-                        fin_a  = (aenv[23:22] == 2'd0) ? clamp8_s12(next_a) : clamp8_s12(ca[0]);
-                        out_a <= fin_a;
-
-                        ac0 = alpha_cmp(bp_alpha_test[18:16], fin_a, bp_alpha_test[7:0]);
-                        ac1 = alpha_cmp(bp_alpha_test[21:19], fin_a, bp_alpha_test[15:8]);
-                        case (bp_alpha_test[23:22])
-                            2'd0: apass = ac0 & ac1;
-                            2'd1: apass = ac0 | ac1;
-                            2'd2: apass = ac0 ^ ac1;
-                            2'd3: apass = ~(ac0 ^ ac1);
-                        endcase
-                        out_alpha_pass <= apass;
-                        out_valid      <= 1'b1;
+                        tst <= TEV_FINAL;
                     end else begin
                         stg <= stg + 4'd1;
                         tst <= TEV_CHECK_TEX;
                     end
                 end
+
+                TEV_FINAL: begin
+                    out_r <= clamp8_s12(cr[0]);
+                    out_g <= clamp8_s12(cg[0]);
+                    out_b <= clamp8_s12(cb[0]);
+                    fin_a  = clamp8_s12(ca[0]);
+                    out_a <= fin_a;
+                    // Authentic Flipper Z-Texture (BP 0xF4/0xF5) from last TEV stage texel:
+                    // Z8=A, Z16={A,R}, Z24={A,R,G} + 24-bit bias
+                    case (bp_ztex_type)
+                        2'd0:   out_ztex <= {16'd0, l_tex_a} + bp_ztex0;
+                        2'd1:   out_ztex <= {8'd0,  l_tex_a, l_tex_r} + bp_ztex0;
+                        default: out_ztex <= {l_tex_a, l_tex_r, l_tex_g} + bp_ztex0;
+                    endcase
+
+                    ac0 = alpha_cmp(bp_alpha_test[18:16], fin_a, bp_alpha_test[7:0]);
+                    ac1 = alpha_cmp(bp_alpha_test[21:19], fin_a, bp_alpha_test[15:8]);
+                    case (bp_alpha_test[23:22])
+                        2'd0: apass = ac0 & ac1;
+                        2'd1: apass = ac0 | ac1;
+                        2'd2: apass = ac0 ^ ac1;
+                        2'd3: apass = ~(ac0 ^ ac1);
+                    endcase
+                    out_alpha_pass <= apass;
+                    out_valid      <= 1'b1;
+                    tst            <= TEV_IDLE;
+                end
+                default: tst <= TEV_IDLE;
             endcase
         end
     end

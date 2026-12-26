@@ -58,11 +58,30 @@ module flipper_vi #(
 
     // Decode Key VI Registers
     wire        vi_enb    = reg_file[1][0] && !reg_file[1][1];       // VI_DCR (0x02): ENB & !RST
-    wire [31:0] vi_tfbl   = {reg_file[14], reg_file[15]};            // 0x1C/0x1E
+    wire        vi_nin    = reg_file[1][2];                          // VI_DCR[2]: Non-Interlaced / Progressive
+    wire [1:0]  vi_fmt    = reg_file[1][9:8];                        // VI_DCR[9:8]: 0=NTSC, 1=PAL, 2=MPAL
+    // Authentic GameCube VI half-line total: NTSC 525 (480i) / 526 (NIN=1 progressive/240p), PAL 625 / 626!
+    wire [9:0]  v_total_vi = (vi_fmt == 2'd1) ? (vi_nin ? 10'd626 : 10'd625)
+                                              : (vi_nin ? 10'd526 : 10'd525);
+    wire [9:0]  vi_acv    = reg_file[0][13:4];                       // 0x00 VI_VTR[13:4]: active lines/field
+    wire [31:0] vi_tfbl   = {reg_file[14], reg_file[15]};            // 0x1C/0x1E Top Field Base Left
     wire        vi_poff   = vi_tfbl[28];
     wire [24:0] xfb_base  = vi_poff ? {vi_tfbl[19:0], 5'b00000} : {1'b0, vi_tfbl[23:0]};
+    wire [31:0] vi_bfbl   = {reg_file[18], reg_file[19]};            // 0x24/0x26 Bottom Field Base Left
+    wire        vi_bpoff  = vi_bfbl[28];
+    wire [24:0] bfbl_base = vi_bpoff ? {vi_bfbl[19:0], 5'b00000} : {1'b0, vi_bfbl[23:0]};
     wire [7:0]  hsw_std   = reg_file[36][7:0];                       // 0x48 VI_HSW[7:0] stride in 32B units
     wire [15:0] xfb_stride = (hsw_std == 8'd0) ? 16'd1280 : ({8'd0, hsw_std} << 5);
+    // 480i weave deinterlacer (even lines <- TFBL, odd lines <- BFBL) + 240p line-doubler
+    wire        vi_clk54      = reg_file[54][0];                     // 0x6C VI_CLOCK: 1=54MHz (480p), 0=27MHz (480i/240p)
+    wire        vi_480i_weave = !vi_nin && !vi_clk54 &&
+                                ((vi_acv != 10'd0 && vi_acv <= 10'd264) ||
+                                 (hsw_std >= 8'd70 && bfbl_base != 25'd0));
+    wire        vi_240p_dbl   =  vi_nin && !vi_clk54 && (hsw_std != 8'd0) &&
+                                 (vi_acv != 10'd0 && vi_acv <= 10'd264);
+    wire [9:0]  next_y        = v_cnt + 10'd1;
+    wire [9:0]  next_row_idx  = (vi_480i_weave || vi_240p_dbl) ? {1'b0, next_y[9:1]} : next_y;
+    wire [24:0] next_row_base = (vi_480i_weave && next_y[0] && (bfbl_base != 25'd0)) ? bfbl_base : xfb_base;
 
     // Display Interrupts DI0..DI3 (0x30..0x3E -> reg_file[24..31])
     logic [3:0] di_status;
@@ -173,6 +192,8 @@ module flipper_vi #(
             // MMIO Register Writes
             if (mmio_req && mmio_we) begin
                 reg_file[reg_idx] <= mmio_wdata;
+                // VI_DCR[1] RST clears DI status
+                if (reg_idx == 6'd1  &&  mmio_wdata[1])  di_status    <= 4'd0;
                 // DI0..DI3 high-half writes: writing 0 to bit 15 clears DI status!
                 if (reg_idx == 6'd24 && !mmio_wdata[15]) di_status[0] <= 1'b0;
                 if (reg_idx == 6'd26 && !mmio_wdata[15]) di_status[1] <= 1'b0;
@@ -204,7 +225,7 @@ module flipper_vi #(
                 // Advance H/V beam counters
                 if (h_cnt == H_TOTAL - 1) begin
                     h_cnt <= 10'd0;
-                    if (v_cnt == V_TOTAL - 1) begin
+                    if (v_cnt >= v_total_vi - 10'd1) begin
                         v_cnt          <= 10'd0;
                         vid_frame_done <= 1'b1;
                     end else begin
@@ -219,7 +240,7 @@ module flipper_vi #(
                 // Kick off DMA prefetch for NEXT active line at h_cnt == 0
                 // Line 0 is prefetched on v_cnt == V_TOTAL - 1; line y+1 on v_cnt == y (0..478)
                 if (vi_enb && (xfb_base != 25'd0) && (h_cnt == 10'd0)) begin
-                    if (v_cnt == V_TOTAL - 1) begin
+                    if (v_cnt >= v_total_vi - 10'd1) begin
                         dma_busy     <= 1'b1;
                         dma_bank     <= 1'b0;
                         dma_pair_idx <= 9'd0;
@@ -230,8 +251,8 @@ module flipper_vi #(
                         dma_busy     <= 1'b1;
                         dma_bank     <= ~v_cnt[0];
                         dma_pair_idx <= 9'd0;
-                        dma_line_y   <= v_cnt + 10'd1;
-                        dma_addr     <= xfb_base + ({15'd0, v_cnt + 10'd1} * {9'd0, xfb_stride});
+                        dma_line_y   <= next_y;
+                        dma_addr     <= next_row_base + ({15'd0, next_row_idx} * {9'd0, xfb_stride});
                         dma_req      <= 1'b1;
                     end
                 end

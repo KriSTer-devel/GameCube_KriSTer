@@ -10,7 +10,8 @@
 `timescale 1ns / 1ps
 
 module flipper_mi #(
-    parameter logic [31:0] DDR_BASE_ADDR = 32'h4000_0000
+    parameter logic [31:0] DDR_BASE_ADDR  = 32'h4000_0000,
+    parameter logic [31:0] ARAM_BASE_ADDR = 32'h4200_0000
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -47,7 +48,7 @@ module flipper_mi #(
     // Master 3: DSP / AI / ARAM-DMA / DI MEM1 Port (32-bit Big-Endian R/W)
     input  logic        dma_req,
     input  logic        dma_we,
-    input  logic [24:0] dma_addr,
+    input  logic [25:0] dma_addr,
     input  logic [31:0] dma_wdata,
     output logic        dma_ready,
     output logic [31:0] dma_rdata,
@@ -205,6 +206,13 @@ module flipper_mi #(
         to_axi_addr = DDR_BASE_ADDR + {7'd0, pa_safe[24:3], 3'b000};
     endfunction
 
+    function automatic logic [31:0] to_axi_addr26(input logic [25:0] pa);
+        if (pa[25])
+            to_axi_addr26 = ARAM_BASE_ADDR + {8'd0, pa[23:3], 3'b000};
+        else
+            to_axi_addr26 = to_axi_addr(pa[24:0]);
+    endfunction
+
     // Generalized 128-bit big-endian byte-lane packer (handles ANY offset 0..7 + size 1/2/4!)
     function automatic logic [127:0] pack_be128(
         input logic [2:0]  off,
@@ -347,7 +355,7 @@ module flipper_mi #(
                         ast           <= A_AR;
                     end else if (dma_req && !dma_ready) begin
                         cur_master <= 3'd3;
-                        cur_addr   <= dma_addr;
+                        cur_addr   <= dma_addr[24:0];
                         cur_size   <= 3'd4;
                         cur_wdata  <= dma_wdata;
                         cur_we     <= dma_we;
@@ -355,18 +363,18 @@ module flipper_mi #(
                         if (dma_we) begin
                             w128_tmp       = pack_be128(dma_addr[2:0], 3'd4, dma_wdata);
                             s16_tmp        = pack_strb16(dma_addr[2:0], 3'd4);
-                            m_axi_awaddr  <= to_axi_addr(dma_addr);
+                            m_axi_awaddr  <= to_axi_addr26(dma_addr);
                             m_axi_awvalid <= 1'b1;
                             m_axi_wdata   <= w128_tmp[63:0];
                             m_axi_wstrb   <= s16_tmp[7:0];
                             m_axi_wvalid  <= 1'b1;
                             aw_done       <= 1'b0;
                             w_done        <= 1'b0;
-                            l2_snoop_inval<= 1'b1;
-                            l2_snoop_addr <= dma_addr;
+                            l2_snoop_inval<= !dma_addr[25];
+                            l2_snoop_addr <= dma_addr[24:0];
                             ast           <= A_AW_W;
                         end else begin
-                            m_axi_araddr  <= to_axi_addr(dma_addr);
+                            m_axi_araddr  <= to_axi_addr26(dma_addr);
                             m_axi_arvalid <= 1'b1;
                             ast           <= A_AR;
                         end

@@ -60,16 +60,10 @@ module gekko_wgp #(
             burst32_pulse  <= 1'b0;
             stg_shift      <= 32'd0;
             stg_rem        <= 3'd0;
-        end else if (wgp_flush) begin
-            wr_ptr         <= '0;
-            rd_ptr         <= '0;
-            count          <= '0;
-            burst_byte_cnt <= '0;
-            burst32_pulse  <= 1'b0;
-            stg_shift      <= 32'd0;
-            stg_rem        <= 3'd0;
         end else begin
             burst32_pulse <= 1'b0;
+            if (wgp_flush)
+                burst_byte_cnt <= '0;
 
             // Accept new 1/2/4-byte CPU write into staging shift register
             if (cpu_wr_en && cpu_wr_ready) begin

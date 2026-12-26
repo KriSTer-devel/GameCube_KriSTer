@@ -133,7 +133,7 @@ module flipper_gx_cp
     // -------------------------------------------------------------------------
     // Internal BP Control Registers
     // -------------------------------------------------------------------------
-    logic [23:0] r_genmode, r_scis_tl, r_scis_br, r_zmode, r_blend;
+    logic [23:0] r_genmode, r_scis_tl, r_scis_br, r_scis_off, r_zmode, r_blend;
     logic [23:0] r_copy_src, r_copy_size, r_copy_dst, r_copy_stride;
     logic [23:0] r_clear_ar, r_clear_gb, r_clear_z;
 
@@ -142,10 +142,17 @@ module flipper_gx_cp
     assign bp_z_update     = r_zmode[4];
     assign bp_color_update = r_blend[3];
     assign bp_cull_mode    = r_genmode[15:14];
-    assign bp_scissor_y0   = r_scis_tl[9:0];
-    assign bp_scissor_x0   = r_scis_tl[21:12];
-    assign bp_scissor_y1   = r_scis_br[9:0];
-    assign bp_scissor_x1   = r_scis_br[21:12];
+    // Authentic Flipper Scissor: 11-bit coordinates minus 2x BP_SCISSOR_OFFSET (0x59, typically 171*2 = 342)
+    wire signed [12:0] sc_off_x = {2'b00, r_scis_off[9:0],  1'b0};
+    wire signed [12:0] sc_off_y = {2'b00, r_scis_off[19:10], 1'b0};
+    wire signed [12:0] sc_x0_s  = {2'b00, r_scis_tl[22:12]} - sc_off_x;
+    wire signed [12:0] sc_y0_s  = {2'b00, r_scis_tl[10:0]}  - sc_off_y;
+    wire signed [12:0] sc_x1_s  = {2'b00, r_scis_br[22:12]} - sc_off_x;
+    wire signed [12:0] sc_y1_s  = {2'b00, r_scis_br[10:0]}  - sc_off_y;
+    assign bp_scissor_x0 = (sc_x0_s < 13'sd0) ? 10'd0 : (sc_x0_s > 13'sd639) ? 10'd639 : sc_x0_s[9:0];
+    assign bp_scissor_y0 = (sc_y0_s < 13'sd0) ? 10'd0 : (sc_y0_s > 13'sd527) ? 10'd527 : sc_y0_s[9:0];
+    assign bp_scissor_x1 = (sc_x1_s < 13'sd0) ? 10'd0 : (sc_x1_s > 13'sd639) ? 10'd639 : sc_x1_s[9:0];
+    assign bp_scissor_y1 = (sc_y1_s < 13'sd0) ? 10'd0 : (sc_y1_s > 13'sd527) ? 10'd527 : sc_y1_s[9:0];
 
     assign copy_src_x      = r_copy_src[9:0];
     assign copy_src_y      = r_copy_src[19:10];
@@ -427,7 +434,7 @@ module flipper_gx_cp
                 8'h04: pe_mmio_rdata = pe_dalpha;
                 8'h06: pe_mmio_rdata = pe_amode;
                 8'h08: pe_mmio_rdata = pe_aconf2;
-                8'h0A: pe_mmio_rdata = pe_icr;
+                8'h0A: pe_mmio_rdata = {14'd0, pe_icr[1:0]};
                 8'h0E: pe_mmio_rdata = pe_token;
                 default: pe_mmio_rdata = 16'd0;
             endcase
@@ -614,6 +621,7 @@ module flipper_gx_cp
             r_genmode     <= 24'd0;
             r_scis_tl     <= 24'd0;
             r_scis_br     <= {2'd0, 10'd639, 2'd0, 10'd479};
+            r_scis_off    <= 24'd0;
             r_zmode       <= 24'h00_0017;
             r_blend       <= 24'h00_0008;
             r_copy_src    <= 24'd0;
@@ -841,6 +849,7 @@ module flipper_gx_cp
                                 xf_we       <= 1'b1;
                                 xf_addr     <= cur_xf_addr;
                                 xf_wdata    <= {accum32[23:0], strm_byte};
+                                if (cur_xf_addr == 16'h1018) cp_matidx_a <= {accum32[23:0], strm_byte};
                                 cur_xf_addr <= cur_xf_addr + 16'd1;
                                 bcnt        <= 4'd0;
                                 if (cur_xf_words <= 16'd1)
@@ -934,6 +943,7 @@ module flipper_gx_cp
                                     BP_GENMODE:     r_genmode     <= bp_val_w;
                                     BP_SCISSOR_TL:  r_scis_tl     <= bp_val_w;
                                     BP_SCISSOR_BR:  r_scis_br     <= bp_val_w;
+                                    8'h59:          r_scis_off    <= bp_val_w;
                                     BP_ZMODE:       r_zmode       <= bp_val_w;
                                     BP_BLEND:       r_blend       <= bp_val_w;
                                     BP_COPY_SRC:    r_copy_src    <= bp_val_w;

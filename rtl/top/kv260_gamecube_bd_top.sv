@@ -1,0 +1,538 @@
+// kv260_gamecube_bd_top.sv — Full AMD Kria KV260 Hardware Top-Level for GameCube_KriSTer (100% PL)
+//
+// Integrates:
+//   - Dual UltraScale+ MMCME4_ADV clock generation:
+//       * clk_gc  = 81.000 MHz exact (3 x 27.000 MHz Flipper VI + exact GC-DSP clock!)
+//       * clk_aud = 24.545 MHz (48 kHz TREADY-paced DP Live Audio)
+//       * clk_dp  = 148.500 MHz exact (CEA-861 1920x1080@60.00 Hz DisplayPort Live Video)
+//   - 100% PL gamecube_top (IBM Gekko PPC750CXe + 8-URAM L2 + Flipper GX 56-URAM EFB +
+//     Flipper Macronix GC-DSP + ARAM DMA + AI + VI + PI + MI + DI + SI + EXI)
+//   - Zero-URAM kv260_gc_dp_scaler (640x480p -> 1440x1080p60 4:3 pillarbox + IEC 60958 DP Audio)
+//   - AXI4-Lite Slave (0x8000_0000) for dumb .iso DI DMA, USB HID pad, BRAM preloader, & telemetry
+//   - Strict hardware DDR4 aperture clamp inside 0x4000_0000..0x43FF_FFFF (64 MB reserved PL DDR4)
+`timescale 1ns / 1ps
+
+module kv260_gamecube_bd_top (
+    input  wire        pl_clk0,     // 100 MHz PS clock
+    input  wire        pl_clk1,     // 100 MHz PS clock
+    input  wire        pl_resetn,   // Active-low PS reset
+
+    output wire        clk_gc_out,
+    output wire        rst_gc_n_out,
+    output wire        clk_dp_out,
+    output wire        clk_aud_out,
+
+    // ZynqMP PS AXI4-Lite Slave (16 KB window @ 0x8000_0000, clocked by clk_gc_out)
+    input  wire [13:0] s_axi_awaddr,
+    input  wire        s_axi_awvalid,
+    output reg         s_axi_awready,
+    input  wire [31:0] s_axi_wdata,
+    input  wire [3:0]  s_axi_wstrb,
+    input  wire        s_axi_wvalid,
+    output reg         s_axi_wready,
+    output wire [1:0]  s_axi_bresp,
+    output reg         s_axi_bvalid,
+    input  wire        s_axi_bready,
+    input  wire [13:0] s_axi_araddr,
+    input  wire        s_axi_arvalid,
+    output reg         s_axi_arready,
+    output reg  [31:0] s_axi_rdata,
+    output wire [1:0]  s_axi_rresp,
+    output reg         s_axi_rvalid,
+    input  wire        s_axi_rready,
+
+    // ZynqMP HP0 64-bit AXI4 Master (24 MB MEM1 @ 0x4000_0000 + 16 MB ARAM @ 0x4200_0000)
+    output wire [3:0]  m_axi_mem_awid,
+    output wire [31:0] m_axi_mem_awaddr,
+    output wire [7:0]  m_axi_mem_awlen,
+    output wire [2:0]  m_axi_mem_awsize,
+    output wire [1:0]  m_axi_mem_awburst,
+    output wire [3:0]  m_axi_mem_awcache,
+    output wire [2:0]  m_axi_mem_awprot,
+    output wire        m_axi_mem_awvalid,
+    input  wire        m_axi_mem_awready,
+    output wire [63:0] m_axi_mem_wdata,
+    output wire [7:0]  m_axi_mem_wstrb,
+    output wire        m_axi_mem_wlast,
+    output wire        m_axi_mem_wvalid,
+    input  wire        m_axi_mem_wready,
+    input  wire [3:0]  m_axi_mem_bid,
+    input  wire [1:0]  m_axi_mem_bresp,
+    input  wire        m_axi_mem_bvalid,
+    output wire        m_axi_mem_bready,
+    output wire [3:0]  m_axi_mem_arid,
+    output wire [31:0] m_axi_mem_araddr,
+    output wire [7:0]  m_axi_mem_arlen,
+    output wire [2:0]  m_axi_mem_arsize,
+    output wire [1:0]  m_axi_mem_arburst,
+    output wire [3:0]  m_axi_mem_arcache,
+    output wire [2:0]  m_axi_mem_arprot,
+    output wire        m_axi_mem_arvalid,
+    input  wire        m_axi_mem_arready,
+    input  wire [3:0]  m_axi_mem_rid,
+    input  wire [1:0]  m_axi_mem_rresp,
+    input  wire [63:0] m_axi_mem_rdata,
+    input  wire        m_axi_mem_rlast,
+    input  wire        m_axi_mem_rvalid,
+    output wire        m_axi_mem_rready,
+
+    // ZynqMP DisplayPort Live Video (1920x1080@60, 36-bit RGB)
+    output wire [35:0] dp_live_video_in_pixel1,
+    output wire        dp_live_video_in_hsync,
+    output wire        dp_live_video_in_vsync,
+    output wire        dp_live_video_in_de,
+
+    // ZynqMP DisplayPort Live Audio (48 kHz IEC 60958 AXI-Stream)
+    output wire [31:0] dp_s_axis_audio_tdata,
+    output wire        dp_s_axis_audio_tid,
+    output wire        dp_s_axis_audio_tvalid,
+    input  wire        dp_s_axis_audio_tready
+);
+
+    // =========================================================================
+    // 1. Clocks & Reset Synchronizers
+    // =========================================================================
+    wire clk_gc, clk_dp, clk_aud;
+    wire locked_gc, locked_dp;
+
+`ifdef VERILATOR
+    assign clk_gc    = pl_clk0;
+    assign clk_dp    = pl_clk1;
+    assign clk_aud   = pl_clk0;
+    assign locked_gc = pl_resetn;
+    assign locked_dp = pl_resetn;
+`else
+    wire gc_fb, gc_fb_buf, gc_mmcm, aud_mmcm;
+    wire dp_fb, dp_fb_buf, dp_mmcm;
+
+    // MMCM 0: (100 MHz / 5) * 40.500 = 810.000 MHz VCO
+    //   CLKOUT0 = 810 / 10.000 = 81.000000 MHz EXACT (3 x 27 MHz VI + exact GC-DSP clock!)
+    //   CLKOUT1 = 810 / 33     = 24.545455 MHz (DP Live Audio)
+    MMCME4_ADV #(
+        .BANDWIDTH            ("OPTIMIZED"),
+        .CLKFBOUT_MULT_F      (40.500),  // (100 / 5) * 40.5 = 810.000 MHz VCO
+        .CLKIN1_PERIOD        (10.000),
+        .CLKOUT0_DIVIDE_F     (10.000),  // 810 / 10 = 81.000 MHz exact (3 x 27 MHz VI + exact GC-DSP clock!)
+        .CLKOUT1_DIVIDE       (33),      // 810 / 33 = 24.545 MHz (~48 kHz x 512)
+        .COMPENSATION         ("AUTO"),
+        .DIVCLK_DIVIDE        (5),
+        .IS_RST_INVERTED      (1'b1)
+    ) u_mmcm_gc (
+        .CLKFBOUT  (gc_fb),
+        .CLKOUT0   (gc_mmcm),
+        .CLKOUT1   (aud_mmcm),
+        .LOCKED    (locked_gc),
+        .CLKFBIN   (gc_fb_buf),
+        .CLKIN1    (pl_clk0),
+        .CLKIN2    (1'b0),
+        .CLKINSEL  (1'b1),
+        .DADDR     (7'd0), .DCLK(1'b0), .DEN(1'b0), .DI(16'd0), .DWE(1'b0),
+        .PSCLK     (1'b0), .PSEN(1'b0), .PSINCDEC(1'b0), .PWRDWN(1'b0),
+        .CDDCREQ   (1'b0),
+        .RST       (pl_resetn)
+    );
+
+    // MMCM 1: 100 MHz * 74.250 / 5 / 10.000 = 148.500000 MHz EXACT (CEA-861 1080p60)
+    MMCME4_ADV #(
+        .BANDWIDTH            ("OPTIMIZED"),
+        .CLKFBOUT_MULT_F      (74.250),
+        .CLKIN1_PERIOD        (10.000),
+        .CLKOUT0_DIVIDE_F     (10.000),
+        .COMPENSATION         ("AUTO"),
+        .DIVCLK_DIVIDE        (5),
+        .IS_RST_INVERTED      (1'b1)
+    ) u_mmcm_dp (
+        .CLKFBOUT  (dp_fb),
+        .CLKOUT0   (dp_mmcm),
+        .LOCKED    (locked_dp),
+        .CLKFBIN   (dp_fb_buf),
+        .CLKIN1    (pl_clk1),
+        .CLKIN2    (1'b0),
+        .CLKINSEL  (1'b1),
+        .DADDR     (7'd0), .DCLK(1'b0), .DEN(1'b0), .DI(16'd0), .DWE(1'b0),
+        .PSCLK     (1'b0), .PSEN(1'b0), .PSINCDEC(1'b0), .PWRDWN(1'b0),
+        .CDDCREQ   (1'b0),
+        .RST       (pl_resetn)
+    );
+
+    BUFG u_bufg_gc_fb (.I(gc_fb),   .O(gc_fb_buf));
+    BUFG u_bufg_gc    (.I(gc_mmcm), .O(clk_gc));
+    BUFG u_bufg_aud   (.I(aud_mmcm),.O(clk_aud));
+    BUFG u_bufg_dp_fb (.I(dp_fb),   .O(dp_fb_buf));
+    BUFG u_bufg_dp    (.I(dp_mmcm), .O(clk_dp));
+`endif
+
+    // Clean synchronous reset release per clock domain
+    (* ASYNC_REG = "TRUE" *) reg [2:0] gc_lock_s;
+    (* ASYNC_REG = "TRUE" *) reg [2:0] dp_lock_s;
+    (* ASYNC_REG = "TRUE" *) reg [2:0] aud_lock_s;
+    reg [3:0] gc_rel, dp_rel, aud_rel;
+    reg       rst_gc_n, rst_dp, rst_aud;
+
+    always @(posedge clk_gc or negedge pl_resetn) begin
+        if (!pl_resetn) begin gc_lock_s <= 3'd0; gc_rel <= 4'd0; rst_gc_n <= 1'b0; end
+        else begin
+            gc_lock_s <= {gc_lock_s[1:0], locked_gc};
+            if (!gc_lock_s[2]) begin gc_rel <= 4'd0; rst_gc_n <= 1'b0; end
+            else if (gc_rel != 4'd15) begin gc_rel <= gc_rel + 4'd1; rst_gc_n <= 1'b0; end
+            else rst_gc_n <= 1'b1;
+        end
+    end
+
+    always @(posedge clk_dp or negedge pl_resetn) begin
+        if (!pl_resetn) begin dp_lock_s <= 3'd0; dp_rel <= 4'd0; rst_dp <= 1'b1; end
+        else begin
+            dp_lock_s <= {dp_lock_s[1:0], locked_dp};
+            if (!dp_lock_s[2]) begin dp_rel <= 4'd0; rst_dp <= 1'b1; end
+            else if (dp_rel != 4'd15) begin dp_rel <= dp_rel + 4'd1; rst_dp <= 1'b1; end
+            else rst_dp <= 1'b0;
+        end
+    end
+
+    always @(posedge clk_aud or negedge pl_resetn) begin
+        if (!pl_resetn) begin aud_lock_s <= 3'd0; aud_rel <= 4'd0; rst_aud <= 1'b1; end
+        else begin
+            aud_lock_s <= {aud_lock_s[1:0], locked_gc};
+            if (!aud_lock_s[2]) begin aud_rel <= 4'd0; rst_aud <= 1'b1; end
+            else if (aud_rel != 4'd15) begin aud_rel <= aud_rel + 4'd1; rst_aud <= 1'b1; end
+            else rst_aud <= 1'b0;
+        end
+    end
+
+    assign clk_gc_out   = clk_gc;
+    assign rst_gc_n_out = rst_gc_n;
+    assign clk_dp_out   = clk_dp;
+    assign clk_aud_out  = clk_aud;
+
+    // =========================================================================
+    // 2. AXI4-Lite Control/Storage/Pad/BRAM-Loader Registers (0x8000_0000)
+    // =========================================================================
+    localparam [31:0] GC_MAGIC = 32'h4743_3236; // "GC26"
+
+    reg        gc_run_en;
+    reg        di_host_read_done_r;
+    reg [31:0] boot_pc_r;
+    reg [31:0] pad0_lo_r;
+    reg [31:0] pad0_hi_r;
+    reg [15:0] rom_addr_r;
+    reg        rom_load_we_r;
+    reg        rom_load_is_drom_r;
+    reg [11:0] rom_load_addr_r;
+    reg [15:0] rom_load_data_r;
+    reg        font_load_we_r;
+    reg [10:0] font_load_addr_r;
+    reg [31:0] font_load_data_r;
+    reg        axi_err_sticky;
+    reg [31:0] gc_insns_cnt;
+
+    // 64-byte EXI UART Ring FIFO (for OSReport console output to ag_gc_host)
+    reg [7:0]  uart_fifo [0:63];
+    reg [5:0]  uart_wr_ptr, uart_rd_ptr;
+    wire       uart_has_data = (uart_wr_ptr != uart_rd_ptr);
+
+    // GameCube Core Signals
+    wire [31:0] gc_axi_awaddr, gc_axi_araddr;
+    wire        vid_pix_ce, vid_hsync, vid_vsync, vid_de, vid_frame_done;
+    wire [7:0]  vid_r, vid_g, vid_b;
+    wire [9:0]  vid_x, vid_y;
+    wire        di_host_read_req;
+    wire [31:0] di_host_disc_off_words, di_host_mem_addr, di_host_length;
+    wire        uart_valid;
+    wire [7:0]  uart_char;
+    wire        audio_valid;
+    wire signed [15:0] audio_l, audio_r;
+    wire [15:0] dbg_dsp_pc;
+    wire [31:0] dbg_dsp_insns;
+    wire [31:0] dbg_pc, dbg_insn, dbg_r3, dbg_r4, dbg_r5;
+    wire        dbg_retired, dbg_halted;
+
+    wire [15:0] stat_vi_frames, stat_vi_w, stat_vi_h;
+    wire [31:0] stat_vi_crc;
+
+    // Strict hardware DDR4 aperture clamp inside 0x4000_0000..0x43FF_FFFF (64 MB reserved PL DDR4!)
+    assign m_axi_mem_awaddr = 32'h4000_0000 | (gc_axi_awaddr & 32'h03FF_FFFF);
+    assign m_axi_mem_araddr = 32'h4000_0000 | (gc_axi_araddr & 32'h03FF_FFFF);
+
+    assign s_axi_bresp = 2'b00;
+    assign s_axi_rresp = 2'b00;
+
+    // AXI4-Lite Write & Read FSM
+    reg        aw_hold, w_hold;
+    reg [13:0] aw_addr_lat;
+    reg [31:0] w_data_lat;
+    wire       axi_wr_fire = aw_hold && w_hold && !s_axi_bvalid;
+
+    always @(posedge clk_gc or negedge rst_gc_n) begin
+        if (!rst_gc_n) begin
+            s_axi_awready      <= 1'b1;
+            s_axi_wready       <= 1'b1;
+            s_axi_bvalid       <= 1'b0;
+            s_axi_arready      <= 1'b1;
+            s_axi_rvalid       <= 1'b0;
+            s_axi_rdata        <= 32'd0;
+            aw_hold            <= 1'b0;
+            w_hold             <= 1'b0;
+            aw_addr_lat        <= 14'd0;
+            w_data_lat         <= 32'd0;
+            gc_run_en          <= 1'b0;
+            di_host_read_done_r <= 1'b0;
+            boot_pc_r          <= 32'h8000_3100;
+            pad0_lo_r          <= 32'h0080_8080;
+            pad0_hi_r          <= 32'h8080_0000;
+            rom_addr_r         <= 16'd0;
+            rom_load_we_r      <= 1'b0;
+            rom_load_is_drom_r <= 1'b0;
+            rom_load_addr_r    <= 12'd0;
+            rom_load_data_r    <= 16'd0;
+            font_load_we_r     <= 1'b0;
+            font_load_addr_r   <= 11'd0;
+            font_load_data_r   <= 32'd0;
+            axi_err_sticky     <= 1'b0;
+            gc_insns_cnt       <= 32'd0;
+            uart_wr_ptr        <= 6'd0;
+            uart_rd_ptr        <= 6'd0;
+        end else begin
+            // Clear 1-cycle strobes
+            di_host_read_done_r <= 1'b0;
+            rom_load_we_r       <= 1'b0;
+            font_load_we_r      <= 1'b0;
+
+            if (dbg_retired) gc_insns_cnt <= gc_insns_cnt + 32'd1;
+            if ((m_axi_mem_bvalid && m_axi_mem_bresp != 2'b00) ||
+                (m_axi_mem_rvalid && m_axi_mem_rresp != 2'b00))
+                axi_err_sticky <= 1'b1;
+
+            // Capture EXI UART chars into 64B ring buffer
+            if (uart_valid && ((uart_wr_ptr + 6'd1) != uart_rd_ptr)) begin
+                uart_fifo[uart_wr_ptr] <= uart_char;
+                uart_wr_ptr <= uart_wr_ptr + 6'd1;
+            end
+
+            // AXI4-Lite Write Capture
+            if (s_axi_awvalid && s_axi_awready) begin
+                aw_hold       <= 1'b1;
+                aw_addr_lat   <= s_axi_awaddr;
+                s_axi_awready <= 1'b0;
+            end
+            if (s_axi_wvalid && s_axi_wready) begin
+                w_hold       <= 1'b1;
+                w_data_lat   <= s_axi_wdata;
+                s_axi_wready <= 1'b0;
+            end
+            if (s_axi_bvalid && s_axi_bready) begin
+                s_axi_bvalid  <= 1'b0;
+                s_axi_awready <= 1'b1;
+                s_axi_wready  <= 1'b1;
+            end
+
+            if (axi_wr_fire) begin
+                aw_hold      <= 1'b0;
+                w_hold       <= 1'b0;
+                s_axi_bvalid <= 1'b1;
+                case (aw_addr_lat[7:2])
+                    6'h01: begin // 0x04 REG_CTRL
+                        gc_run_en <= w_data_lat[0];
+                        if (!w_data_lat[0]) begin
+                            gc_insns_cnt   <= 32'd0;
+                            axi_err_sticky <= 1'b0;
+                        end
+                        if (w_data_lat[1]) di_host_read_done_r <= 1'b1;
+                    end
+                    6'h07: boot_pc_r <= w_data_lat;          // 0x1C REG_BOOT_PC
+                    6'h0C: pad0_lo_r <= w_data_lat;          // 0x30 REG_PAD0_LO
+                    6'h0D: pad0_hi_r <= w_data_lat;          // 0x34 REG_PAD0_HI
+                    6'h10: rom_addr_r <= w_data_lat[15:0];   // 0x40 REG_ROM_LOAD_ADDR
+                    6'h11: begin                             // 0x44 REG_ROM_LOAD_DATA (auto-inc!)
+                        if (rom_addr_r[15:14] == 2'd2) begin
+                            font_load_we_r   <= 1'b1;
+                            font_load_addr_r <= rom_addr_r[10:0];
+                            font_load_data_r <= w_data_lat;
+                        end else begin
+                            rom_load_we_r      <= 1'b1;
+                            rom_load_is_drom_r <= rom_addr_r[14];
+                            rom_load_addr_r    <= rom_addr_r[11:0];
+                            rom_load_data_r    <= w_data_lat[15:0];
+                        end
+                        rom_addr_r[11:0] <= rom_addr_r[11:0] + 12'd1;
+                    end
+                    default: ;
+                endcase
+            end
+
+            // AXI4-Lite Read Capture
+            if (s_axi_arvalid && s_axi_arready) begin
+                s_axi_arready <= 1'b0;
+                s_axi_rvalid  <= 1'b1;
+                case (s_axi_araddr[7:2])
+                    6'h00: s_axi_rdata <= GC_MAGIC;
+                    6'h01: s_axi_rdata <= {31'd0, gc_run_en};
+                    6'h02: s_axi_rdata <= {stat_vi_frames, 12'd0, gc_run_en, locked_dp, axi_err_sticky, di_host_read_req};
+                    6'h03: s_axi_rdata <= dbg_pc;
+                    6'h04: s_axi_rdata <= gc_insns_cnt;
+                    6'h05: s_axi_rdata <= dbg_r3;
+                    6'h06: s_axi_rdata <= {dbg_dsp_insns[15:0], dbg_dsp_pc};
+                    6'h07: s_axi_rdata <= boot_pc_r;
+                    6'h08: s_axi_rdata <= di_host_disc_off_words;
+                    6'h09: s_axi_rdata <= di_host_mem_addr;
+                    6'h0A: s_axi_rdata <= di_host_length;
+                    6'h0C: s_axi_rdata <= pad0_lo_r;
+                    6'h0D: s_axi_rdata <= pad0_hi_r;
+                    6'h10: s_axi_rdata <= {16'd0, rom_addr_r};
+                    6'h12: begin // 0x48 REG_UART_FIFO (pop on read!)
+                        if (uart_has_data) begin
+                            s_axi_rdata <= {23'd0, 1'b1, uart_fifo[uart_rd_ptr]};
+                            uart_rd_ptr <= uart_rd_ptr + 6'd1;
+                        end else begin
+                            s_axi_rdata <= 32'd0;
+                        end
+                    end
+                    6'h14: s_axi_rdata <= {stat_vi_w, stat_vi_h};
+                    6'h15: s_axi_rdata <= stat_vi_crc;
+                    default: s_axi_rdata <= 32'd0;
+                endcase
+            end else if (s_axi_rvalid && s_axi_rready) begin
+                s_axi_rvalid  <= 1'b0;
+                s_axi_arready <= 1'b1;
+            end
+        end
+    end
+
+    // =========================================================================
+    // 3. 100% PL GameCube Console (Gekko + Flipper GX/VI/DSP/AI/MI/PI/DI/SI/EXI)
+    // =========================================================================
+    gamecube_top #(
+        .RESET_PC       (32'h8000_3100),
+        .DDR_BASE_ADDR  (32'h4000_0000),
+        .ARAM_BASE_ADDR (32'h4200_0000),
+        .VI_PIX_DIV     (3),    // 81 MHz / 3 = 27.000 MHz exact 480p pixel clock!
+        .AI_DIV_48KHZ   (1687), // 81 MHz / 1687 = 48.014 kHz
+        .AI_DIV_32KHZ   (2531), // 81 MHz / 2531 = 32.003 kHz
+        .TB_CLK_DIV     (2)     // 81 MHz / 2 = 40.500 MHz exact Gekko Timebase!
+    ) u_gamecube (
+        .clk                    (clk_gc),
+        .rst_n                  (rst_gc_n & gc_run_en),
+        .cpu_enable             (gc_run_en),
+        .boot_pc                (boot_pc_r),
+
+        .m_axi_awid             (m_axi_mem_awid),
+        .m_axi_awaddr           (gc_axi_awaddr),
+        .m_axi_awlen            (m_axi_mem_awlen),
+        .m_axi_awsize           (m_axi_mem_awsize),
+        .m_axi_awburst          (m_axi_mem_awburst),
+        .m_axi_awcache          (m_axi_mem_awcache),
+        .m_axi_awprot           (m_axi_mem_awprot),
+        .m_axi_awvalid          (m_axi_mem_awvalid),
+        .m_axi_awready          (m_axi_mem_awready),
+        .m_axi_wdata            (m_axi_mem_wdata),
+        .m_axi_wstrb            (m_axi_mem_wstrb),
+        .m_axi_wlast            (m_axi_mem_wlast),
+        .m_axi_wvalid           (m_axi_mem_wvalid),
+        .m_axi_wready           (m_axi_mem_wready),
+        .m_axi_bid              (m_axi_mem_bid),
+        .m_axi_bresp            (m_axi_mem_bresp),
+        .m_axi_bvalid           (m_axi_mem_bvalid),
+        .m_axi_bready           (m_axi_mem_bready),
+        .m_axi_arid             (m_axi_mem_arid),
+        .m_axi_araddr           (gc_axi_araddr),
+        .m_axi_arlen            (m_axi_mem_arlen),
+        .m_axi_arsize           (m_axi_mem_arsize),
+        .m_axi_arburst          (m_axi_mem_arburst),
+        .m_axi_arcache          (m_axi_mem_arcache),
+        .m_axi_arprot           (m_axi_mem_arprot),
+        .m_axi_arvalid          (m_axi_mem_arvalid),
+        .m_axi_arready          (m_axi_mem_arready),
+        .m_axi_rid              (m_axi_mem_rid),
+        .m_axi_rresp            (m_axi_mem_rresp),
+        .m_axi_rdata            (m_axi_mem_rdata),
+        .m_axi_rlast            (m_axi_mem_rlast),
+        .m_axi_rvalid           (m_axi_mem_rvalid),
+        .m_axi_rready           (m_axi_mem_rready),
+
+        .vid_pix_ce             (vid_pix_ce),
+        .vid_r                  (vid_r),
+        .vid_g                  (vid_g),
+        .vid_b                  (vid_b),
+        .vid_hsync              (vid_hsync),
+        .vid_vsync              (vid_vsync),
+        .vid_de                 (vid_de),
+        .vid_x                  (vid_x),
+        .vid_y                  (vid_y),
+        .vid_frame_done         (vid_frame_done),
+
+        .pad0_connected         (1'b1),
+        .pad0_buttons           (pad0_lo_r[31:16]),
+        .pad0_stick_x           (pad0_lo_r[15:8]),
+        .pad0_stick_y           (pad0_lo_r[7:0]),
+        .pad0_cstick_x          (pad0_hi_r[31:24]),
+        .pad0_cstick_y          (pad0_hi_r[23:16]),
+        .pad0_trig_l            (pad0_hi_r[15:8]),
+        .pad0_trig_r            (pad0_hi_r[7:0]),
+
+        .di_host_read_req       (di_host_read_req),
+        .di_host_disc_off_words (di_host_disc_off_words),
+        .di_host_mem_addr       (di_host_mem_addr),
+        .di_host_length         (di_host_length),
+        .di_host_read_done      (di_host_read_done_r),
+
+        .uart_valid             (uart_valid),
+        .uart_char              (uart_char),
+
+        .audio_valid            (audio_valid),
+        .audio_l                (audio_l),
+        .audio_r                (audio_r),
+
+        .rom_load_we            (rom_load_we_r),
+        .rom_load_is_drom       (rom_load_is_drom_r),
+        .rom_load_addr          (rom_load_addr_r),
+        .rom_load_data          (rom_load_data_r),
+        .font_load_we           (font_load_we_r),
+        .font_load_addr         (font_load_addr_r),
+        .font_load_data         (font_load_data_r),
+
+        .dbg_dsp_pc             (dbg_dsp_pc),
+        .dbg_dsp_insns          (dbg_dsp_insns),
+        .dbg_pc                 (dbg_pc),
+        .dbg_insn               (dbg_insn),
+        .dbg_retired            (dbg_retired),
+        .dbg_r3                 (dbg_r3),
+        .dbg_r4                 (dbg_r4),
+        .dbg_r5                 (dbg_r5),
+        .dbg_halted             (dbg_halted)
+    );
+
+    // =========================================================================
+    // 4. Zero-URAM 640x480p -> 1920x1080p60 DP Live Video + 48 kHz DP Live Audio
+    // =========================================================================
+    kv260_gc_dp_scaler u_dp_scaler (
+        .clk_gc         (clk_gc),
+        .rst_gc_n       (rst_gc_n),
+        .vi_pix_ce      (vid_pix_ce),
+        .vi_hsync       (vid_hsync),
+        .vi_vsync       (vid_vsync),
+        .vi_de          (vid_de),
+        .vi_x           (vid_x),
+        .vi_y           (vid_y),
+        .vi_r           (vid_r),
+        .vi_g           (vid_g),
+        .vi_b           (vid_b),
+        .aud_valid      (audio_valid),
+        .aud_l          (audio_l),
+        .aud_r          (audio_r),
+        .clk_dp         (clk_dp),
+        .rst_dp         (rst_dp),
+        .dp_hsync       (dp_live_video_in_hsync),
+        .dp_vsync       (dp_live_video_in_vsync),
+        .dp_de          (dp_live_video_in_de),
+        .dp_pixel1      (dp_live_video_in_pixel1),
+        .clk_aud        (clk_aud),
+        .rst_aud        (rst_aud),
+        .dp_aud_tdata   (dp_s_axis_audio_tdata),
+        .dp_aud_tid     (dp_s_axis_audio_tid),
+        .dp_aud_tvalid  (dp_s_axis_audio_tvalid),
+        .dp_aud_tready  (dp_s_axis_audio_tready),
+        .stat_vi_frames (stat_vi_frames),
+        .stat_vi_w      (stat_vi_w),
+        .stat_vi_h      (stat_vi_h),
+        .stat_vi_crc    (stat_vi_crc)
+    );
+endmodule

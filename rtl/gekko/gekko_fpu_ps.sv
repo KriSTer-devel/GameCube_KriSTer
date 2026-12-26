@@ -250,7 +250,9 @@ module gekko_fpu_ps (
         FS_ADD_NORM,
         FS_DIV_LOOP,
         FS_DIV_NORM,
-        FS_LANE_DONE
+        FS_LANE_DONE,
+        FS_CTIW,
+        FS_FRSP
     } fpu_st_t;
 
     fpu_st_t fst;
@@ -406,15 +408,16 @@ module gekko_fpu_ps (
                             fpscr[15:12]  <= fp64_cmp(fpr_ps0[req_fra], fpr_ps0[req_frb]);
                             resp_valid    <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd12) begin
-                            // frsp: round double -> single -> store as double in ps0 & f32 in ps1
-                            res_fp32 = fp64_to_fp32(fpr_ps0[req_frb]);
-                            fpr_ps0[req_frd] <= fp32_to_fp64(res_fp32);
-                            fpr_ps1[req_frd] <= res_fp32;
-                            resp_valid       <= 1'b1;
+                            // frsp: pipeline 1 cycle after FPR mux for >108 MHz timing closure
+                            r_frd <= req_frd;
+                            r_b0  <= fpr_ps0[req_frb];
+                            fst   <= FS_FRSP;
                         end else if (req_opcd == 6'd63 && (req_xo == 10'd14 || req_xo == 10'd15)) begin
-                            // fctiw (14) / fctiwz (15)
-                            fpr_ps0[req_frd] <= {32'hFFF8_0000, fp64_to_i32(fpr_ps0[req_frb], req_xo == 10'd15)};
-                            resp_valid       <= 1'b1;
+                            // fctiw (14) / fctiwz (15): pipeline 1 cycle after FPR mux for >108 MHz closure
+                            r_frd <= req_frd;
+                            r_xo  <= req_xo;
+                            r_b0  <= fpr_ps0[req_frb];
+                            fst   <= FS_CTIW;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd40) begin // fneg
                             fpr_ps0[req_frd] <= {~fpr_ps0[req_frb][63], fpr_ps0[req_frb][62:0]};
                             resp_valid       <= 1'b1;
@@ -908,6 +911,20 @@ module gekko_fpu_ps (
                         resp_valid <= 1'b1;
                         fst        <= FS_IDLE;
                     end
+                end
+
+                FS_FRSP: begin
+                    res_fp32 = fp64_to_fp32(r_b0);
+                    fpr_ps0[r_frd] <= fp32_to_fp64(res_fp32);
+                    fpr_ps1[r_frd] <= res_fp32;
+                    resp_valid     <= 1'b1;
+                    fst            <= FS_IDLE;
+                end
+
+                FS_CTIW: begin
+                    fpr_ps0[r_frd] <= {32'hFFF8_0000, fp64_to_i32(r_b0, r_xo == 10'd15)};
+                    resp_valid     <= 1'b1;
+                    fst            <= FS_IDLE;
                 end
 
                 default: fst <= FS_IDLE;

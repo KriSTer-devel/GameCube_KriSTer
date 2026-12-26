@@ -1,0 +1,553 @@
+/*
+ * ag_gc_host.c — Dumb Storage, Loader, DisplayPort Live Switcher, and USB Gamepad Bridge
+ *                for GameCube_KriSTer (100% PL on AMD Kria KV260)
+ *
+ * STRICT 100% PL ARCHITECTURE:
+ *   This daemon performs ZERO CPU, GPU, DSP, or console emulation on ARM!
+ *   It ONLY performs:
+ *     1) /proc/iomem safety verification that PL DDR4 aperture (0x40000000..0x43FFFFFF)
+ *        does not overlap Linux System RAM.
+ *     2) Safe ZynqMP PS clock/AXI-width setup (PL1 100 MHz enable, LPD HPM0 32-bit, HP0 64-bit).
+ *     3) Optional BRAM preloading of open-source DSP IROM/DROM and EXI IPL Western Font.
+ *     4) Initial .dol / .iso boot loader staging into PL 24 MB MEM1 (0x40000000) + BS2 globals.
+ *     5) Releasing PL reset (REG_CTRL=1) so the 100% PL Gekko + Flipper runs autonomously,
+ *        and switching ZynqMP DisplayPort (AV_BUF + V_BLEND) to PL Live Video + Audio
+ *        with guaranteed fb0 restore on exit/Ctrl-C.
+ *     6) Servicing dumb DVD sector DMA reads from .iso on PL flipper_di_dma request,
+ *        forwarding /dev/input/js0 gamepad state to PL flipper_si, and logging EXI UART output.
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <errno.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <linux/joystick.h>
+
+#define GC_MMIO_BASE       0x80000000UL
+#define GC_MMIO_SIZE       0x4000UL
+#define GC_DDR_BASE        0x40000000UL
+#define GC_DDR_SIZE        0x04000000UL  /* 64 MB: 24 MB MEM1 + 16 MB ARAM + 24 MB scratch */
+#define GC_MEM1_SIZE       0x01800000UL  /* 24 MB */
+#define GC_MAGIC           0x47433236U   /* "GC26" */
+
+/* ZynqMP PS Clocks, AXI Width (AFIFM), and DisplayPort Live Video/Audio registers */
+#define CRL_APB_PHYS       0xFF5E0000UL
+#define CRL_PL0_REF_CTRL   (0x0C0 / 4)
+#define CRL_PL1_REF_CTRL   (0x0C4 / 4)
+#define LPD_SLCR_AFI_PHYS  0xFF419000UL
+#define AFIFM2_PHYS        0xFD380000UL  /* S_AXI_HP0_FPD */
+#define AFIFM_RDCTRL       (0x00 / 4)
+#define AFIFM_WRCTRL       (0x14 / 4)
+
+#define V_BLEND_PHYS               0xFD4AA000UL
+#define AV_BUF_PHYS                0xFD4AB000UL
+#define V_BLEND_SET_GLOBAL_ALPHA   (0x00C / 4)
+#define V_BLEND_OUTPUT_VID_FMT     (0x014 / 4)
+#define V_BLEND_LAYER0_CTRL        (0x018 / 4)
+#define V_BLEND_LAYER1_CTRL        (0x01C / 4)
+#define V_BLEND_IN1CSC_COEFF0      (0x044 / 4)
+#define V_BLEND_IN1CSC_OFFSET0     (0x068 / 4)
+#define V_BLEND_IN2CSC_COEFF0      (0x080 / 4)
+#define V_BLEND_IN2CSC_OFFSET0     (0x0A4 / 4)
+#define AV_BUF_OUTPUT              (0x070 / 4)
+#define AV_BUF_CLK_SRC             (0x120 / 4)
+#define AV_BUF_SRST_REG            (0x124 / 4)
+#define AV_BUF_LIVE_VID_SF0        (0x218 / 4)
+#define AV_BUF_LIVE_VID_CONFIG     (0x224 / 4)
+
+/* AXI4-Lite Register Offsets (byte offsets / 4) */
+#define REG_MAGIC          (0x00 / 4)
+#define REG_CTRL           (0x04 / 4) /* [0]=gc_rst_n, [1]=di_done_pulse */
+#define REG_STAT           (0x08 / 4) /* [0]=di_req, [1]=axi_err, [2]=dp_locked, [31:16]=vi_frames */
+#define REG_DBG_PC         (0x0C / 4)
+#define REG_DBG_INSNS      (0x10 / 4)
+#define REG_DBG_R3         (0x14 / 4)
+#define REG_DBG_DSP_PC     (0x18 / 4)
+#define REG_BOOT_PC        (0x1C / 4)
+#define REG_DI_OFF_WORDS   (0x20 / 4)
+#define REG_DI_MEM_ADDR    (0x24 / 4)
+#define REG_DI_LENGTH      (0x28 / 4)
+#define REG_PAD0_LO        (0x30 / 4)
+#define REG_PAD0_HI        (0x34 / 4)
+#define REG_ROM_LOAD_ADDR  (0x40 / 4) /* [15:14]=0:IROM, 1:DROM, 2:EXI_FONT; [11:0]=word_addr */
+#define REG_ROM_LOAD_DATA  (0x44 / 4)
+#define REG_UART_FIFO      (0x48 / 4) /* [8]=valid, [7:0]=char */
+#define REG_VI_DIM         (0x50 / 4) /* [31:16]=W, [15:0]=H */
+#define REG_VI_CRC         (0x54 / 4)
+
+static volatile int g_run = 1;
+static void on_sig(int s) { (void)s; g_run = 0; }
+
+static inline uint32_t rd_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static inline void wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v);
+}
+
+static volatile uint32_t *map_page(int memfd, uint64_t phys) {
+    void *p = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, (off_t)phys);
+    if (p == MAP_FAILED) {
+        fprintf(stderr, "ERROR: mmap(0x%08llx) failed: %s\n", (unsigned long long)phys, strerror(errno));
+        return NULL;
+    }
+    return (volatile uint32_t *)p;
+}
+
+/* Safe ZynqMP PS setup: enable PL1 100 MHz, LPD HPM0 32-bit, HP0 64-bit */
+static int configure_ps_for_pl(int memfd) {
+    volatile uint32_t *crl = map_page(memfd, CRL_APB_PHYS);
+    if (!crl) return -1;
+    uint32_t pl0 = crl[CRL_PL0_REF_CTRL];
+    uint32_t pl1 = crl[CRL_PL1_REF_CTRL];
+    printf("[ag_gc_host] CRL_APB: PL0=0x%08X PL1=0x%08X\n", pl0, pl1);
+    if ((pl1 & (1u << 24)) == 0) {
+        uint32_t div0 = (pl1 >> 8) & 0x3Fu;
+        uint32_t new_pl1 = (div0 == 0) ? 0x01010F00u : (pl1 | (1u << 24));
+        crl[CRL_PL1_REF_CTRL] = new_pl1;
+        usleep(1000);
+        printf("[ag_gc_host] Enabled PL1_REF_CTRL=0x%08X (readback=0x%08X)\n", new_pl1, crl[CRL_PL1_REF_CTRL]);
+    }
+    munmap((void *)crl, 0x1000);
+
+    volatile uint32_t *lpd_afi = map_page(memfd, LPD_SLCR_AFI_PHYS);
+    if (!lpd_afi) return -1;
+    uint32_t afi_fs = lpd_afi[0];
+    uint32_t new_afi_fs = afi_fs & ~(3u << 8); /* 32-bit M_AXI_HPM0_LPD */
+    if (new_afi_fs != afi_fs) lpd_afi[0] = new_afi_fs;
+    printf("[ag_gc_host] LPD_SLCR.AFI_FS: 0x%08X -> 0x%08X\n", afi_fs, lpd_afi[0]);
+    munmap((void *)lpd_afi, 0x1000);
+
+    volatile uint32_t *fm = map_page(memfd, AFIFM2_PHYS);
+    if (!fm) return -1;
+    uint32_t rd = fm[AFIFM_RDCTRL];
+    uint32_t wr = fm[AFIFM_WRCTRL];
+    fm[AFIFM_RDCTRL] = (rd & ~3u) | 1u; /* 64-bit S_AXI_HP0_FPD */
+    fm[AFIFM_WRCTRL] = (wr & ~3u) | 1u;
+    printf("[ag_gc_host] AFIFM2 (HP0 64-bit): RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
+           rd, fm[AFIFM_RDCTRL], wr, fm[AFIFM_WRCTRL]);
+    munmap((void *)fm, 0x1000);
+
+    usleep(10000);
+    return 0;
+}
+
+typedef struct {
+    bool active;
+    volatile uint32_t *blend;
+    volatile uint32_t *avbuf;
+    uint32_t av_output, av_clk_src, av_live_cfg, av_live_sf[3];
+    uint32_t bl_alpha, bl_out_fmt, bl_l0_ctrl, bl_l1_ctrl;
+    uint32_t bl_in1_coeff[9], bl_in1_off[3], bl_in2_coeff[9], bl_in2_off[3];
+} dp_live_state_t;
+
+static int dp_enable_live_video(int memfd, dp_live_state_t *s) {
+    memset(s, 0, sizeof(*s));
+    s->blend = map_page(memfd, V_BLEND_PHYS);
+    s->avbuf = map_page(memfd, AV_BUF_PHYS);
+    if (!s->blend || !s->avbuf) return -1;
+
+    s->av_output   = s->avbuf[AV_BUF_OUTPUT];
+    s->av_clk_src  = s->avbuf[AV_BUF_CLK_SRC];
+    s->av_live_cfg = s->avbuf[AV_BUF_LIVE_VID_CONFIG];
+    for (int i = 0; i < 3; i++) s->av_live_sf[i] = s->avbuf[AV_BUF_LIVE_VID_SF0 + i];
+
+    s->bl_alpha   = s->blend[V_BLEND_SET_GLOBAL_ALPHA];
+    s->bl_out_fmt = s->blend[V_BLEND_OUTPUT_VID_FMT];
+    s->bl_l0_ctrl = s->blend[V_BLEND_LAYER0_CTRL];
+    s->bl_l1_ctrl = s->blend[V_BLEND_LAYER1_CTRL];
+    for (int i = 0; i < 9; i++) s->bl_in1_coeff[i] = s->blend[V_BLEND_IN1CSC_COEFF0 + i];
+    for (int i = 0; i < 3; i++) s->bl_in1_off[i]   = s->blend[V_BLEND_IN1CSC_OFFSET0 + i];
+    for (int i = 0; i < 9; i++) s->bl_in2_coeff[i] = s->blend[V_BLEND_IN2CSC_COEFF0 + i];
+    for (int i = 0; i < 3; i++) s->bl_in2_off[i]   = s->blend[V_BLEND_IN2CSC_OFFSET0 + i];
+
+    s->avbuf[AV_BUF_SRST_REG] = 0x2u;
+    s->avbuf[AV_BUF_CLK_SRC]  = 0x2u; /* PL live video clock */
+    s->avbuf[AV_BUF_LIVE_VID_CONFIG] = 0x1u; /* RGB 8bpc */
+    for (int i = 0; i < 3; i++) s->avbuf[AV_BUF_LIVE_VID_SF0 + i] = 0x10101u;
+    s->avbuf[AV_BUF_OUTPUT] = 0x00u; /* VID1/2=PL live, AUD1=PL live S_AXIS_AUDIO */
+
+    s->blend[V_BLEND_OUTPUT_VID_FMT]   = 0x0u;
+    s->blend[V_BLEND_LAYER0_CTRL]      = 0x2u;
+    s->blend[V_BLEND_LAYER1_CTRL]      = 0x0u;
+    s->blend[V_BLEND_SET_GLOBAL_ALPHA] = 0x1u;
+    static const uint32_t id_csc[9] = { 0x1000, 0, 0,  0, 0x1000, 0,  0, 0, 0x1000 };
+    for (int i = 0; i < 9; i++) {
+        s->blend[V_BLEND_IN1CSC_COEFF0 + i] = id_csc[i];
+        s->blend[V_BLEND_IN2CSC_COEFF0 + i] = 0;
+    }
+    for (int i = 0; i < 3; i++) {
+        s->blend[V_BLEND_IN1CSC_OFFSET0 + i] = 0;
+        s->blend[V_BLEND_IN2CSC_OFFSET0 + i] = 0;
+    }
+
+    usleep(1000);
+    s->avbuf[AV_BUF_SRST_REG] = 0x0u;
+    s->active = true;
+    printf("[ag_gc_host] DisplayPort switched to PL Live Video + Live Audio (AV_OUT=0x%08X)\n",
+           s->avbuf[AV_BUF_OUTPUT]);
+    return 0;
+}
+
+static void dp_restore_fb(dp_live_state_t *s) {
+    if (!s->active) return;
+    s->avbuf[AV_BUF_SRST_REG] = 0x2u;
+    s->avbuf[AV_BUF_CLK_SRC]  = s->av_clk_src;
+    s->avbuf[AV_BUF_LIVE_VID_CONFIG] = s->av_live_cfg;
+    for (int i = 0; i < 3; i++) s->avbuf[AV_BUF_LIVE_VID_SF0 + i] = s->av_live_sf[i];
+    s->avbuf[AV_BUF_OUTPUT] = s->av_output;
+
+    s->blend[V_BLEND_OUTPUT_VID_FMT]   = s->bl_out_fmt;
+    s->blend[V_BLEND_LAYER0_CTRL]      = s->bl_l0_ctrl;
+    s->blend[V_BLEND_LAYER1_CTRL]      = s->bl_l1_ctrl;
+    s->blend[V_BLEND_SET_GLOBAL_ALPHA] = s->bl_alpha;
+    for (int i = 0; i < 9; i++) {
+        s->blend[V_BLEND_IN1CSC_COEFF0 + i] = s->bl_in1_coeff[i];
+        s->blend[V_BLEND_IN2CSC_COEFF0 + i] = s->bl_in2_coeff[i];
+    }
+    for (int i = 0; i < 3; i++) {
+        s->blend[V_BLEND_IN1CSC_OFFSET0 + i] = s->bl_in1_off[i];
+        s->blend[V_BLEND_IN2CSC_OFFSET0 + i] = s->bl_in2_off[i];
+    }
+    usleep(1000);
+    s->avbuf[AV_BUF_SRST_REG] = 0x0u;
+    munmap((void *)s->blend, 0x1000);
+    munmap((void *)s->avbuf, 0x1000);
+    s->active = false;
+    printf("[ag_gc_host] DisplayPort cleanly restored to Linux fb0.\n");
+}
+
+/* Verify 0x40000000..0x43FFFFFF does not overlap Linux System RAM */
+static int check_iomem_safe(void) {
+    FILE *f = fopen("/proc/iomem", "r");
+    if (!f) return 0;
+    char line[256];
+    int overlap = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strstr(line, "System RAM")) continue;
+        unsigned long long lo = 0, hi = 0;
+        if (sscanf(line, " %llx-%llx", &lo, &hi) == 2) {
+            if (lo < (GC_DDR_BASE + GC_DDR_SIZE) && hi >= GC_DDR_BASE) {
+                fprintf(stderr, "FATAL: PL DDR4 0x%08lX..0x%08lX overlaps Linux System RAM %llx-%llx!\n",
+                        GC_DDR_BASE, GC_DDR_BASE + GC_DDR_SIZE - 1, lo, hi);
+                overlap = 1;
+            }
+        }
+    }
+    fclose(f);
+    return overlap ? -1 : 0;
+}
+
+typedef struct {
+    uint32_t entry_pc;
+    uint32_t dol_off;
+    uint32_t fst_off;
+    uint32_t fst_size;
+    uint32_t bss_end;
+    char     game_id[8];
+    char     title[65];
+} gc_boot_info_t;
+
+static int load_dol_into_mem1(int fd, uint32_t dol_off, uint8_t *mem1, gc_boot_info_t *info) {
+    uint8_t hdr[0x100];
+    if (pread(fd, hdr, sizeof(hdr), dol_off) != (ssize_t)sizeof(hdr)) {
+        perror("pread DOL header");
+        return -1;
+    }
+    uint32_t bss_addr = rd_be32(hdr + 0xD8);
+    uint32_t bss_size = rd_be32(hdr + 0xDC);
+    uint32_t entry    = rd_be32(hdr + 0xE0);
+    uint32_t max_end  = 0x80003100U;
+
+    /* Clear BSS FIRST: Dolphin SDK DOLs (incl. Wind Waker) have .bss straddling .sdata/.sdata2! */
+    if (bss_size) {
+        uint32_t pa = bss_addr & 0x01FFFFFFU;
+        if (pa + bss_size <= GC_MEM1_SIZE)
+            memset(mem1 + pa, 0, bss_size);
+        if (bss_addr + bss_size > max_end) max_end = bss_addr + bss_size;
+    }
+    for (int i = 0; i < 18; i++) {
+        uint32_t foff = rd_be32(hdr + i * 4);
+        uint32_t addr = rd_be32(hdr + 0x48 + i * 4);
+        uint32_t size = rd_be32(hdr + 0x90 + i * 4);
+        if (!size) continue;
+        uint32_t pa = addr & 0x01FFFFFFU;
+        if (pa + size > GC_MEM1_SIZE) {
+            fprintf(stderr, "ERROR: DOL section %d (0x%08X + 0x%X) exceeds 24 MB MEM1\n", i, addr, size);
+            return -1;
+        }
+        ssize_t got = pread(fd, mem1 + pa, size, dol_off + foff);
+        if (got != (ssize_t)size) {
+            fprintf(stderr, "ERROR: short read on DOL section %d (%zd/%u)\n", i, got, size);
+            return -1;
+        }
+        if (addr + size > max_end) max_end = addr + size;
+    }
+    info->entry_pc = entry;
+    info->bss_end  = (max_end + 0x1FU) & ~0x1FU;
+    return 0;
+}
+
+static int stage_media_into_mem1(int fd, const char *path, uint8_t *mem1, gc_boot_info_t *info) {
+    memset(info, 0, sizeof(*info));
+    memset(mem1, 0, 0x3100);
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) { perror("fstat"); return -1; }
+
+    uint8_t probe[0x440];
+    ssize_t n = pread(fd, probe, sizeof(probe), 0);
+    if (n < 0x100) { fprintf(stderr, "File too small: %s\n", path); return -1; }
+
+    uint32_t gc_magic = (n >= 0x20) ? rd_be32(probe + 0x1C) : 0;
+    bool is_iso = (gc_magic == 0xC2339F3DU);
+
+    if (is_iso) {
+        memcpy(info->game_id, probe, 6);
+        memcpy(info->title, probe + 0x20, 64);
+        info->dol_off  = rd_be32(probe + 0x420);
+        info->fst_off  = rd_be32(probe + 0x424);
+        info->fst_size = rd_be32(probe + 0x428);
+        uint32_t fst_max = rd_be32(probe + 0x42C);
+        if (fst_max < info->fst_size) fst_max = info->fst_size;
+
+        memcpy(mem1, probe, 0x20);
+        uint32_t fst_pa = (GC_MEM1_SIZE - ((fst_max + 0xFFU) & ~0xFFU)) & ~0x1FU;
+        if (info->fst_size > 0 && fst_pa + info->fst_size <= GC_MEM1_SIZE) {
+            if (pread(fd, mem1 + fst_pa, info->fst_size, info->fst_off) != (ssize_t)info->fst_size) {
+                perror("pread FST");
+                return -1;
+            }
+        }
+        uint32_t bi2_pa = (fst_pa - 0x2000U) & ~0x1FU;
+        (void)pread(fd, mem1 + bi2_pa, 0x2000, 0x0440);
+
+        if (load_dol_into_mem1(fd, info->dol_off, mem1, info) != 0) return -1;
+
+        wr_be32(mem1 + 0x0020, 0x0D15EA5EU);          /* Boot magic */
+        wr_be32(mem1 + 0x0024, 0x00000001U);          /* Version */
+        wr_be32(mem1 + 0x0028, GC_MEM1_SIZE);         /* Physical MEM1 = 24 MB */
+        wr_be32(mem1 + 0x002C, 0x00000001U);          /* Console type: Retail DOL-001 */
+        wr_be32(mem1 + 0x0030, 0x00000000U);          /* ArenaLo=0: authentic IPL; OSInit places above boot stack! */
+        wr_be32(mem1 + 0x0034, 0x80000000U | bi2_pa); /* ArenaHi (below BI2/FST) */
+        wr_be32(mem1 + 0x0038, 0x80000000U | fst_pa); /* FST Location */
+        wr_be32(mem1 + 0x003C, fst_max);              /* FST Max Size */
+        wr_be32(mem1 + 0x00CC, 0x00000000U);          /* VI TV Mode: NTSC */
+        wr_be32(mem1 + 0x00D0, 0x01000000U);          /* ARAM Size: 16 MB */
+        wr_be32(mem1 + 0x00EC, 0x81800000U);          /* End of MEM1 */
+        wr_be32(mem1 + 0x00F0, GC_MEM1_SIZE);         /* Simulated MEM1 size */
+        wr_be32(mem1 + 0x00F4, 0x80000000U | bi2_pa); /* DVD BI2 ptr */
+        wr_be32(mem1 + 0x00F8, 162000000U);           /* Flipper Bus Clock = 162 MHz */
+        wr_be32(mem1 + 0x00FC, 486000000U);           /* Gekko CPU Clock = 486 MHz */
+        printf("[ag_gc_host] ISO %s (%s): DOL@0x%08X entry=0x%08X FST@0x%08X (%u B) ArenaHi=0x%08X\n",
+               info->game_id, info->title, info->dol_off, info->entry_pc,
+               0x80000000U | fst_pa, info->fst_size, 0x80000000U | bi2_pa);
+    } else {
+        strcpy(info->game_id, "DOL001");
+        strncpy(info->title, path, 64);
+        if (load_dol_into_mem1(fd, 0, mem1, info) != 0) return -1;
+        wr_be32(mem1 + 0x0020, 0x0D15EA5EU);
+        wr_be32(mem1 + 0x0028, GC_MEM1_SIZE);
+        wr_be32(mem1 + 0x002C, 0x00000001U);
+        wr_be32(mem1 + 0x0030, 0x00000000U);
+        wr_be32(mem1 + 0x0034, 0x817FE000U);
+        wr_be32(mem1 + 0x00CC, 0x00000000U);
+        wr_be32(mem1 + 0x00D0, 0x01000000U);
+        wr_be32(mem1 + 0x00F0, GC_MEM1_SIZE);
+        wr_be32(mem1 + 0x00F8, 162000000U);
+        wr_be32(mem1 + 0x00FC, 486000000U);
+        printf("[ag_gc_host] DOL %s: entry=0x%08X\n", path, info->entry_pc);
+    }
+    return 0;
+}
+
+static void load_bram_file(volatile uint32_t *mmio, uint32_t target_sel, const char *path, int word_bytes) {
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); return; }
+    uint8_t buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    mmio[REG_ROM_LOAD_ADDR] = (target_sel << 14);
+    for (size_t i = 0; i + (size_t)word_bytes <= n; i += (size_t)word_bytes) {
+        uint32_t w = (word_bytes == 2)
+            ? (((uint32_t)buf[i] << 8) | buf[i + 1])
+            : rd_be32(buf + i);
+        mmio[REG_ROM_LOAD_DATA] = w;
+    }
+    printf("[ag_gc_host] Loaded %zu bytes from %s -> BRAM target %u\n", n, path, target_sel);
+}
+
+int main(int argc, char **argv) {
+    const char *media_path = NULL;
+    const char *dsp_rom    = NULL;
+    const char *dsp_coef   = NULL;
+    const char *font_path  = NULL;
+    int selftest = 0;
+    int run_secs = 0;
+    int use_dp   = 1;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--selftest")) selftest = 1;
+        else if (!strcmp(argv[i], "--no-dp")) use_dp = 0;
+        else if (!strcmp(argv[i], "--media") && i + 1 < argc) media_path = argv[++i];
+        else if (!strcmp(argv[i], "--dsp-rom") && i + 1 < argc) dsp_rom = argv[++i];
+        else if (!strcmp(argv[i], "--dsp-coef") && i + 1 < argc) dsp_coef = argv[++i];
+        else if (!strcmp(argv[i], "--font") && i + 1 < argc) font_path = argv[++i];
+        else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) run_secs = atoi(argv[++i]);
+        else if (!media_path) media_path = argv[i];
+    }
+    if (!media_path) {
+        fprintf(stderr, "Usage: %s [--selftest] [--no-dp] [--dsp-rom f] [--dsp-coef f] [--font f] [--seconds N] [--media] <game.iso|app.dol>\n", argv[0]);
+        return 1;
+    }
+
+    int media_fd = open(media_path, O_RDONLY);
+    if (media_fd < 0) { perror(media_path); return 1; }
+
+    if (selftest) {
+        uint8_t *sim_mem1 = calloc(1, GC_MEM1_SIZE);
+        if (!sim_mem1) return 1;
+        gc_boot_info_t info;
+        int rc = stage_media_into_mem1(media_fd, media_path, sim_mem1, &info);
+        if (rc == 0) {
+            uint32_t first_insn = rd_be32(sim_mem1 + (info.entry_pc & 0x01FFFFFFU));
+            printf("[SELFTEST PASS] GameID=%s Entry=0x%08X FirstInsn=0x%08X FST=0x%08X\n",
+                   info.game_id, info.entry_pc, first_insn, rd_be32(sim_mem1 + 0x38));
+        }
+        free(sim_mem1);
+        close(media_fd);
+        return rc;
+    }
+
+    if (check_iomem_safe() != 0) return 2;
+
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+
+    int mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
+    if (mem_fd < 0) { perror("/dev/mem"); return 1; }
+
+    if (configure_ps_for_pl(mem_fd) != 0) return 2;
+
+    volatile uint32_t *mmio = mmap(NULL, GC_MMIO_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, GC_MMIO_BASE);
+    uint8_t *ddr            = mmap(NULL, GC_DDR_SIZE,  PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, GC_DDR_BASE);
+    if (mmio == MAP_FAILED || ddr == MAP_FAILED) { perror("mmap"); return 1; }
+
+    uint32_t magic = mmio[REG_MAGIC];
+    if (magic != GC_MAGIC) {
+        fprintf(stderr, "ERROR: Expected GameCube_KriSTer magic 0x%08X at 0x%08lX, got 0x%08X\n",
+                GC_MAGIC, GC_MMIO_BASE, magic);
+        return 3;
+    }
+
+    /* Hold PL GameCube in reset while staging MEM1 + optional BRAMs */
+    mmio[REG_CTRL] = 0;
+    __sync_synchronize();
+
+    load_bram_file(mmio, 0, dsp_rom,   2);
+    load_bram_file(mmio, 1, dsp_coef,  2);
+    load_bram_file(mmio, 2, font_path, 4);
+
+    gc_boot_info_t info;
+    if (stage_media_into_mem1(media_fd, media_path, ddr, &info) != 0) return 4;
+    mmio[REG_BOOT_PC] = info.entry_pc;
+    mmio[REG_PAD0_LO] = 0x00808080U;
+    mmio[REG_PAD0_HI] = 0x80800000U;
+    __sync_synchronize();
+
+    dp_live_state_t dp_state;
+    memset(&dp_state, 0, sizeof(dp_state));
+    if (use_dp) (void)dp_enable_live_video(mem_fd, &dp_state);
+
+    /* Release reset: 100% PL GameCube runs autonomously! */
+    mmio[REG_CTRL] = 1;
+    printf("[ag_gc_host] Released PL GameCube reset (boot PC=0x%08X). Servicing dumb DI ISO DMA...\n", info.entry_pc);
+    fflush(stdout);
+
+    int js_fd = open("/dev/input/js0", O_RDONLY | O_NONBLOCK);
+    uint32_t pad_btns = 0;
+    uint8_t  sx = 128, sy = 128, cx = 128, cy = 128, lt = 0, rt = 0;
+    uint64_t di_reads = 0;
+    int ticks = 0;
+
+    while (g_run) {
+        /* 1. Service PL flipper_di_dma ISO Read Request */
+        uint32_t st = mmio[REG_STAT];
+        if (st & 1U) {
+            uint64_t disc_off = (uint64_t)mmio[REG_DI_OFF_WORDS] << 2;
+            uint32_t dst_pa   = mmio[REG_DI_MEM_ADDR] & 0x01FFFFFFU;
+            uint32_t len      = mmio[REG_DI_LENGTH];
+            if (len > 0 && dst_pa + len <= GC_MEM1_SIZE) {
+                ssize_t got = pread(media_fd, ddr + dst_pa, len, (off_t)disc_off);
+                if (got < 0) got = 0;
+                if ((uint32_t)got < len) memset(ddr + dst_pa + got, 0, len - (uint32_t)got);
+            }
+            __sync_synchronize();
+            mmio[REG_CTRL] = 3; /* di_done_pulse=1, gc_rst_n=1 */
+            mmio[REG_CTRL] = 1;
+            di_reads++;
+        }
+
+        /* 2. Drain EXI UART debug chars */
+        for (int u = 0; u < 32; u++) {
+            uint32_t uc = mmio[REG_UART_FIFO];
+            if (!(uc & 0x100U)) break;
+            putchar((int)(uc & 0xFFU));
+            fflush(stdout);
+        }
+
+        /* 3. Forward USB HID gamepad (if connected) to PL flipper_si */
+        if (js_fd >= 0) {
+            struct js_event ev;
+            while (read(js_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                uint8_t t = ev.type & ~JS_EVENT_INIT;
+                if (t == JS_EVENT_BUTTON && ev.number < 12) {
+                    if (ev.value) pad_btns |=  (1U << ev.number);
+                    else          pad_btns &= ~(1U << ev.number);
+                } else if (t == JS_EVENT_AXIS) {
+                    uint8_t v8 = (uint8_t)((ev.value + 32768) >> 8);
+                    if (ev.number == 0) sx = v8;
+                    else if (ev.number == 1) sy = (uint8_t)(255 - v8);
+                    else if (ev.number == 2) cx = v8;
+                    else if (ev.number == 3) cy = (uint8_t)(255 - v8);
+                }
+            }
+            mmio[REG_PAD0_LO] = ((pad_btns & 0xFFFFU) << 16) | ((uint32_t)sx << 8) | sy;
+            mmio[REG_PAD0_HI] = ((uint32_t)cx << 24) | ((uint32_t)cy << 16) | ((uint32_t)lt << 8) | rt;
+        }
+
+        usleep(500);
+        if (++ticks % 2000 == 0) {
+            uint32_t dim = mmio[REG_VI_DIM];
+            printf("[ag_gc_host] t=%ds PC=0x%08X insns=%u DSP_PC=0x%04X VI=%ux%u frames=%u crc=0x%08X DI_rds=%llu AXI_ERR=%u\n",
+                   ticks / 2000, mmio[REG_DBG_PC], mmio[REG_DBG_INSNS], mmio[REG_DBG_DSP_PC] & 0xFFFFU,
+                   dim >> 16, dim & 0xFFFFU, st >> 16, mmio[REG_VI_CRC],
+                   (unsigned long long)di_reads, (st >> 1) & 1U);
+            fflush(stdout);
+            if (run_secs > 0 && (ticks / 2000) >= run_secs) break;
+        }
+    }
+
+    /* Clean shutdown: hold PL core in reset and restore Linux fb0 on DisplayPort */
+    mmio[REG_CTRL] = 0;
+    __sync_synchronize();
+    if (dp_state.active) dp_restore_fb(&dp_state);
+
+    if (js_fd >= 0) close(js_fd);
+    munmap((void *)mmio, GC_MMIO_SIZE);
+    munmap(ddr, GC_DDR_SIZE);
+    close(mem_fd);
+    close(media_fd);
+    return 0;
+}

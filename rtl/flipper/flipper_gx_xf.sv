@@ -43,9 +43,30 @@ module flipper_gx_xf
     // -------------------------------------------------------------------------
     // XF Matrix RAMs & Registers
     // -------------------------------------------------------------------------
-    (* ram_style = "distributed" *) logic [31:0] pos_mtx_ram [0:255]; // XF 0x0000..0x00FF (64 rows x 4 floats)
-    (* ram_style = "distributed" *) logic [31:0] nrm_mtx_ram [0:127]; // XF 0x0400..0x047F (normals 3x3)
-    (* ram_style = "distributed" *) logic [31:0] light_ram   [0:127]; // XF 0x0600..0x067F (8 lights x 16 words)
+    // Unified 512x32 SDP BRAM (0.5 RAMB36E2 — replaces ~50,000 LUTs & 16,384 FFs!):
+    //   [0..255]   (9'b0_xxxx_xxxx) = Position/Tex Matrix table (XF 0x0000..0x00FF)
+    //   [256..383] (9'b10_xxx_xxxx) = Normal Matrix table       (XF 0x0400..0x047F)
+    //   [384..511] (9'b11_xxx_xxxx) = Light Parameter table     (XF 0x0600..0x067F)
+    (* ram_style = "block" *) logic [31:0] xf_ram [0:511];
+    initial begin
+        for (int k = 0; k < 512; k = k + 1) xf_ram[k] = 32'd0;
+        xf_ram[0]   = 32'h3F80_0000; xf_ram[5]   = 32'h3F80_0000; xf_ram[10]  = 32'h3F80_0000;
+        xf_ram[240] = 32'h3F80_0000; xf_ram[245] = 32'h3F80_0000; xf_ram[250] = 32'h3F80_0000;
+        xf_ram[256] = 32'h3F80_0000; xf_ram[260] = 32'h3F80_0000; xf_ram[264] = 32'h3F80_0000;
+    end
+    wire        xf_ram_we    = xf_we && ((xf_addr < 16'h0100) ||
+                                         (xf_addr >= 16'h0400 && xf_addr < 16'h0480) ||
+                                         (xf_addr >= 16'h0600 && xf_addr < 16'h0680));
+    wire [8:0]  xf_ram_waddr = (xf_addr < 16'h0100) ? {1'b0, xf_addr[7:0]} :
+                               (xf_addr < 16'h0500) ? {2'b10, xf_addr[6:0]} :
+                                                       {2'b11, xf_addr[6:0]};
+    logic [8:0]  xf_ram_raddr;
+    logic [31:0] xf_ram_q;
+    always_ff @(posedge clk) begin
+        if (xf_ram_we)
+            xf_ram[xf_ram_waddr] <= xf_wdata;
+        xf_ram_q <= xf_ram[xf_ram_raddr];
+    end
 
     logic [31:0] xf_amb0, xf_amb1;
     logic [31:0] xf_mat0, xf_mat1;
@@ -90,24 +111,9 @@ module flipper_gx_xf
             su_scale_valid  <= 1'b0;
             su_ssize_m1     <= 16'd63;
             su_tsize_m1     <= 16'd63;
-            // Identity in pos_mtx 0 (0..11) and pos_mtx 60 (240..251) and nrm_mtx 0 (0..8)
-            for (i = 0; i < 256; i = i + 1) pos_mtx_ram[i] <= 32'd0;
-            pos_mtx_ram[0]   <= 32'h3F80_0000; pos_mtx_ram[5]   <= 32'h3F80_0000; pos_mtx_ram[10]  <= 32'h3F80_0000;
-            pos_mtx_ram[240] <= 32'h3F80_0000; pos_mtx_ram[245] <= 32'h3F80_0000; pos_mtx_ram[250] <= 32'h3F80_0000;
-            for (i = 0; i < 128; i = i + 1) begin
-                nrm_mtx_ram[i] <= 32'd0;
-                light_ram[i]   <= 32'd0;
-            end
-            nrm_mtx_ram[0] <= 32'h3F80_0000; nrm_mtx_ram[4] <= 32'h3F80_0000; nrm_mtx_ram[8] <= 32'h3F80_0000;
         end else begin
-            if (xf_we) begin
-                if (xf_addr < 16'h0100) begin
-                    pos_mtx_ram[xf_addr[7:0]] <= xf_wdata;
-                end else if (xf_addr >= 16'h0400 && xf_addr < 16'h0480) begin
-                    nrm_mtx_ram[xf_addr[6:0]] <= xf_wdata;
-                end else if (xf_addr >= 16'h0600 && xf_addr < 16'h0680) begin
-                    light_ram[xf_addr[6:0]] <= xf_wdata;
-                end else begin
+            if (xf_we && !xf_ram_we) begin
+                begin
                     case (xf_addr)
                         16'h100A: xf_amb0         <= xf_wdata;
                         16'h100B: xf_amb1         <= xf_wdata;
@@ -430,6 +436,7 @@ module flipper_gx_xf
     // -------------------------------------------------------------------------
     typedef enum logic [6:0] {
         X_IDLE,
+        X_MV_PRE,
         // ModelView 3x4 (pos * pos_mtx)
         X_MV_X0, X_MV_X1, X_MV_X2, X_MV_X3, X_MV_X4, X_MV_X5,
         X_MV_Y0, X_MV_Y1, X_MV_Y2, X_MV_Y3, X_MV_Y4, X_MV_Y5,
@@ -450,8 +457,12 @@ module flipper_gx_xf
         X_NRM_X0, X_NRM_X1, X_NRM_X2, X_NRM_X3, X_NRM_X4,
         X_NRM_Y0, X_NRM_Y1, X_NRM_Y2, X_NRM_Y3, X_NRM_Y4,
         X_NRM_Z0, X_NRM_Z1, X_NRM_Z2, X_NRM_Z3, X_NRM_Z4,
-        X_LGT_CHECK, X_LGT_DX, X_LGT_DY, X_LGT_DZ,
-        X_LGT_DOT0, X_LGT_DOT1, X_LGT_DOT2, X_LGT_DOT3, X_LGT_DOT4,
+        X_LGT_CHECK, X_LGT_DX, X_LGT_DY,
+        X_LGT_LOAD0, X_LGT_LOAD1, X_LGT_LOAD2, X_LGT_COL,
+        X_LGT_SUBX, X_LGT_SUBY, X_LGT_SUBZ,
+        X_LGT_SQX, X_LGT_SQY, X_LGT_SQY_A, X_LGT_SQZ, X_LGT_SQZ_A,
+        X_LGT_RSQ0, X_LGT_RSQ1, X_LGT_RSQ2, X_LGT_RSQ3, X_LGT_RSQ4, X_LGT_RSQ5,
+        X_LGT_DOT0, X_LGT_DOT1, X_LGT_DOT2, X_LGT_DOT3, X_LGT_DOT4, X_LGT_NORM,
         X_LGT_ACCUM,
         X_EMIT
     } xf_st_t;
@@ -470,7 +481,8 @@ module flipper_gx_xf
     logic [31:0] sx_f, sy_f, sz_f;
     logic [31:0] tu_f, tv_f;
     logic [31:0] enx, eny, enz;
-    logic [31:0] ldx, ldy, ldz, ldot;
+    logic [31:0] ldx, ldy, ldz, ldot, l_col_r, l_dist2, l_rsq_y;
+    logic        l_is_spec;
     logic [2:0]  l_idx;
     logic [7:0]  l_mask;
     logic [10:0] lit_r, lit_g, lit_b;
@@ -494,6 +506,45 @@ module flipper_gx_xf
     logic [15:0]        u_sc_i, v_sc_i;
     logic [7:0]         fin_lr, fin_lg, fin_lb;
 
+    // Single-Port Synchronous BRAM Read-Address Lookahead (0 extra latency on all fp_done states!)
+    always_comb begin
+        xf_ram_raddr = 9'd0;
+        case (xst)
+            X_IDLE:      xf_ram_raddr = {1'b0, vtx_in.pos_mtx, 2'b00};
+            X_MV_X0:     xf_ram_raddr = {1'b0, pm_base + 8'd1};
+            X_MV_X2:     xf_ram_raddr = {1'b0, pm_base + 8'd2};
+            X_MV_X4:     xf_ram_raddr = {1'b0, pm_base + 8'd3};
+            X_MV_X5:     xf_ram_raddr = {1'b0, pm_base + 8'd4};
+            X_MV_Y0:     xf_ram_raddr = {1'b0, pm_base + 8'd5};
+            X_MV_Y2:     xf_ram_raddr = {1'b0, pm_base + 8'd6};
+            X_MV_Y4:     xf_ram_raddr = {1'b0, pm_base + 8'd7};
+            X_MV_Y5:     xf_ram_raddr = {1'b0, pm_base + 8'd8};
+            X_MV_Z0:     xf_ram_raddr = {1'b0, pm_base + 8'd9};
+            X_MV_Z2:     xf_ram_raddr = {1'b0, pm_base + 8'd10};
+            X_MV_Z4:     xf_ram_raddr = {1'b0, pm_base + 8'd11};
+            X_TX_U1:     xf_ram_raddr = {1'b0, tm_base};
+            X_TX_U2:     xf_ram_raddr = {1'b0, tm_base + 8'd1};
+            X_TX_V0:     xf_ram_raddr = {1'b0, tm_base + 8'd3};
+            X_TX_US:     xf_ram_raddr = {1'b0, tm_base + 8'd4};
+            X_TX_V2:     xf_ram_raddr = {1'b0, tm_base + 8'd5};
+            X_NRM_X0:    xf_ram_raddr = {1'b0, tm_base + 8'd7};
+            X_TX_VS:     xf_ram_raddr = {2'b10, nm_base};
+            X_NRM_X1:    xf_ram_raddr = {2'b10, nm_base + 7'd1};
+            X_NRM_X3:    xf_ram_raddr = {2'b10, nm_base + 7'd2};
+            X_NRM_Y1:    xf_ram_raddr = {2'b10, nm_base + 7'd3};
+            X_NRM_Y2:    xf_ram_raddr = {2'b10, nm_base + 7'd4};
+            X_NRM_Y4:    xf_ram_raddr = {2'b10, nm_base + 7'd5};
+            X_NRM_Z1:    xf_ram_raddr = {2'b10, nm_base + 7'd6};
+            X_NRM_Z2:    xf_ram_raddr = {2'b10, nm_base + 7'd7};
+            X_NRM_Z4:    xf_ram_raddr = {2'b10, nm_base + 7'd8};
+            X_LGT_CHECK: xf_ram_raddr = (xf_col0_ctrl[10:9] == 2'b11) ? {2'b11, l_idx, 4'd13} : {2'b11, l_idx, 4'd10};
+            X_LGT_LOAD0: xf_ram_raddr = l_is_spec ? {2'b11, l_idx, 4'd14} : {2'b11, l_idx, 4'd11};
+            X_LGT_LOAD1: xf_ram_raddr = l_is_spec ? {2'b11, l_idx, 4'd15} : {2'b11, l_idx, 4'd12};
+            X_LGT_LOAD2: xf_ram_raddr = {2'b11, l_idx, 4'd3};
+            default:     xf_ram_raddr = 9'd0;
+        endcase
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             xst            <= X_IDLE;
@@ -512,6 +563,7 @@ module flipper_gx_xf
             tu_f <= 32'd0; tv_f <= 32'd0;
             enx <= 32'd0; eny <= 32'd0; enz <= 32'h3F80_0000;
             ldx <= 32'd0; ldy <= 32'd0; ldz <= 32'd0; ldot <= 32'd0;
+            l_col_r <= 32'hFFFF_FFFF; l_dist2 <= 32'h3F80_0000; l_rsq_y <= 32'h3F80_0000; l_is_spec <= 1'b0;
             l_idx <= 3'd0; l_mask <= 8'd0;
             lit_r <= 11'd0; lit_g <= 11'd0; lit_b <= 11'd0;
             mat_r <= 8'hFF; mat_g <= 8'hFF; mat_b <= 8'hFF; mat_a <= 8'hFF;
@@ -553,37 +605,37 @@ module flipper_gx_xf
                             mat_g <= xf_col0_ctrl[0] ? vtx_in.g : xf_mat0[23:16];
                             mat_b <= xf_col0_ctrl[0] ? vtx_in.b : xf_mat0[15:8];
                             mat_a <= xf_alp0_ctrl[0] ? vtx_in.a : xf_mat0[7:0];
-                            // Launch MV X0: m[0] * px
-                            fp_start <= 1'b1; fp_op <= FP_OP_MUL;
-                            fp_a <= pos_mtx_ram[{vtx_in.pos_mtx, 2'b00}];
-                            fp_b <= vtx_in.pos_x;
-                            xst  <= X_MV_X0;
+                            // BRAM already captured pos_mtx[pm_base] into xf_ram_q on this clock edge!
+                            xst  <= X_MV_PRE;
                         end
                     end
                 end
 
                 // ---- ModelView 3x4: vx = m0*px + m1*py + m2*pz + m3 ----
-                X_MV_X0: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[pm_base+8'd1]; fp_b<=vin.pos_y; xst<=X_MV_X1; end
+                X_MV_PRE: begin
+                    fp_start <= 1'b1; fp_op <= FP_OP_MUL; fp_a <= xf_ram_q; fp_b <= vin.pos_x; xst <= X_MV_X0;
+                end
+                X_MV_X0: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.pos_y; xst<=X_MV_X1; end
                 X_MV_X1: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_MV_X2; end
-                X_MV_X2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[pm_base+8'd2]; fp_b<=vin.pos_z; xst<=X_MV_X3; end
+                X_MV_X2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.pos_z; xst<=X_MV_X3; end
                 X_MV_X3: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_MV_X4; end
-                X_MV_X4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=pos_mtx_ram[pm_base+8'd3]; xst<=X_MV_X5; end
-                X_MV_X5: if (fp_done) begin vx <= fp_res;  fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[pm_base+8'd4]; fp_b<=vin.pos_x; xst<=X_MV_Y0; end
+                X_MV_X4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_MV_X5; end
+                X_MV_X5: if (fp_done) begin vx <= fp_res;  fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.pos_x; xst<=X_MV_Y0; end
 
                 // ---- vy = m4*px + m5*py + m6*pz + m7 ----
-                X_MV_Y0: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[pm_base+8'd5]; fp_b<=vin.pos_y; xst<=X_MV_Y1; end
+                X_MV_Y0: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.pos_y; xst<=X_MV_Y1; end
                 X_MV_Y1: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_MV_Y2; end
-                X_MV_Y2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[pm_base+8'd6]; fp_b<=vin.pos_z; xst<=X_MV_Y3; end
+                X_MV_Y2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.pos_z; xst<=X_MV_Y3; end
                 X_MV_Y3: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_MV_Y4; end
-                X_MV_Y4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=pos_mtx_ram[pm_base+8'd7]; xst<=X_MV_Y5; end
-                X_MV_Y5: if (fp_done) begin vy <= fp_res;  fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[pm_base+8'd8]; fp_b<=vin.pos_x; xst<=X_MV_Z0; end
+                X_MV_Y4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_MV_Y5; end
+                X_MV_Y5: if (fp_done) begin vy <= fp_res;  fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.pos_x; xst<=X_MV_Z0; end
 
                 // ---- vz = m8*px + m9*py + m10*pz + m11 ----
-                X_MV_Z0: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[pm_base+8'd9]; fp_b<=vin.pos_y; xst<=X_MV_Z1; end
+                X_MV_Z0: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.pos_y; xst<=X_MV_Z1; end
                 X_MV_Z1: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_MV_Z2; end
-                X_MV_Z2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[pm_base+8'd10]; fp_b<=vin.pos_z; xst<=X_MV_Z3; end
+                X_MV_Z2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.pos_z; xst<=X_MV_Z3; end
                 X_MV_Z3: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_MV_Z4; end
-                X_MV_Z4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=pos_mtx_ram[pm_base+8'd11]; xst<=X_MV_Z5; end
+                X_MV_Z4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_MV_Z5; end
                 X_MV_Z5: if (fp_done) begin
                     vz <= fp_res;
                     // Launch Projection X: p0 * vx
@@ -693,12 +745,12 @@ module flipper_gx_xf
                         // GX_IDENTITY: fast scale
                         fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=vin.tex_u; fp_b<=u_scale_f; xst<=X_TX_US;
                     end else begin
-                        fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[tm_base]; fp_b<=vin.tex_u; xst<=X_TX_U2;
+                        fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.tex_u; xst<=X_TX_U2;
                     end
                 end
-                X_TX_U2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[tm_base+8'd1]; fp_b<=vin.tex_v; xst<=X_TX_U3; end
+                X_TX_U2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.tex_v; xst<=X_TX_U3; end
                 X_TX_U3: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_TX_V0; end
-                X_TX_V0: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=pos_mtx_ram[tm_base+8'd3]; xst<=X_TX_V1; end
+                X_TX_V0: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_TX_V1; end
                 X_TX_V1: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=fp_res; fp_b<=u_scale_f; xst<=X_TX_US; end
 
                 X_TX_US: if (fp_done) begin
@@ -706,10 +758,10 @@ module flipper_gx_xf
                     if (vin.tex_mtx == 6'd60 || proj_ortho) begin
                         fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=vin.tex_v; fp_b<=v_scale_f; xst<=X_TX_VS;
                     end else begin
-                        fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[tm_base+8'd4]; fp_b<=vin.tex_u; xst<=X_TX_V2;
+                        fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.tex_u; xst<=X_TX_V2;
                     end
                 end
-                X_TX_V2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=pos_mtx_ram[tm_base+8'd5]; fp_b<=vin.tex_v; xst<=X_TX_V3; end
+                X_TX_V2: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.tex_v; xst<=X_TX_V3; end
                 X_TX_V3: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_NRM_X0; end
 
                 X_TX_VS: if (fp_done) begin
@@ -725,36 +777,36 @@ module flipper_gx_xf
                         lit_b  <= xf_col0_ctrl[6] ? {3'd0, vin.b} : {3'd0, xf_amb0[15:8]};
                         l_mask <= {xf_col0_ctrl[14:11], xf_col0_ctrl[5:2]};
                         l_idx  <= 3'd0;
-                        fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=nrm_mtx_ram[nm_base]; fp_b<=vin.nrm_x;
+                        fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.nrm_x;
                         xst <= X_NRM_X1;
                     end
                 end
 
                 // Continue non-identity V + scale
-                X_NRM_X0: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=pos_mtx_ram[tm_base+8'd7]; xst<=X_NRM_X4; end
+                X_NRM_X0: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_NRM_X4; end
                 X_NRM_X4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=fp_res; fp_b<=v_scale_f; xst<=X_TX_VS; end
 
                 // ---- Normal Transform 3x3 ----
-                X_NRM_X1: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=nrm_mtx_ram[nm_base+7'd1]; fp_b<=vin.nrm_y; xst<=X_NRM_X2; end
+                X_NRM_X1: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.nrm_y; xst<=X_NRM_X2; end
                 X_NRM_X2: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_NRM_X3; end
-                X_NRM_X3: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=nrm_mtx_ram[nm_base+7'd2]; fp_b<=vin.nrm_z; xst<=X_NRM_Y0; end
+                X_NRM_X3: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.nrm_z; xst<=X_NRM_Y0; end
 
                 X_NRM_Y0: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_NRM_Y1; end
-                X_NRM_Y1: if (fp_done) begin enx<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=nrm_mtx_ram[nm_base+7'd3]; fp_b<=vin.nrm_x; xst<=X_NRM_Y2; end
-                X_NRM_Y2: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=nrm_mtx_ram[nm_base+7'd4]; fp_b<=vin.nrm_y; xst<=X_NRM_Y3; end
+                X_NRM_Y1: if (fp_done) begin enx<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.nrm_x; xst<=X_NRM_Y2; end
+                X_NRM_Y2: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.nrm_y; xst<=X_NRM_Y3; end
                 X_NRM_Y3: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_NRM_Y4; end
-                X_NRM_Y4: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=nrm_mtx_ram[nm_base+7'd5]; fp_b<=vin.nrm_z; xst<=X_NRM_Z0; end
+                X_NRM_Y4: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.nrm_z; xst<=X_NRM_Z0; end
 
                 X_NRM_Z0: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_NRM_Z1; end
-                X_NRM_Z1: if (fp_done) begin eny<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=nrm_mtx_ram[nm_base+7'd6]; fp_b<=vin.nrm_x; xst<=X_NRM_Z2; end
-                X_NRM_Z2: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=nrm_mtx_ram[nm_base+7'd7]; fp_b<=vin.nrm_y; xst<=X_NRM_Z3; end
+                X_NRM_Z1: if (fp_done) begin eny<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.nrm_x; xst<=X_NRM_Z2; end
+                X_NRM_Z2: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.nrm_y; xst<=X_NRM_Z3; end
                 X_NRM_Z3: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_NRM_Z4; end
-                X_NRM_Z4: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=nrm_mtx_ram[nm_base+7'd8]; fp_b<=vin.nrm_z; xst<=X_LGT_DX; end
+                X_NRM_Z4: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=vin.nrm_z; xst<=X_LGT_DX; end
 
                 X_LGT_DX: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_LGT_DY; end
                 X_LGT_DY: if (fp_done) begin enz<=fp_res; xst<=X_LGT_CHECK; end
 
-                // ---- Iterate Active Lights (0..7) ----
+                // ---- Iterate Active Lights (0..7): Authentic Flipper Diffuse/Point + Specular ----
                 X_LGT_CHECK: begin
                     if (l_mask == 8'd0) begin
                         xst <= X_EMIT;
@@ -762,25 +814,59 @@ module flipper_gx_xf
                         if (l_idx == 3'd7) xst <= X_EMIT;
                         else               l_idx <= l_idx + 3'd1;
                     end else begin
-                        // Use Light Direction (light_ram[l*16 + 13..15]) if non-zero, else Position (+10..12)
-                        if (light_ram[{l_idx, 4'd13}] != 32'd0 || light_ram[{l_idx, 4'd14}] != 32'd0 || light_ram[{l_idx, 4'd15}] != 32'd0) begin
-                            ldx <= light_ram[{l_idx, 4'd13}];
-                            ldy <= light_ram[{l_idx, 4'd14}];
-                            ldz <= light_ram[{l_idx, 4'd15}];
-                        end else begin
-                            ldx <= light_ram[{l_idx, 4'd10}];
-                            ldy <= light_ram[{l_idx, 4'd11}];
-                            ldz <= light_ram[{l_idx, 4'd12}];
-                        end
-                        xst <= X_LGT_DOT0;
+                        l_is_spec <= (xf_col0_ctrl[10:9] == 2'b11);
+                        xst       <= X_LGT_LOAD0;
                     end
                 end
+                X_LGT_LOAD0: begin ldx <= l_is_spec ? {~xf_ram_q[31], xf_ram_q[30:0]} : xf_ram_q; xst <= X_LGT_LOAD1; end
+                X_LGT_LOAD1: begin ldy <= l_is_spec ? {~xf_ram_q[31], xf_ram_q[30:0]} : xf_ram_q; xst <= X_LGT_LOAD2; end
+                X_LGT_LOAD2: begin ldz <= l_is_spec ? {~xf_ram_q[31], xf_ram_q[30:0]} : xf_ram_q; xst <= X_LGT_COL;   end
+                X_LGT_COL: begin
+                    l_col_r <= xf_ram_q;
+                    if (l_is_spec) begin
+                        l_rsq_y <= 32'h3F80_0000;
+                        xst     <= X_LGT_DOT0;
+                    end else begin
+                        // Diffuse/Point light: L_vec = light.pos - eye_pos
+                        fp_start <= 1; fp_op <= FP_OP_ADD; fp_a <= ldx; fp_b <= {~vx[31], vx[30:0]};
+                        xst      <= X_LGT_SUBX;
+                    end
+                end
+                X_LGT_SUBX: if (fp_done) begin ldx <= fp_res; fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=ldy; fp_b<={~vy[31], vy[30:0]}; xst<=X_LGT_SUBY; end
+                X_LGT_SUBY: if (fp_done) begin ldy <= fp_res; fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=ldz; fp_b<={~vz[31], vz[30:0]}; xst<=X_LGT_SUBZ; end
+                X_LGT_SUBZ: if (fp_done) begin ldz <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=ldx; fp_b<=ldx; xst<=X_LGT_SQX; end
 
+                // Compute dist2 = ldx^2 + ldy^2 + ldz^2
+                X_LGT_SQX:   if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=ldy; fp_b<=ldy; xst<=X_LGT_SQY; end
+                X_LGT_SQY:   if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_LGT_SQY_A; end
+                X_LGT_SQY_A: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=ldz; fp_b<=ldz; xst<=X_LGT_SQZ; end
+                X_LGT_SQZ:   if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_LGT_SQZ_A; end
+                X_LGT_SQZ_A: if (fp_done) begin
+                    l_dist2 <= fp_res;
+                    if (fp_res[30:23] == 8'd0) begin
+                        l_rsq_y <= 32'd0;
+                        xst     <= X_LGT_DOT0;
+                    end else begin
+                        // Fast IEEE-754 rsqrt initial guess + 1 Newton-Raphson step (~0.1% accuracy, 0 extra DSPs!)
+                        l_rsq_y <= 32'h5F37_59DF - {1'b0, fp_res[31:1]};
+                        xst     <= X_LGT_RSQ0;
+                    end
+                end
+                // Newton-Raphson: y1 = y0 * (1.5 - (0.5 * dist2) * (y0 * y0))
+                X_LGT_RSQ0: begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=l_rsq_y; fp_b<=l_rsq_y; xst<=X_LGT_RSQ1; end
+                X_LGT_RSQ1: if (fp_done) begin tmp<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=l_dist2; fp_b<=32'h3F00_0000; xst<=X_LGT_RSQ2; end
+                X_LGT_RSQ2: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=fp_res; fp_b<=tmp; xst<=X_LGT_RSQ3; end
+                X_LGT_RSQ3: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=32'h3FC0_0000; fp_b<={~fp_res[31], fp_res[30:0]}; xst<=X_LGT_RSQ4; end
+                X_LGT_RSQ4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=l_rsq_y; fp_b<=fp_res; xst<=X_LGT_RSQ5; end
+                X_LGT_RSQ5: if (fp_done) begin l_rsq_y<=fp_res; xst<=X_LGT_DOT0; end
+
+                // dot = (enx*ldx + eny*ldy + enz*ldz) * inv_dist
                 X_LGT_DOT0: begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=enx; fp_b<=ldx; xst<=X_LGT_DOT1; end
                 X_LGT_DOT1: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=eny; fp_b<=ldy; xst<=X_LGT_DOT2; end
                 X_LGT_DOT2: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_LGT_DOT3; end
                 X_LGT_DOT3: if (fp_done) begin acc<=fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=enz; fp_b<=ldz; xst<=X_LGT_DOT4; end
-                X_LGT_DOT4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_LGT_ACCUM; end
+                X_LGT_DOT4: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_LGT_NORM; end
+                X_LGT_NORM: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=fp_res; fp_b<=l_rsq_y; xst<=X_LGT_ACCUM; end
 
                 X_LGT_ACCUM: if (fp_done) begin
                     // Convert dot product to Q8 fixed point [0..256]
@@ -794,7 +880,7 @@ module flipper_gx_xf
                     end else begin
                         dot_clamped = dot_q8[8:0];
                     end
-                    l_col_word = light_ram[{l_idx, 4'd3}];
+                    l_col_word = l_col_r;
                     l_cr = l_col_word[31:24];
                     l_cg = l_col_word[23:16];
                     l_cb = l_col_word[15:8];

@@ -56,6 +56,7 @@ module flipper_gx_efb
     input  logic        tev_out_valid,
     input  logic        tev_out_alpha_pass,
     input  logic [7:0]  tev_out_r, tev_out_g, tev_out_b, tev_out_a,
+    input  logic [23:0] tev_out_ztex,
 
     // BP Rasterizer Config
     input  logic        bp_z_enable,
@@ -104,11 +105,37 @@ module flipper_gx_efb
     // BP_BLEND (0x41) Register
     // -------------------------------------------------------------------------
     logic [23:0] bp_blend_reg;
+    logic        bp_zcomp_before_tex; // BP 0x43[6]: 1=Early-Z, 0=Late-Z (after alpha/ztex)
+    logic [2:0]  bp_pe_fmt;           // BP 0x43[2:0]: 3 = Z24 copy mode
+    logic [1:0]  bp_ztex_op;          // BP 0xF5[3:2]: 0=DISABLE, 1=ADD, 2=REPLACE
+    logic [8:0]  bp_copy_yscale;      // BP 0x4E[8:0]: 256 / y_scale (default 256 = 1.0x)
+    logic [3:0]  bp_copy_fmt;         // BP 0x52 {bit3, bits[6:4]}: EFB->Tex format
+    logic        bp_copy_half;        // BP 0x52[9]: 2x2 downsample
+    logic        bp_copy_ys_en;       // BP 0x52[10]: enable Y-scale on EFB->XFB
     always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
-            bp_blend_reg <= 24'h00_0008; // color_upd=1, blend_en=0
-        else if (bp_we && bp_reg == BP_BLEND)
-            bp_blend_reg <= bp_val;
+        if (!rst_n) begin
+            bp_blend_reg        <= 24'h00_0008; // color_upd=1, blend_en=0
+            bp_zcomp_before_tex <= 1'b1;
+            bp_pe_fmt           <= 3'd0;
+            bp_ztex_op          <= 2'd0;
+            bp_copy_yscale      <= 9'd256;
+            bp_copy_fmt         <= 4'd6;
+            bp_copy_half        <= 1'b0;
+            bp_copy_ys_en       <= 1'b0;
+        end else if (bp_we) begin
+            if (bp_reg == BP_BLEND) bp_blend_reg        <= bp_val;
+            if (bp_reg == 8'h43) begin
+                bp_pe_fmt           <= bp_val[2:0];
+                bp_zcomp_before_tex <= bp_val[6];
+            end
+            if (bp_reg == 8'h4E)    bp_copy_yscale      <= bp_val[8:0];
+            if (bp_reg == 8'h52) begin
+                bp_copy_fmt         <= {bp_val[3], bp_val[6:4]};
+                bp_copy_half        <= bp_val[9];
+                bp_copy_ys_en       <= bp_val[10];
+            end
+            if (bp_reg == 8'hF5)    bp_ztex_op          <= bp_val[3:2];
+        end
     end
     wire       blend_en    = bp_blend_reg[0];
     wire       blend_sub   = bp_blend_reg[11];
@@ -169,17 +196,17 @@ module flipper_gx_efb
 
     logic [71:0] bank_rd_lo [0:3];
     logic [71:0] bank_rd_hi [0:3];
-    genvar g;
+    genvar gi;
     generate
-        for (g = 0; g < 4; g = g + 1) begin : gen_efb_bank
-            wire b_en = uram_en && (bank_sel == g[1:0]);
+        for (gi = 0; gi < 4; gi = gi + 1) begin : gen_efb_bank
+            wire b_en = uram_en && (bank_sel == gi[1:0]);
             efb_uram_bank #(.DEPTH(28672)) u_lo (
                 .clk(clk), .en(b_en), .we(b_en ? we_lo : 9'd0),
-                .addr(bank_addr), .wdata(wr_lo), .rdata(bank_rd_lo[g])
+                .addr(bank_addr), .wdata(wr_lo), .rdata(bank_rd_lo[gi])
             );
             efb_uram_bank #(.DEPTH(28672)) u_hi (
                 .clk(clk), .en(b_en), .we(b_en ? we_hi : 9'd0),
-                .addr(bank_addr), .wdata(wr_hi), .rdata(bank_rd_hi[g])
+                .addr(bank_addr), .wdata(wr_hi), .rdata(bank_rd_hi[gi])
             );
         end
     endgenerate
@@ -217,9 +244,10 @@ module flipper_gx_efb
             r  = $signed({11'd0, rgb[23:16]});
             g  = $signed({11'd0, rgb[15:8]});
             b  = $signed({11'd0, rgb[7:0]});
-            y  = (( 19'sd66 * r + 19'sd129 * g +  19'sd25 * b + 19'sd128) >>> 8) + 19'sd16;
-            cb = ((-19'sd38 * r -  19'sd74 * g + 19'sd112 * b + 19'sd128) >>> 8) + 19'sd128;
-            cr = ((19'sd112 * r -  19'sd94 * g -  19'sd18 * b + 19'sd128) >>> 8) + 19'sd128;
+            // Pure shift-add BT.601 RGB->YCbCr (bit-exact to 66/129/25, -38/-74/112, 112/-94/-18; 0 DSP48E2 -> eliminates DRC AVAL-321/DSPS-2!)
+            y  = ((((r <<< 6) + (r <<< 1)) + ((g <<< 7) + g) + ((b <<< 4) + (b <<< 3) + b) + 19'sd128) >>> 8) + 19'sd16;
+            cb = (((-((r <<< 5) + (r <<< 2) + (r <<< 1)) - ((g <<< 6) + (g <<< 3) + (g <<< 1)) + ((b <<< 7) - (b <<< 4))) + 19'sd128) >>> 8) + 19'sd128;
+            cr = (((((r <<< 7) - (r <<< 4)) - ((g <<< 6) + (g <<< 4) + (g <<< 3) + (g <<< 2) + (g <<< 1)) - ((b <<< 4) + (b <<< 1))) + 19'sd128) >>> 8) + 19'sd128;
             rgb_to_ycbcr = {clamp8_s(y), clamp8_s(cb), clamp8_s(cr)};
         end
     endfunction
@@ -285,6 +313,16 @@ module flipper_gx_efb
     // -------------------------------------------------------------------------
     // Main EFB Rasterizer + TEV + Blend + Copy + CPU Peek/Poke FSM
     // -------------------------------------------------------------------------
+    // Pure-LUT 8-bit linear blend for EFB->XFB Y-scale (0 DSP48E2; exact (a+b+1)>>1 at f=128)
+    function automatic logic [7:0] lerp8_u(input logic [7:0] a, input logic [7:0] b, input logic [7:0] f);
+        logic [16:0] inv_f, prod;
+        begin
+            inv_f   = 17'd256 - {9'd0, f};
+            prod    = ({9'd0, a} * inv_f) + ({9'd0, b} * {9'd0, f}) + 17'd128;
+            lerp8_u = prod[15:8];
+        end
+    endfunction
+
     typedef enum logic [4:0] {
         ST_IDLE,
         ST_TRI_SETUP,
@@ -300,8 +338,18 @@ module flipper_gx_efb
         ST_COPY_W0,
         ST_COPY_CAP0,
         ST_COPY_CAP1,
+        ST_COPY_BRD0,
+        ST_COPY_BRD1,
+        ST_COPY_BW0,
+        ST_COPY_BCAP0,
+        ST_COPY_BCAP1,
         ST_COPY_PACK_DMA,
         ST_COPY_DMA_WAIT,
+        ST_TCOPY_RD,
+        ST_TCOPY_W1,
+        ST_TCOPY_W2,
+        ST_TCOPY_CAP,
+        ST_TCOPY_DMA,
         ST_CLEAR_ONLY,
         ST_CPU_RD_W1,
         ST_CPU_RD_W2,
@@ -329,13 +377,20 @@ module flipper_gx_efb
     logic signed [31:0] e0_row, e1_row, e2_row;
     logic signed [31:0] e0_cur, e1_cur, e2_cur;
     logic signed [31:0] de0_dx, de1_dx, de2_dx;
+    logic               e0_tl, e1_tl, e2_tl;
     logic signed [31:0] de0_dy, de1_dy, de2_dy;
 
-    // Interpolated Pixel Values (DSP48E2 mapped)
-    (* use_dsp = "yes" *) logic [47:0] u0_mul, u1_mul;
+    // Interpolated Pixel Values (exact-width DSP48E2 mapped — zero dead PCIN cascades!)
+    logic [23:0]        e0_u24, e1_u24;
+    logic [55:0]        u0_mul, u1_mul;
     logic [16:0]        u0_q16, u1_q16, u2_q16;
+    logic [16:0]        u0_tmp, u1_tmp;
+    logic signed [17:0] u0_s18, u1_s18, u2_s18;
+    logic [24:0]        rc0, rc1, rc2, gc0, gc1, gc2, bc0, bc1, bc2, ac0, ac1, ac2;
+    logic [40:0]        zc0, zc1, zc2;
+    logic signed [33:0] up0, up1, up2, vp0, vp1, vp2;
     logic [7:0]         ras_r_reg, ras_g_reg, ras_b_reg, ras_a_reg;
-    logic [23:0]        pix_z_new;
+    logic [23:0]        pix_z_new, pix_z_final;
     logic signed [15:0] pix_u_int, pix_v_int;
     logic [23:0]        dst_rgb_lat, dst_z_lat;
     logic [7:0]         tev_r_lat, tev_g_lat, tev_b_lat, tev_a_lat;
@@ -346,7 +401,25 @@ module flipper_gx_efb
     logic [24:0] c_row_addr, c_cur_addr;
     logic [15:0] c_stride;
     logic [23:0] c_clr_rgb, c_clr_z;
-    logic [23:0] yuv0, yuv1;
+    logic [23:0] yuv0, yuv1, byuv0, byuv1;
+    logic [7:0]  prev_cb, prev_cr, prev_bcb, prev_bcr;
+    logic [31:0] yuyv_top_lat;
+    logic [8:0]  c_ys_step;
+    logic [17:0] c_yacc, c_yacc_max;
+    logic [3:0]  c_tex_fmt;
+    logic        c_tex_half, c_tex_z, c_rgba8_gb;
+    logic [9:0]  c_out_w, c_out_h, c_tx, c_ty;
+    logic [2:0]  c_sx;
+    logic [1:0]  c_sy, c_pack_cnt;
+    logic [31:0] c_pack_w;
+    // Scratch combinational vars for Y-Scale & Texture Copy
+    logic [9:0]  cb3_t, cr3_t, sx_efb, sy_efb, tw_v;
+    logic [31:0] yuyv_cur, next_pack;
+    logic [7:0]  tc_pr, tc_pg, tc_pb, tc_py;
+    logic [15:0] tc_h16;
+    logic [23:0] tc_ycc;
+    logic        tc_8bpp, tc_wfull;
+    logic [2:0]  tw_m1;
     logic        cpu_is_z_lat;
 
     logic signed [31:0] a2_tmp;
@@ -356,7 +429,8 @@ module flipper_gx_efb
     logic [23:0]        c_pix0, c_pix1;
     logic [8:0]         cb_avg, cr_avg;
     logic               inside_tri;
-    logic               z_pass;
+    logic               z_pass, early_z_en, late_z_pass;
+    logic [23:0]        late_z_val;
     logic signed [33:0] u_sum, v_sum;
     logic [9:0]         cpu_x, cpu_y;
 
@@ -383,13 +457,20 @@ module flipper_gx_efb
             e0_cur <= 0; e1_cur <= 0; e2_cur <= 0;
             de0_dx <= 0; de1_dx <= 0; de2_dx <= 0;
             de0_dy <= 0; de1_dy <= 0; de2_dy <= 0;
+            e0_tl  <= 1'b1; e1_tl <= 1'b1; e2_tl <= 1'b1;
+            u0_q16 <= 17'd0; u1_q16 <= 17'd0; u2_q16 <= 17'd0;
             ras_r_reg <= 0; ras_g_reg <= 0; ras_b_reg <= 0; ras_a_reg <= 8'hFF;
-            pix_z_new <= 0; pix_u_int <= 0; pix_v_int <= 0;
+            pix_z_new <= 0; pix_z_final <= 0; pix_u_int <= 0; pix_v_int <= 0;
             dst_rgb_lat <= 0; dst_z_lat <= 0;
             tev_r_lat <= 0; tev_g_lat <= 0; tev_b_lat <= 0; tev_a_lat <= 8'hFF;
             c_to_xfb <= 0; c_clear <= 0; c_x0 <= 0; c_y0 <= 0; c_w <= 0; c_h <= 0;
             c_cx <= 0; c_cy <= 0; c_row_addr <= 0; c_cur_addr <= 0; c_stride <= 0;
-            c_clr_rgb <= 0; c_clr_z <= 0; yuv0 <= 0; yuv1 <= 0;
+            c_clr_rgb <= 0; c_clr_z <= 0; yuv0 <= 0; yuv1 <= 0; byuv0 <= 0; byuv1 <= 0;
+            prev_cb <= 8'd128; prev_cr <= 8'd128; prev_bcb <= 8'd128; prev_bcr <= 8'd128;
+            yuyv_top_lat <= 32'd0; c_ys_step <= 9'd256; c_yacc <= 18'd0; c_yacc_max <= 18'd0;
+            c_tex_fmt <= 4'd6; c_tex_half <= 1'b0; c_tex_z <= 1'b0; c_rgba8_gb <= 1'b0;
+            c_out_w <= 10'd0; c_out_h <= 10'd0; c_tx <= 10'd0; c_ty <= 10'd0;
+            c_sx <= 3'd0; c_sy <= 2'd0; c_pack_cnt <= 2'd0; c_pack_w <= 32'd0;
         end else begin
             uram_en       <= 1'b0;
             uram_wr_color <= 1'b0;
@@ -436,9 +517,24 @@ module flipper_gx_efb
                         c_stride   <= copy_stride;
                         c_clr_rgb  <= {clear_r, clear_g, clear_b};
                         c_clr_z    <= clear_z;
-                        if (copy_to_xfb)      st <= ST_COPY_RD0;
-                        else if (copy_clear)  st <= ST_CLEAR_ONLY;
-                        else                  st <= ST_IDLE;
+                        c_yacc     <= 18'd0;
+                        c_yacc_max <= {((copy_h == 10'd0) ? 10'd479 : (copy_h - 10'd1)), 8'd0};
+                        c_ys_step  <= (bp_copy_ys_en && (bp_copy_yscale != 9'd0) && (bp_copy_yscale < 9'd256))
+                                      ? bp_copy_yscale : 9'd256;
+                        c_tex_fmt  <= bp_copy_fmt;
+                        c_tex_half <= bp_copy_half;
+                        c_tex_z    <= (bp_pe_fmt == 3'd3);
+                        c_rgba8_gb <= 1'b0;
+                        c_out_w    <= bp_copy_half ? (((copy_w == 10'd0) ? 10'd640 : copy_w) >> 1)
+                                                   :  ((copy_w == 10'd0) ? 10'd640 : copy_w);
+                        c_out_h    <= bp_copy_half ? (((copy_h == 10'd0) ? 10'd480 : copy_h) >> 1)
+                                                   :  ((copy_h == 10'd0) ? 10'd480 : copy_h);
+                        c_tx       <= 10'd0; c_ty <= 10'd0; c_sx <= 3'd0; c_sy <= 2'd0;
+                        c_pack_cnt <= 2'd0;  c_pack_w <= 32'd0;
+                        if (copy_to_xfb)                   st <= ST_COPY_RD0;
+                        else if (copy_dst_addr != 25'd0)    st <= ST_TCOPY_RD;
+                        else if (copy_clear)               st <= ST_CLEAR_ONLY;
+                        else                               st <= ST_IDLE;
                     end else if (tri_valid) begin
                         vx0 <= tri_in.x0; vy0 <= tri_in.y0; vz0 <= tri_in.z0;
                         vr0 <= tri_in.r0; vg0 <= tri_in.g0; vb0 <= tri_in.b0; va0 <= tri_in.a0;
@@ -466,6 +562,7 @@ module flipper_gx_efb
                     area2 <= a2_tmp;
                     if (a2_tmp == 32'sd0 ||
                         (bp_cull_mode == 2'd3) ||
+                        // Authentic Flipper BP 0x00[15:14] (SDK cm2hw[]={0,2,1,3}): 1=cull CCW (<0), 2=cull CW (>0)
                         (bp_cull_mode == 2'd1 && a2_tmp < 32'sd0) ||
                         (bp_cull_mode == 2'd2 && a2_tmp > 32'sd0)) begin
                         st <= ST_IDLE;
@@ -534,6 +631,10 @@ module flipper_gx_efb
                     div_num <= {div_num[30:0], 1'b0};
                     if (div_cnt == 6'd1) begin
                         inv_area <= (rem_next >= {1'b0, div_den}) ? {div_q[30:0], 1'b1} : {div_q[30:0], 1'b0};
+                        // Authentic Top-Left Fill Rule (excludes bottom/right edges -> 0 font bleed & 0 double-blend seams!)
+                        e0_tl    <= (!de0_dx[31] && (de0_dx != 32'd0)) || ((de0_dx == 32'd0) && !de0_dy[31] && (de0_dy != 32'd0));
+                        e1_tl    <= (!de1_dx[31] && (de1_dx != 32'd0)) || ((de1_dx == 32'd0) && !de1_dy[31] && (de1_dy != 32'd0));
+                        e2_tl    <= (!de2_dx[31] && (de2_dx != 32'd0)) || ((de2_dx == 32'd0) && !de2_dy[31] && (de2_dy != 32'd0));
                         st       <= ST_TRI_STEP;
                     end else begin
                         div_cnt <= div_cnt - 6'd1;
@@ -541,7 +642,9 @@ module flipper_gx_efb
                 end
 
                 ST_TRI_STEP: begin
-                    inside_tri = (!e0_cur[31]) && (!e1_cur[31]) && (!e2_cur[31]);
+                    inside_tri = ((!e0_cur[31]) && (e0_tl || (e0_cur != 32'd0))) &&
+                                 ((!e1_cur[31]) && (e1_tl || (e1_cur != 32'd0))) &&
+                                 ((!e2_cur[31]) && (e2_tl || (e2_cur != 32'd0)));
                     if (inside_tri) begin
                         // Start 2-cycle URAM read of (px, py) to get Z24 and DstRGB24!
                         uram_en <= 1'b1;
@@ -564,41 +667,52 @@ module flipper_gx_efb
                     end
                 end
 
-                // Cycle 1 after URAM read: barycentric interpolation (RGBA, Z24, UV)
+                // Cycle 1 after URAM read: Stage 1 barycentric weights (exact 24x32 -> registered u0/u1/u2_q16)
                 ST_TRI_INTERP: begin
-                    u0_mul = {16'd0, e0_cur} * {16'd0, inv_area};
-                    u1_mul = {16'd0, e1_cur} * {16'd0, inv_area};
-                    u0_q16 = (u0_mul[47:15] > 33'd65536) ? 17'd65536 : u0_mul[31:15];
-                    u1_q16 = (u1_mul[47:15] > 33'd65536) ? 17'd65536 : u1_mul[31:15];
-                    u2_q16 = ((u0_q16 + u1_q16) >= 17'd65536) ? 17'd0 : (17'd65536 - u0_q16 - u1_q16);
-
-                    ras_r_reg <= 8'((25'(u0_q16)*vr0 + 25'(u1_q16)*vr1 + 25'(u2_q16)*vr2) >> 16);
-                    ras_g_reg <= 8'((25'(u0_q16)*vg0 + 25'(u1_q16)*vg1 + 25'(u2_q16)*vg2) >> 16);
-                    ras_b_reg <= 8'((25'(u0_q16)*vb0 + 25'(u1_q16)*vb1 + 25'(u2_q16)*vb2) >> 16);
-                    ras_a_reg <= 8'((25'(u0_q16)*va0 + 25'(u1_q16)*va1 + 25'(u2_q16)*va2) >> 16);
-                    pix_z_new <= 24'((41'(u0_q16)*vz0 + 41'(u1_q16)*vz1 + 41'(u2_q16)*vz2) >> 16);
-
-                    // Barycentric UV interpolation (Q12.4 -> integer texel via >>> 20)
-                    u_sum = ($signed({17'd0, u0_q16}) * $signed({{18{vu0[15]}}, vu0})) +
-                            ($signed({17'd0, u1_q16}) * $signed({{18{vu1[15]}}, vu1})) +
-                            ($signed({17'd0, u2_q16}) * $signed({{18{vu2[15]}}, vu2}));
-                    v_sum = ($signed({17'd0, u0_q16}) * $signed({{18{vv0[15]}}, vv0})) +
-                            ($signed({17'd0, u1_q16}) * $signed({{18{vv1[15]}}, vv1})) +
-                            ($signed({17'd0, u2_q16}) * $signed({{18{vv2[15]}}, vv2}));
-                    pix_u_int <= u_sum[33:20] == 14'd0 ? 16'sd0 : $signed({{2{u_sum[33]}}, u_sum[33:20]});
-                    pix_v_int <= v_sum[33:20] == 14'd0 ? 16'sd0 : $signed({{2{v_sum[33]}}, v_sum[33:20]});
-
-                    st <= ST_TRI_ZREAD_W1;
+                    e0_u24 = e0_cur[23:0];
+                    e1_u24 = e1_cur[23:0];
+                    u0_mul = e0_u24 * inv_area;
+                    u1_mul = e1_u24 * inv_area;
+                    u0_tmp = (u0_mul[55:15] > 41'd65536) ? 17'd65536 : u0_mul[31:15];
+                    u1_tmp = (u1_mul[55:15] > 41'd65536) ? 17'd65536 : u1_mul[31:15];
+                    u0_q16 <= u0_tmp;
+                    u1_q16 <= u1_tmp;
+                    u2_q16 <= ((u0_tmp + u1_tmp) >= 17'd65536) ? 17'd0 : (17'd65536 - u0_tmp - u1_tmp);
+                    st     <= ST_TRI_ZREAD_W1;
                 end
 
-                // Cycle 2 after URAM read: URAM OREG_A captures rdata on this edge
-                ST_TRI_ZREAD_W1: st <= ST_TRI_ZREAD_W2;
+                // Cycle 2 after URAM read: Stage 2 attribute interpolation (exact 17x8, 17x24, 18x16 DSP48E2 -> 0 extra latency!)
+                ST_TRI_ZREAD_W1: begin
+                    rc0 = u0_q16 * vr0; rc1 = u1_q16 * vr1; rc2 = u2_q16 * vr2;
+                    gc0 = u0_q16 * vg0; gc1 = u1_q16 * vg1; gc2 = u2_q16 * vg2;
+                    bc0 = u0_q16 * vb0; bc1 = u1_q16 * vb1; bc2 = u2_q16 * vb2;
+                    ac0 = u0_q16 * va0; ac1 = u1_q16 * va1; ac2 = u2_q16 * va2;
+                    zc0 = u0_q16 * vz0; zc1 = u1_q16 * vz1; zc2 = u2_q16 * vz2;
+                    ras_r_reg <= 8'((rc0 + rc1 + rc2) >> 16);
+                    ras_g_reg <= 8'((gc0 + gc1 + gc2) >> 16);
+                    ras_b_reg <= 8'((bc0 + bc1 + bc2) >> 16);
+                    ras_a_reg <= 8'((ac0 + ac1 + ac2) >> 16);
+                    pix_z_new <= 24'((zc0 + zc1 + zc2) >> 16);
+
+                    // Exact signed 18-bit x 16-bit -> 34-bit (single DSP48E2 per product, zero dead cascades!)
+                    u0_s18 = $signed({1'b0, u0_q16});
+                    u1_s18 = $signed({1'b0, u1_q16});
+                    u2_s18 = $signed({1'b0, u2_q16});
+                    up0 = u0_s18 * vu0; up1 = u1_s18 * vu1; up2 = u2_s18 * vu2;
+                    vp0 = u0_s18 * vv0; vp1 = u1_s18 * vv1; vp2 = u2_s18 * vv2;
+                    u_sum = up0 + up1 + up2;
+                    v_sum = vp0 + vp1 + vp2;
+                    pix_u_int <= u_sum[33:20] == 14'd0 ? 16'sd0 : $signed({{2{u_sum[33]}}, u_sum[33:20]});
+                    pix_v_int <= v_sum[33:20] == 14'd0 ? 16'sd0 : $signed({{2{v_sum[33]}}, v_sum[33:20]});
+                    st        <= ST_TRI_ZREAD_W2;
+                end
 
                 // Cycle 3 after URAM read: URAM rdata is now valid! Perform early Z test & launch TEV!
                 ST_TRI_ZREAD_W2: begin
                     dst_rgb_lat <= rd_color24;
                     dst_z_lat   <= rd_z24;
-                    z_pass = !bp_z_enable || z_compare(bp_z_func, pix_z_new, rd_z24);
+                    early_z_en  = bp_zcomp_before_tex && (bp_ztex_op == 2'd0);
+                    z_pass      = !early_z_en || !bp_z_enable || z_compare(bp_z_func, pix_z_new, rd_z24);
                     if (z_pass) begin
                         tev_pix_valid <= 1'b1;
                         tev_ras_r     <= ras_r_reg;
@@ -629,12 +743,20 @@ module flipper_gx_efb
 
                 ST_TRI_TEV_WAIT: begin
                     if (tev_out_valid) begin
-                        if (tev_out_alpha_pass) begin
-                            tev_r_lat <= tev_out_r;
-                            tev_g_lat <= tev_out_g;
-                            tev_b_lat <= tev_out_b;
-                            tev_a_lat <= tev_out_a;
-                            st        <= ST_TRI_BLEND_WR;
+                        case (bp_ztex_op)
+                            2'd1:   late_z_val = pix_z_new + tev_out_ztex;
+                            2'd2:   late_z_val = tev_out_ztex;
+                            default: late_z_val = pix_z_new;
+                        endcase
+                        early_z_en  = bp_zcomp_before_tex && (bp_ztex_op == 2'd0);
+                        late_z_pass = early_z_en || !bp_z_enable || z_compare(bp_z_func, late_z_val, dst_z_lat);
+                        if (tev_out_alpha_pass && late_z_pass) begin
+                            tev_r_lat   <= tev_out_r;
+                            tev_g_lat   <= tev_out_g;
+                            tev_b_lat   <= tev_out_b;
+                            tev_a_lat   <= tev_out_a;
+                            pix_z_final <= late_z_val;
+                            st          <= ST_TRI_BLEND_WR;
                         end else begin
                             // Alpha Test reject -> advance pixel!
                             if (px >= max_x) begin
@@ -666,7 +788,7 @@ module flipper_gx_efb
                         blend_ch(tev_g_lat, dst_rgb_lat[15:8],  tev_a_lat, blend_en, blend_sub, blend_src_f, blend_dst_f),
                         blend_ch(tev_b_lat, dst_rgb_lat[7:0],   tev_a_lat, blend_en, blend_sub, blend_src_f, blend_dst_f)
                     };
-                    uram_wz       <= pix_z_new;
+                    uram_wz       <= pix_z_final;
 
                     if (px >= max_x) begin
                         if (py >= max_y) st <= ST_IDLE;
@@ -684,21 +806,21 @@ module flipper_gx_efb
                     end
                 end
 
-                // ---- EFB -> XFB YUY2 Copy Engine ----
+                // ---- EFB -> XFB YUY2 Copy Engine (3-tap chroma + BP 0x4E Y-Scale!) ----
                 ST_COPY_RD0: begin
-                    uram_en <= 1'b1; uram_x <= c_x0 + c_cx; uram_y <= c_y0 + c_cy;
+                    uram_en <= 1'b1; uram_x <= c_x0 + c_cx; uram_y <= c_y0 + c_yacc[17:8];
                     st <= ST_COPY_RD1;
                 end
                 ST_COPY_RD1: begin
-                    uram_en <= 1'b1; uram_x <= c_x0 + c_cx + 10'd1; uram_y <= c_y0 + c_cy;
+                    uram_en <= 1'b1; uram_x <= c_x0 + c_cx + 10'd1; uram_y <= c_y0 + c_yacc[17:8];
                     st <= ST_COPY_W0;
                 end
                 ST_COPY_W0: st <= ST_COPY_CAP0;
                 ST_COPY_CAP0: begin
                     c_pix0 = rd_color24;
                     yuv0  <= rgb_to_ycbcr(c_pix0);
-                    if (c_clear) begin
-                        uram_en <= 1'b1; uram_x <= c_x0 + c_cx; uram_y <= c_y0 + c_cy;
+                    if (c_clear && (c_ys_step == 9'd256)) begin
+                        uram_en <= 1'b1; uram_x <= c_x0 + c_cx; uram_y <= c_y0 + c_yacc[17:8];
                         uram_wr_color <= 1'b1; uram_wr_z <= 1'b1;
                         uram_wcolor <= c_clr_rgb; uram_wz <= c_clr_z;
                     end
@@ -707,29 +829,76 @@ module flipper_gx_efb
                 ST_COPY_CAP1: begin
                     c_pix1 = rd_color24;
                     yuv1  <= rgb_to_ycbcr(c_pix1);
-                    if (c_clear) begin
-                        uram_en <= 1'b1; uram_x <= c_x0 + c_cx + 10'd1; uram_y <= c_y0 + c_cy;
+                    if (c_clear && (c_ys_step == 9'd256)) begin
+                        uram_en <= 1'b1; uram_x <= c_x0 + c_cx + 10'd1; uram_y <= c_y0 + c_yacc[17:8];
                         uram_wr_color <= 1'b1; uram_wr_z <= 1'b1;
                         uram_wcolor <= c_clr_rgb; uram_wz <= c_clr_z;
                     end
-                    st <= ST_COPY_PACK_DMA;
+                    if (c_yacc[7:0] != 8'd0 && (c_yacc[17:8] + 10'd1 < c_h))
+                        st <= ST_COPY_BRD0;
+                    else
+                        st <= ST_COPY_PACK_DMA;
+                end
+                ST_COPY_BRD0: begin
+                    cb3_t = {2'd0, (c_cx == 10'd0) ? yuv0[15:8] : prev_cb} + {1'b0, yuv0[15:8], 1'b0} + {2'd0, yuv1[15:8]};
+                    cr3_t = {2'd0, (c_cx == 10'd0) ? yuv0[7:0]  : prev_cr} + {1'b0, yuv0[7:0],  1'b0} + {2'd0, yuv1[7:0]};
+                    yuyv_top_lat <= {yuv0[23:16], cb3_t[9:2], yuv1[23:16], cr3_t[9:2]};
+                    prev_cb <= yuv1[15:8];
+                    prev_cr <= yuv1[7:0];
+                    uram_en <= 1'b1; uram_x <= c_x0 + c_cx; uram_y <= c_y0 + c_yacc[17:8] + 10'd1;
+                    st <= ST_COPY_BRD1;
+                end
+                ST_COPY_BRD1: begin
+                    uram_en <= 1'b1; uram_x <= c_x0 + c_cx + 10'd1; uram_y <= c_y0 + c_yacc[17:8] + 10'd1;
+                    st <= ST_COPY_BW0;
+                end
+                ST_COPY_BW0: st <= ST_COPY_BCAP0;
+                ST_COPY_BCAP0: begin
+                    byuv0 <= rgb_to_ycbcr(rd_color24);
+                    st    <= ST_COPY_BCAP1;
+                end
+                ST_COPY_BCAP1: begin
+                    byuv1 <= rgb_to_ycbcr(rd_color24);
+                    st    <= ST_COPY_PACK_DMA;
                 end
                 ST_COPY_PACK_DMA: begin
-                    cb_avg    = {1'b0, yuv0[15:8]} + {1'b0, yuv1[15:8]};
-                    cr_avg    = {1'b0, yuv0[7:0]}  + {1'b0, yuv1[7:0]};
+                    if (c_yacc[7:0] != 8'd0 && (c_yacc[17:8] + 10'd1 < c_h)) begin
+                        cb3_t = {2'd0, (c_cx == 10'd0) ? byuv0[15:8] : prev_bcb} + {1'b0, byuv0[15:8], 1'b0} + {2'd0, byuv1[15:8]};
+                        cr3_t = {2'd0, (c_cx == 10'd0) ? byuv0[7:0]  : prev_bcr} + {1'b0, byuv0[7:0],  1'b0} + {2'd0, byuv1[7:0]};
+                        yuyv_cur = {byuv0[23:16], cb3_t[9:2], byuv1[23:16], cr3_t[9:2]};
+                        prev_bcb <= byuv1[15:8];
+                        prev_bcr <= byuv1[7:0];
+                        dma_wdata <= {
+                            lerp8_u(yuyv_top_lat[31:24], yuyv_cur[31:24], c_yacc[7:0]),
+                            lerp8_u(yuyv_top_lat[23:16], yuyv_cur[23:16], c_yacc[7:0]),
+                            lerp8_u(yuyv_top_lat[15:8],  yuyv_cur[15:8],  c_yacc[7:0]),
+                            lerp8_u(yuyv_top_lat[7:0],   yuyv_cur[7:0],   c_yacc[7:0])
+                        };
+                    end else begin
+                        cb3_t = {2'd0, (c_cx == 10'd0) ? yuv0[15:8] : prev_cb} + {1'b0, yuv0[15:8], 1'b0} + {2'd0, yuv1[15:8]};
+                        cr3_t = {2'd0, (c_cx == 10'd0) ? yuv0[7:0]  : prev_cr} + {1'b0, yuv0[7:0],  1'b0} + {2'd0, yuv1[7:0]};
+                        prev_cb   <= yuv1[15:8];
+                        prev_cr   <= yuv1[7:0];
+                        dma_wdata <= {yuv0[23:16], cb3_t[9:2], yuv1[23:16], cr3_t[9:2]};
+                    end
                     dma_req   <= 1'b1;
                     dma_we    <= 1'b1;
                     dma_addr  <= c_cur_addr;
-                    dma_wdata <= {yuv0[23:16], cb_avg[8:1], yuv1[23:16], cr_avg[8:1]};
                     st        <= ST_COPY_DMA_WAIT;
                 end
                 ST_COPY_DMA_WAIT: begin
                     if (dma_ready) begin
                         dma_req <= 1'b0;
                         if (c_cx + 10'd2 >= c_w) begin
-                            if (c_cy + 10'd1 >= c_h) st <= ST_IDLE;
-                            else begin
-                                c_cy       <= c_cy + 10'd1;
+                            if (c_yacc + {9'd0, c_ys_step} > c_yacc_max) begin
+                                if (c_clear && (c_ys_step != 9'd256)) begin
+                                    c_cx <= 10'd0; c_cy <= 10'd0;
+                                    st   <= ST_CLEAR_ONLY;
+                                end else begin
+                                    st <= ST_IDLE;
+                                end
+                            end else begin
+                                c_yacc     <= c_yacc + {9'd0, c_ys_step};
                                 c_cx       <= 10'd0;
                                 c_row_addr <= c_row_addr + {9'd0, c_stride};
                                 c_cur_addr <= c_row_addr + {9'd0, c_stride};
@@ -739,6 +908,97 @@ module flipper_gx_efb
                             c_cx       <= c_cx + 10'd2;
                             c_cur_addr <= c_cur_addr + 25'd4;
                             st         <= ST_COPY_RD0;
+                        end
+                    end
+                end
+
+                // ---- EFB -> Texture Copy Engine (RGBA8 / RGB565 / RGB5A3 / I8 / IA8 + HALF + Z24!) ----
+                ST_TCOPY_RD: begin
+                    sx_efb = c_x0 + (c_tex_half ? {c_tx[8:0] + {6'd0, c_sx}, 1'b0} : (c_tx + {7'd0, c_sx}));
+                    sy_efb = c_y0 + (c_tex_half ? {c_ty[8:0] + {7'd0, c_sy}, 1'b0} : (c_ty + {8'd0, c_sy}));
+                    uram_en <= 1'b1;
+                    uram_x  <= (sx_efb >= 10'd640) ? 10'd639 : sx_efb;
+                    uram_y  <= (sy_efb >= 10'd528) ? 10'd527 : sy_efb;
+                    st      <= ST_TCOPY_W1;
+                end
+                ST_TCOPY_W1: st <= ST_TCOPY_W2;
+                ST_TCOPY_W2: st <= ST_TCOPY_CAP;
+                ST_TCOPY_CAP: begin
+                    tc_pr   = c_tex_z ? rd_z24[23:16] : rd_color24[23:16];
+                    tc_pg   = c_tex_z ? rd_z24[15:8]  : rd_color24[15:8];
+                    tc_pb   = c_tex_z ? rd_z24[7:0]   : rd_color24[7:0];
+                    tc_ycc  = rgb_to_ycbcr(rd_color24);
+                    tc_py   = c_tex_z ? rd_z24[23:16] : tc_ycc[23:16];
+                    tc_8bpp = (c_tex_fmt[2:0] == 3'd1);
+                    case (c_tex_fmt[2:0])
+                        3'd3:   tc_h16 = {8'hFF, tc_py};
+                        3'd4:   tc_h16 = {tc_pr[7:3], tc_pg[7:2], tc_pb[7:3]};
+                        3'd5:   tc_h16 = {1'b1, tc_pr[7:3], tc_pg[7:3], tc_pb[7:3]};
+                        default: tc_h16 = c_rgba8_gb ? {tc_pg, tc_pb} : {8'hFF, tc_pr};
+                    endcase
+                    if (tc_8bpp) begin
+                        next_pack = {c_pack_w[23:0], tc_py};
+                        tc_wfull  = (c_pack_cnt == 2'd3);
+                    end else begin
+                        next_pack = {c_pack_w[15:0], tc_h16};
+                        tc_wfull  = c_pack_cnt[0];
+                    end
+                    c_pack_w <= next_pack;
+                    if (tc_wfull) begin
+                        c_pack_cnt <= 2'd0;
+                        dma_req    <= 1'b1;
+                        dma_we     <= 1'b1;
+                        dma_addr   <= c_cur_addr;
+                        dma_wdata  <= next_pack;
+                        st         <= ST_TCOPY_DMA;
+                    end else begin
+                        c_pack_cnt <= c_pack_cnt + 2'd1;
+                        c_sx       <= c_sx + 3'd1;
+                        st         <= ST_TCOPY_RD;
+                    end
+                end
+                ST_TCOPY_DMA: begin
+                    if (dma_ready) begin
+                        dma_req    <= 1'b0;
+                        c_cur_addr <= c_cur_addr + 25'd4;
+                        tw_m1 = (c_tex_fmt[2:0] == 3'd1) ? 3'd7 : 3'd3;
+                        tw_v  = (c_tex_fmt[2:0] == 3'd1) ? 10'd8 : 10'd4;
+                        if (c_sx >= tw_m1) begin
+                            c_sx <= 3'd0;
+                            if (c_sy == 2'd3) begin
+                                c_sy <= 2'd0;
+                                if ((c_tex_fmt[2:0] == 3'd6) && !c_rgba8_gb) begin
+                                    c_rgba8_gb <= 1'b1;
+                                    st         <= ST_TCOPY_RD;
+                                end else begin
+                                    c_rgba8_gb <= 1'b0;
+                                    if (c_tx + tw_v >= c_out_w) begin
+                                        if (c_ty + 10'd4 >= c_out_h) begin
+                                            if (c_clear) begin
+                                                c_cx <= 10'd0; c_cy <= 10'd0;
+                                                st   <= ST_CLEAR_ONLY;
+                                            end else begin
+                                                st <= ST_IDLE;
+                                            end
+                                        end else begin
+                                            c_tx       <= 10'd0;
+                                            c_ty       <= c_ty + 10'd4;
+                                            c_row_addr <= c_row_addr + {9'd0, c_stride};
+                                            c_cur_addr <= c_row_addr + {9'd0, c_stride};
+                                            st         <= ST_TCOPY_RD;
+                                        end
+                                    end else begin
+                                        c_tx <= c_tx + tw_v;
+                                        st   <= ST_TCOPY_RD;
+                                    end
+                                end
+                            end else begin
+                                c_sy <= c_sy + 2'd1;
+                                st   <= ST_TCOPY_RD;
+                            end
+                        end else begin
+                            c_sx <= c_sx + 3'd1;
+                            st   <= ST_TCOPY_RD;
                         end
                     end
                 end

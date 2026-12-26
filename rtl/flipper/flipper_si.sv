@@ -41,15 +41,15 @@ module flipper_si (
     logic [31:0] si_io [0:31]; // 128 bytes = 32 words
 
     // Standard GameCube Controller State Packed into INBUFH/INBUFL (Mode 3)
-    wire [31:0] pad0_word_h = {pad0_buttons, pad0_stick_x, pad0_stick_y};
+    wire [31:0] pad0_word_h = {(pad0_buttons | 16'h0080) & 16'h3FFF, pad0_stick_x, pad0_stick_y};
     wire [31:0] pad0_word_l = {pad0_cstick_x, pad0_cstick_y, pad0_trig_l, pad0_trig_r};
 
     // Interrupt if (TCINT & TCINTMSK) or (RDSTINT & RDSTINTMSK)
     assign si_irq = (si_comcsr[31] & si_comcsr[30]) | (si_comcsr[28] & si_comcsr[27]);
 
     integer i;
-    logic [1:0] cmd_ch;
-    logic [7:0] joy_cmd;
+    wire [1:0] cmd_ch  = mmio_wdata[2:1];
+    wire [7:0] joy_cmd = si_io[0][31:24];
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -72,13 +72,13 @@ module flipper_si (
                 si_comcsr[28] <= 1'b1; // RDSTINT
             end
 
-            // Reading INBUFH clears RDST for that channel
+            // Reading INBUFH clears RDST for that channel and clears RDSTINT when all read
             if (mmio_req && !mmio_we) begin
                 case (mmio_off[7:2])
-                    6'h01: si_sr[29] <= 1'b0;
-                    6'h04: si_sr[21] <= 1'b0;
-                    6'h07: si_sr[13] <= 1'b0;
-                    6'h0A: si_sr[5]  <= 1'b0;
+                    6'h01: begin si_sr[29] <= 1'b0; if (!(si_sr[21]|si_sr[13]|si_sr[5])) si_comcsr[28] <= 1'b0; end
+                    6'h04: begin si_sr[21] <= 1'b0; if (!(si_sr[29]|si_sr[13]|si_sr[5])) si_comcsr[28] <= 1'b0; end
+                    6'h07: begin si_sr[13] <= 1'b0; if (!(si_sr[29]|si_sr[21]|si_sr[5])) si_comcsr[28] <= 1'b0; end
+                    6'h0A: begin si_sr[5]  <= 1'b0; if (!(si_sr[29]|si_sr[21]|si_sr[13])) si_comcsr[28] <= 1'b0; end
                     default: ;
                 endcase
             end
@@ -96,19 +96,18 @@ module flipper_si (
                         6'h0C: si_poll <= mmio_wdata & 32'h03FF_FFFF; // 0x30 SI_POLL
                         6'h0D: begin // 0x34 SI_COMCSR
                             if (mmio_wdata[31]) si_comcsr[31] <= 1'b0; // W1C TCINT
+                            if (mmio_wdata[28]) si_comcsr[28] <= 1'b0; // W1C RDSTINT
                             si_comcsr[30]   <= mmio_wdata[30];
                             si_comcsr[27]   <= mmio_wdata[27];
                             si_comcsr[22:1] <= mmio_wdata[22:1];
                             if (mmio_wdata[0]) begin
                                 // Execute immediate Joybus transaction on channel mmio_wdata[2:1]
-                                cmd_ch  = mmio_wdata[2:1];
-                                joy_cmd = si_io[0][31:24];
                                 si_comcsr[31] <= 1'b1; // TCINT
                                 if (cmd_ch == 2'd0 && pad0_connected) begin
                                     si_comcsr[29] <= 1'b0; // Clear COMERR
                                     case (joy_cmd)
                                         8'h00, 8'hFF: begin // ID / Reset -> Standard GC Pad 0x090000
-                                            si_io[0] <= 32'h0900_0000;
+                                            si_io[0] <= 32'h0900_0300;
                                         end
                                         8'h40: begin // Poll Pad State
                                             si_io[0] <= pad0_word_h;

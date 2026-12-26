@@ -17,9 +17,12 @@ read_verilog -sv [list \
     "${repo_dir}/rtl/flipper/flipper_pi.sv" \
     "${repo_dir}/rtl/flipper/flipper_mi.sv" \
     "${repo_dir}/rtl/flipper/flipper_vi.sv" \
-    "${repo_dir}/rtl/flipper/flipper_exi.sv" \
+    "${repo_dir}/rtl/flipper/flipper_exi_dma.sv" \
     "${repo_dir}/rtl/flipper/flipper_si.sv" \
-    "${repo_dir}/rtl/flipper/flipper_di.sv" \
+    "${repo_dir}/rtl/flipper/flipper_di_dma.sv" \
+    "${repo_dir}/rtl/flipper/flipper_ai.sv" \
+    "${repo_dir}/rtl/flipper/flipper_dsp_core.sv" \
+    "${repo_dir}/rtl/flipper/flipper_dsp.sv" \
     "${repo_dir}/rtl/flipper/flipper_gx_xf.sv" \
     "${repo_dir}/rtl/flipper/flipper_gx_tex.sv" \
     "${repo_dir}/rtl/flipper/flipper_gx_tev.sv" \

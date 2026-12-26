@@ -84,6 +84,7 @@ module flipper_dsp (
     logic        csr_resetv;
     logic        csr_init;
     logic [3:0]  csr_init_cnt;
+    logic [2:0]  csr_res_cnt;
 
     // ARAM Config Registers (0x12, 0x16, 0x1A)
     logic [15:0] ar_size;    // Default 0x0063 (16 MB internal ARAM)
@@ -103,6 +104,7 @@ module flipper_dsp (
     // Core interface signals
     logic        core_dma_busy;
     logic        core_irq_pulse;
+    logic        core_pi_int_ack;
     logic        core_cpu_mbox_rd_lo;
     logic [15:0] core_dsp_mbox_hi, core_dsp_mbox_lo;
     logic        core_dsp_mbox_wr_hi, core_dsp_mbox_wr_lo;
@@ -124,6 +126,7 @@ module flipper_dsp (
         .dsp_halt         (csr_halt),
         .dsp_boot_irom    (~csr_resetv), // ResetV=0 -> boot 0x8000 IROM; ResetV=1 -> 0x0000
         .dsp_pi_int       (csr_piint),
+        .dsp_pi_int_ack   (core_pi_int_ack),
         .dsp_dma_busy     (core_dma_busy),
         .dsp_irq_pulse    (core_irq_pulse),
         .cpu_mbox_data    (cpu_mbox),
@@ -251,7 +254,7 @@ module flipper_dsp (
             cpu_mbox_valid    <= 1'b0;
             dsp_mbox          <= 32'd0;
             dsp_mbox_valid    <= 1'b0;
-            csr_res           <= 1'b1;   // Held in reset until OSInit/DSPInit releases it
+            csr_res           <= 1'b0;   // Self-clearing reset pulse; starts halted (csr_halt=1)
             csr_piint         <= 1'b0;
             csr_halt          <= 1'b1;
             csr_aidint        <= 1'b0;
@@ -261,9 +264,10 @@ module flipper_dsp (
             csr_dspint        <= 1'b0;
             csr_dspintmsk     <= 1'b0;
             csr_resetv        <= 1'b0;
-            csr_init          <= 1'b0;
-            csr_init_cnt      <= 4'd0;
-            ar_size           <= 16'h0063; // 16 MB internal ARAM
+            csr_init          <= 1'b1;
+            csr_init_cnt      <= 4'd8;
+            csr_res_cnt       <= 3'd0;
+            ar_size           <= 16'h0043; // Exact 16 MB internal ARAM (0 MB expansion)
             ar_mode           <= 16'h0001; // Ready
             ar_refresh        <= 16'h009C;
             ar_mmaddr         <= 32'd0;
@@ -301,9 +305,15 @@ module flipper_dsp (
             audio_valid      <= 1'b0;
 
             // Self-clear CSR_INIT bit 11 after brief init window (Dolphin OS polls bit 11 == 0!)
-            if (csr_init) begin
+            if (csr_init && !csr_halt) begin
                 if (csr_init_cnt == 4'd0) csr_init <= 1'b0;
                 else csr_init_cnt <= csr_init_cnt - 4'd1;
+            end
+
+            // Self-clear CSR_RES bit 0 after 4-cycle hardware DSP reset pulse (Dolphin OS polls bit 0 == 0!)
+            if (csr_res) begin
+                if (csr_res_cnt == 3'd0) csr_res <= 1'b0;
+                else csr_res_cnt <= csr_res_cnt - 3'd1;
             end
 
             // DSP Core events
@@ -314,6 +324,7 @@ module flipper_dsp (
                 dsp_mbox_valid <= 1'b1;
             end
             if (core_irq_pulse) csr_dspint <= 1'b1;
+            if (core_pi_int_ack) csr_piint <= 1'b0;
 
             // ARAM DMA FSM
             case (ar_st)
@@ -431,8 +442,16 @@ module flipper_dsp (
                         cpu_mbox_valid <= 1'b1;
                     end
                     6'h05: begin // 0x0A DSP_CSR
-                        csr_res       <= mmio_wdata[0];
-                        csr_piint     <= mmio_wdata[1];
+                        if (mmio_wdata[0]) begin
+                            csr_res        <= 1'b1;
+                            csr_res_cnt    <= 3'd4;
+                            cpu_mbox_valid <= 1'b0;
+                            dsp_mbox_valid <= 1'b0;
+                            csr_piint      <= 1'b0;
+                        end else begin
+                            csr_res        <= 1'b0;
+                        end
+                        if (mmio_wdata[1]) csr_piint <= 1'b1; // Set by CPU, cleared by DSP ack or reset
                         csr_halt      <= mmio_wdata[2];
                         if (mmio_wdata[3]) csr_aidint <= 1'b0; // W1C
                         csr_aidintmsk <= mmio_wdata[4];

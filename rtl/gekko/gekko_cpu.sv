@@ -25,14 +25,34 @@ module gekko_lcache_bram (
     end
 endmodule
 
+// Dedicated UG901-compliant 4 KB (1024 x 32-bit) L1 Instruction Cache BRAM (1 x RAMB36E2)
+module gekko_l1_ic_bram (
+    input  logic        clk,
+    input  logic        en,
+    input  logic        we,
+    input  logic [9:0]  addr,
+    input  logic [31:0] wdata,
+    output logic [31:0] rdata
+);
+    (* ram_style = "block" *) logic [31:0] mem [0:1023];
+    always_ff @(posedge clk) begin
+        if (en) begin
+            if (we) mem[addr] <= wdata;
+            rdata <= mem[addr];
+        end
+    end
+endmodule
+
 module gekko_cpu
     import gc_types_pkg::*;
 #(
-    parameter logic [31:0] RESET_PC = 32'h8000_3100
+    parameter logic [31:0] RESET_PC   = 32'h8000_3100,
+    parameter int          TB_CLK_DIV = 2  // 81 MHz / 2 = 40.500 MHz exact GameCube Timebase (BusClk/4)
 ) (
     input  logic        clk,
     input  logic        rst_n,
     input  logic        cpu_enable,
+    input  logic [31:0] boot_pc,
 
     // External Interrupt from Flipper PI (MSR[EE] gated)
     input  logic        ext_irq,
@@ -45,6 +65,8 @@ module gekko_cpu
     output logic        bus_cached,   // 1 = cached MEM1 (L2 eligible)
     output logic        cache_inval_en,
     output logic [24:0] cache_inval_addr,
+    input  logic        dma_snoop_en,
+    input  logic [24:0] dma_snoop_addr,
     output logic [31:0] bus_wdata,    // Right-aligned value (sz=1:[7:0], sz=2:[15:0], sz=4:[31:0])
     input  logic        bus_ready,
     input  logic [31:0] bus_rdata,
@@ -71,17 +93,28 @@ module gekko_cpu
     // -------------------------------------------------------------------------
     logic [31:0] gpr [0:31];
     logic [31:0] pc;
+    logic        boot_pc_done;
     logic [31:0] cr;
     logic [31:0] xer;   // [31]=SO, [30]=OV, [29]=CA
     logic [31:0] lr;
     logic [31:0] ctr;
     logic [31:0] msr;
-    logic [63:0] tb;    // 64-bit Timebase (TBU/TBL)
+    logic [63:0] tb;
+    logic [3:0]  tb_div_cnt;    // 64-bit Timebase (TBU/TBL)
     logic [31:0] dec;   // 32-bit Decrementer
     logic        dec_pending;
     logic [31:0] srr0, srr1, dar, dsisr;
     logic [31:0] sprg [0:3];
     logic [31:0] hid0, hid1, hid2, wpar, l2cr;
+    logic [31:0] dma_u, dma_l;
+    logic [31:0] sdr1, ear, iabr, dabr, ictc;
+    logic [31:0] thrm1, thrm2, thrm3;
+    logic [31:0] mmcr0, mmcr1, pmc1, pmc2, pmc3, pmc4, sia;
+
+    // Hardware Locked-Cache <-> MEM1 32B Block DMA Engine (SPR 922/923)
+    logic [31:0] lc_dma_mem_addr;
+    logic [13:0] lc_dma_lc_off;
+    logic [10:0] lc_dma_words_rem;
     logic [31:0] ibat_u [0:3], ibat_l [0:3];
     logic [31:0] dbat_u [0:3], dbat_l [0:3];
     logic [31:0] gqr [0:7];
@@ -355,8 +388,9 @@ module gekko_cpu
     // -------------------------------------------------------------------------
     // CPU FSM States
     // -------------------------------------------------------------------------
-    typedef enum logic [3:0] {
+    typedef enum logic [4:0] {
         ST_FETCH_REQ,
+        ST_IC_CHK,
         ST_FETCH_WAIT,
         ST_EXEC,
         ST_MEM_WAIT,
@@ -365,7 +399,12 @@ module gekko_cpu
         ST_DIV_EXEC,      // 32-cycle hardware divider
         ST_FPU_WAIT,      // Wait for FPU/PS completion
         ST_WGP_WAIT,      // Wait for WGP ready
-        ST_LCACHE_RD      // 1-cycle BRAM read for 16 KB Locked Cache
+        ST_LCACHE_RD,     // 1-cycle BRAM read for 16 KB Locked Cache
+        ST_LC_DMA_LOAD,   // Hardware DMA: MEM1 -> Locked Cache (32B blocks)
+        ST_LC_DMA_ST_RD,  // Hardware DMA: Locked Cache -> MEM1 (BRAM read)
+        ST_LC_DMA_ST_ISS, // Hardware DMA: Locked Cache -> MEM1 (issue write)
+        ST_LC_DMA_ST_WR,  // Hardware DMA: Locked Cache -> MEM1 (wait bus_ready)
+        ST_PSQ_ST_PREP    // 1-cycle pipeline register between FPR read and GQR quantize
     } cpu_state_t;
 
     cpu_state_t  state;
@@ -418,6 +457,8 @@ module gekko_cpu
     logic [4:0]  mem_ra;
     logic [31:0] mem_wval;
     logic [31:0] mem_hi_word;
+    logic [31:0] psq_st_f0, psq_st_f1, psq_st_paddr;
+    logic        psq_st_cached;
 
     // Multi-word (lmw/stmw/dcbz) registers
     logic        multi_is_load;
@@ -432,6 +473,7 @@ module gekko_cpu
     logic        div_rc;
     logic        div_oe;
     logic        div_neg_q;
+    logic        div_neg_a;
     logic [4:0]  div_rd;
     logic [5:0]  div_step;
     logic [31:0] div_dividend;
@@ -440,6 +482,84 @@ module gekko_cpu
     logic [31:0] div_quot;
     logic        div_zero;
     logic        div_ovf;
+
+    // Interrupt detection (MSR[EE] = bit 15)
+    wire irq_take_ext = msr[15] && ext_irq;
+    wire irq_take_dec = msr[15] && dec_pending;
+
+    // 4 KB 1-Cycle Direct-Mapped L1 Instruction Cache (1 x RAMB36E2 + 1024x13 LUTRAM tags)
+    logic        ic_en, ic_we;
+    logic [9:0]  ic_addr;
+    logic [31:0] ic_wdata, ic_rdata;
+    (* ram_style = "distributed" *) logic [12:0] ic_tag [0:1023];
+    logic [1023:0] ic_valid;
+    logic [31:0] ic_pa_r;
+    logic        ic_cached_r;
+    logic        ic_fill_cancel;
+
+    gekko_l1_ic_bram u_ic_data (
+        .clk(clk), .en(ic_en), .we(ic_we), .addr(ic_addr), .wdata(ic_wdata), .rdata(ic_rdata)
+    );
+
+    function automatic logic is_mem1_pa(input logic [31:0] a);
+        is_mem1_pa = ((a[31:28] == 4'h0) || (a[31:28] == 4'h8)) && (a[27:25] == 3'd0);
+    endfunction
+
+    wire [32:0] fetch_tr_w  = translate_ea(pc, 1'b1, msr[5], ibat_u[0], ibat_l[0], ibat_u[1], ibat_l[1], ibat_u[2], ibat_l[2], ibat_u[3], ibat_l[3]);
+    wire [9:0]  fetch_ic_ix = fetch_tr_w[11:2];
+    wire        fetch_ic_hit = !dma_snoop_en && fetch_tr_w[32] && is_mem1_pa(fetch_tr_w[31:0]) &&
+                               ic_valid[fetch_ic_ix] && (ic_tag[fetch_ic_ix] == fetch_tr_w[24:12]);
+
+    wire [9:0]  seq_ic_ix   = ic_pa_r[11:2] + 10'd1;
+    wire        seq_ic_hit  = !dma_snoop_en && ic_cached_r && is_mem1_pa(ic_pa_r) && (ic_pa_r[11:2] != 10'h3FF) &&
+                              !irq_take_ext && !irq_take_dec &&
+                              ic_valid[seq_ic_ix] && (ic_tag[seq_ic_ix] == ic_pa_r[24:12]);
+
+    wire is_simple_alu_op =
+        (opcd == 6'd7  || opcd == 6'd8  || opcd == 6'd10 || opcd == 6'd11 ||
+         opcd == 6'd12 || opcd == 6'd13 || opcd == 6'd14 || opcd == 6'd15 ||
+         opcd == 6'd20 || opcd == 6'd21 || opcd == 6'd23 || opcd == 6'd24 ||
+         opcd == 6'd25 || opcd == 6'd26 || opcd == 6'd27 || opcd == 6'd28 ||
+         opcd == 6'd29) ||
+        (opcd == 6'd31 && (
+            xo10 == 10'd0   || xo10 == 10'd32  || xo10 == 10'd19  || xo10 == 10'd24  ||
+            xo10 == 10'd26  || xo10 == 10'd28  || xo10 == 10'd60  || xo10 == 10'd124 ||
+            xo10 == 10'd144 || xo10 == 10'd284 || xo10 == 10'd316 || xo10 == 10'd339 ||
+            xo10 == 10'd371 || xo10 == 10'd412 || xo10 == 10'd444 || xo10 == 10'd476 ||
+            xo10 == 10'd512 || xo10 == 10'd536 || xo10 == 10'd792 || xo10 == 10'd824 ||
+            xo10 == 10'd922 || xo10 == 10'd954 ||
+            xo9  == 9'd8    || xo9  == 9'd10   || xo9  == 9'd11   || xo9  == 9'd40   ||
+            xo9  == 9'd75   || xo9  == 9'd104  || xo9  == 9'd136  || xo9  == 9'd138  ||
+            xo9  == 9'd200  || xo9  == 9'd202  || xo9  == 9'd232  || xo9  == 9'd234  ||
+            xo9  == 9'd235  || xo9  == 9'd266));
+
+    always_comb begin
+        ic_en    = 1'b0;
+        ic_we    = 1'b0;
+        ic_addr  = 10'd0;
+        ic_wdata = 32'd0;
+        if (state == ST_FETCH_WAIT && bus_ready && bus_cached && is_mem1_pa(bus_addr) &&
+            !ic_fill_cancel && !(dma_snoop_en && (dma_snoop_addr[24:3] == bus_addr[24:3]))) begin
+            ic_en    = 1'b1;
+            ic_we    = 1'b1;
+            ic_addr  = bus_addr[11:2];
+            ic_wdata = bus_rdata;
+        end else if (state == ST_FETCH_REQ && cpu_enable && boot_pc_done && !dbg_halted &&
+                     !irq_take_ext && !irq_take_dec && fetch_ic_hit) begin
+            ic_en   = 1'b1;
+            ic_we   = 1'b0;
+            ic_addr = fetch_ic_ix;
+        end else if (state == ST_EXEC && seq_ic_hit && is_simple_alu_op) begin
+            ic_en   = 1'b1;
+            ic_we   = 1'b0;
+            ic_addr = seq_ic_ix;
+        end else if (state == ST_MEM_WAIT && bus_ready && mem_is_load && !mem_is_fp64 &&
+                     !irq_take_ext && !irq_take_dec && fetch_ic_hit) begin
+            ic_en   = 1'b1;
+            ic_we   = 1'b0;
+            ic_addr = fetch_ic_ix;
+        end
+    end
 
     // Single-Port Synchronous Locked Cache BRAM Control (active in ST_EXEC)
     logic [31:0] lc_ea_x, lc_ea_d;
@@ -517,21 +637,30 @@ module gekko_cpu
                     end
                 end
             end
+        end else if (state == ST_LC_DMA_LOAD && bus_ready) begin
+            lc_en    = 1'b1;
+            lc_we    = 4'b1111;
+            lc_addr  = lc_dma_lc_off[13:2];
+            lc_wdata = bus_rdata;
+        end else if (state == ST_LC_DMA_ST_RD) begin
+            lc_en    = 1'b1;
+            lc_we    = 4'b0000;
+            lc_addr  = lc_dma_lc_off[13:2];
         end
     end
 
-    // Interrupt detection (MSR[EE] = bit 15)
-    wire irq_take_ext = msr[15] && ext_irq;
-    wire irq_take_dec = msr[15] && dec_pending;
 
     // Helper to check if EA hits 16 KB Locked Cache (0xE000_0000..0xE000_3FFF)
     function automatic logic is_lcache_addr(input logic [31:0] a);
         is_lcache_addr = (a[31:14] == 18'h38000);
     endfunction
 
-    // Helper to check if EA hits Write-Gather Pipe (WPAR[31:5] == 0xCC00_8000..0xCC00_801F)
-    function automatic logic is_wgp_addr(input logic [31:0] a, input logic [31:0] wp);
-        is_wgp_addr = (a[31:5] == wp[31:5]);
+    // Helper to check if BAT-translated physical address hits Write-Gather Pipe (WPAR[31:5] == PA[31:5])
+    // Gated by HID2[30] (WPE). Also bridges bare-metal 0xCC00_8000 <-> 0x0C00_8000 before DBATs are active.
+    function automatic logic is_wgp_addr(input logic [31:0] pa, input logic [31:0] wp, input logic wpe);
+        is_wgp_addr = wpe && ((pa[31:5] == wp[31:5]) ||
+                      ((pa[27:5] == 23'h600400) && (wp[27:5] == 23'h600400) &&
+                       (pa[31:28] == 4'hC || pa[31:28] == 4'h0)));
     endfunction
 
     // -------------------------------------------------------------------------
@@ -565,6 +694,7 @@ module gekko_cpu
         if (!rst_n) begin
             state       <= ST_FETCH_REQ;
             pc          <= RESET_PC;
+            boot_pc_done <= 1'b0;
             insn        <= 32'h6000_0000; // nop
             for (i = 0; i < 32; i = i + 1) gpr[i] <= 32'd0;
             cr          <= 32'd0;
@@ -573,6 +703,7 @@ module gekko_cpu
             ctr         <= 32'd0;
             msr         <= 32'h0000_2030; // FP=1, IR=1, DR=1, EE=0
             tb          <= 64'd0;
+            tb_div_cnt  <= 4'd0;
             dec         <= 32'h7FFF_FFFF;
             dec_pending <= 1'b0;
             srr0        <= 32'd0;
@@ -591,6 +722,10 @@ module gekko_cpu
             bus_cached       <= 1'b1;
             cache_inval_en   <= 1'b0;
             cache_inval_addr <= 25'd0;
+            ic_valid         <= 1024'd0;
+            ic_pa_r          <= 32'd0;
+            ic_cached_r      <= 1'b0;
+            ic_fill_cancel   <= 1'b0;
             fpu_req_fm       <= 8'd0;
             fpu_req_imm      <= 4'd0;
             fpr_wr_mode      <= 2'd0;
@@ -603,6 +738,14 @@ module gekko_cpu
             str_byte_pos     <= 2'd0;
             str_accum        <= 32'd0;
             hid0        <= 32'h0011_C464;
+            dma_u       <= 32'd0; dma_l <= 32'd0;
+            sdr1        <= 32'd0; ear   <= 32'd0; iabr <= 32'd0; dabr <= 32'd0; ictc <= 32'd0;
+            thrm1       <= 32'd0; thrm2 <= 32'd0; thrm3 <= 32'd0;
+            mmcr0       <= 32'd0; mmcr1 <= 32'd0;
+            pmc1        <= 32'd0; pmc2  <= 32'd0; pmc3 <= 32'd0; pmc4 <= 32'd0; sia <= 32'd0;
+            lc_dma_mem_addr  <= 32'd0;
+            lc_dma_lc_off    <= 14'd0;
+            lc_dma_words_rem <= 11'd0;
             hid1        <= 32'h8000_0000;
             hid2        <= 32'h6000_0000; // PSE=1, WPE=1
             wpar        <= 32'hCC00_8000;
@@ -645,6 +788,7 @@ module gekko_cpu
             mem_ra        <= 5'd0;
             mem_wval      <= 32'd0;
             mem_hi_word   <= 32'd0;
+            psq_st_f0 <= 32'd0; psq_st_f1 <= 32'd0; psq_st_paddr <= 32'd0; psq_st_cached <= 1'b0;
 
             multi_is_load <= 1'b0;
             multi_is_dcbz <= 1'b0;
@@ -657,6 +801,7 @@ module gekko_cpu
             div_rc        <= 1'b0;
             div_oe        <= 1'b0;
             div_neg_q     <= 1'b0;
+            div_neg_a     <= 1'b0;
             div_rd        <= 5'd0;
             div_step      <= 6'd0;
             div_dividend  <= 32'd0;
@@ -676,15 +821,33 @@ module gekko_cpu
             wgp_flush     <= 1'b0;
             fpu_req_valid <= 1'b0;
             fpr_wr_en     <= 1'b0;
+            cache_inval_en<= 1'b0;
 
-            // Free-running Timebase & Decrementer when enabled
+            // Bulletproof 1-cycle L1 I-Cache coherency (DMA snoop + CPU store + 32B icbi/dcbf/dcbi)
+            if (dma_snoop_en) begin
+                ic_valid[{dma_snoop_addr[11:3], 1'b0}] <= 1'b0;
+                ic_valid[{dma_snoop_addr[11:3], 1'b1}] <= 1'b0;
+                if (state == ST_FETCH_WAIT && (dma_snoop_addr[24:3] == bus_addr[24:3]))
+                    ic_fill_cancel <= 1'b1;
+            end
+            if (bus_req && bus_we && is_mem1_pa(bus_addr)) begin
+                ic_valid[bus_addr[11:2]]        <= 1'b0;
+                ic_valid[bus_addr[11:2] + 10'd1] <= 1'b0;
+            end
+
+            // Free-running Timebase & Decrementer @ exact 40.5 MHz (81 MHz / TB_CLK_DIV)
             if (cpu_enable) begin
-                tb <= tb + 64'd1;
-                if (dec == 32'd0) begin
-                    dec <= 32'hFFFF_FFFF;
-                    dec_pending <= 1'b1;
+                if (TB_CLK_DIV <= 1 || tb_div_cnt >= 4'(TB_CLK_DIV - 1)) begin
+                    tb_div_cnt <= 4'd0;
+                    tb <= tb + 64'd1;
+                    if (dec == 32'd0) begin
+                        dec <= 32'hFFFF_FFFF;
+                        dec_pending <= 1'b1;
+                    end else begin
+                        dec <= dec - 32'd1;
+                    end
                 end else begin
-                    dec <= dec - 32'd1;
+                    tb_div_cnt <= tb_div_cnt + 4'd1;
                 end
             end
 
@@ -693,27 +856,48 @@ module gekko_cpu
                 // FETCH
                 // -------------------------------------------------------------
                 ST_FETCH_REQ: begin
-                    if (cpu_enable && !dbg_halted) begin
+                    if (!boot_pc_done) begin
+                        boot_pc_done <= 1'b1;
+                        if (boot_pc != 32'd0) pc <= boot_pc;
+                    end else if (cpu_enable && !dbg_halted) begin
                         if (irq_take_ext) begin
                             srr0 <= pc;
                             srr1 <= msr & 32'h0000_FF73;
-                            msr  <= msr & ~32'h0000_8000; // Clear EE
-                            pc   <= msr[6] ? 32'hFFF0_0500 : 32'h8000_0500;
+                            msr  <= msr & 32'h0004_0040; // Real mode: clear EE/IR/DR/PR/FP/SE/BE/RI
+                            pc   <= msr[6] ? 32'hFFF0_0500 : 32'h0000_0500;
                         end else if (irq_take_dec) begin
                             dec_pending <= 1'b0;
                             srr0 <= pc;
                             srr1 <= msr & 32'h0000_FF73;
-                            msr  <= msr & ~32'h0000_8000;
-                            pc   <= msr[6] ? 32'hFFF0_0900 : 32'h8000_0900;
+                            msr  <= msr & 32'h0004_0040;
+                            pc   <= msr[6] ? 32'hFFF0_0900 : 32'h0000_0900;
+                        end else if (fetch_ic_hit) begin
+                            ic_pa_r     <= fetch_tr_w[31:0];
+                            ic_cached_r <= 1'b1;
+                            state       <= ST_IC_CHK;
                         end else begin
-                            tr_res     = translate_ea(pc, 1'b1, msr[5], ibat_u[0], ibat_l[0], ibat_u[1], ibat_l[1], ibat_u[2], ibat_l[2], ibat_u[3], ibat_l[3]);
-                            bus_req    <= 1'b1;
-                            bus_we     <= 1'b0;
-                            bus_size   <= 3'd4;
-                            bus_cached <= tr_res[32];
-                            bus_addr   <= tr_res[31:0];
-                            state      <= ST_FETCH_WAIT;
+                            ic_pa_r        <= fetch_tr_w[31:0];
+                            ic_cached_r    <= fetch_tr_w[32];
+                            ic_fill_cancel <= 1'b0;
+                            bus_req        <= 1'b1;
+                            bus_we         <= 1'b0;
+                            bus_size       <= 3'd4;
+                            bus_cached     <= fetch_tr_w[32];
+                            bus_addr       <= fetch_tr_w[31:0];
+                            state          <= ST_FETCH_WAIT;
                         end
+                    end
+                end
+
+                ST_IC_CHK: begin
+                    if (dma_snoop_en && (dma_snoop_addr[24:3] == ic_pa_r[24:3])) begin
+                        // Snoop hit exact prefetched word -> re-fetch cleanly!
+                        state <= ST_FETCH_REQ;
+                    end else begin
+                        insn       <= ic_rdata;
+                        dbg_insn   <= ic_rdata;
+                        fpr_rd_idx <= ic_rdata[25:21];
+                        state      <= ST_EXEC;
                     end
                 end
 
@@ -723,6 +907,11 @@ module gekko_cpu
                         insn     <= bus_rdata;
                         dbg_insn <= bus_rdata;
                         fpr_rd_idx <= bus_rdata[25:21]; // Pre-index FPR for stfs/stfd
+                        if (bus_cached && is_mem1_pa(bus_addr) && !ic_fill_cancel &&
+                            !(dma_snoop_en && (dma_snoop_addr[24:3] == bus_addr[24:3]))) begin
+                            ic_tag[bus_addr[11:2]]   <= bus_addr[24:12];
+                            ic_valid[bus_addr[11:2]] <= 1'b1;
+                        end
                         state    <= ST_EXEC;
                     end
                 end
@@ -731,10 +920,15 @@ module gekko_cpu
                 // EXECUTE
                 // -------------------------------------------------------------
                 ST_EXEC: begin
-                    // Default: advance PC by 4 and return to FETCH
+                    // Default: advance PC by 4; take 2-cycle speculative L1 I$ shortcut for pure ALU ops!
                     pc          <= pc + 32'd4;
                     dbg_retired <= 1'b1;
-                    state       <= ST_FETCH_REQ;
+                    if (seq_ic_hit && is_simple_alu_op) begin
+                        ic_pa_r <= {ic_pa_r[31:12], seq_ic_ix, 2'b00};
+                        state   <= ST_IC_CHK;
+                    end else begin
+                        state   <= ST_FETCH_REQ;
+                    end
 
                     case (opcd)
                         // -----------------------------------------------------
@@ -791,8 +985,6 @@ module gekko_cpu
                                 q_type  = gqr[insn[9:7]][2:0];
                                 q_scale = gqr[insn[9:7]][13:8];
                                 q_sz    = gqr_elem_size(q_type);
-                                q_raw0  = gqr_quant(fpr_rd_ps0_f32, q_type, q_scale);
-                                q_raw1  = gqr_quant(fpr_rd_ps1_f32, q_type, q_scale);
                                 ea_calc = val_ra0 + val_rb;
                                 tr_res  = translate_ea(ea_calc, 1'b0, msr[4], dbat_u[0], dbat_l[0], dbat_u[1], dbat_l[1], dbat_u[2], dbat_l[2], dbat_u[3], dbat_l[3]);
                                 mem_ea        <= ea_calc;
@@ -807,20 +999,12 @@ module gekko_cpu
                                 mem_ra        <= rA;
                                 mem_update    <= (insn[6:1] == 6'd39);
                                 mem_sz        <= q_sz;
-                                mem_wval      <= q_raw0;
-                                mem_hi_word   <= q_raw1;
+                                psq_st_f0     <= fpr_rd_ps0_f32;
+                                psq_st_f1     <= fpr_rd_ps1_f32;
+                                psq_st_paddr  <= tr_res[31:0];
+                                psq_st_cached <= tr_res[32];
                                 dbg_retired   <= 1'b0;
-                                if (is_wgp_addr(ea_calc, wpar)) begin
-                                    state <= ST_WGP_WAIT;
-                                end else begin
-                                    bus_req    <= 1'b1;
-                                    bus_we     <= 1'b1;
-                                    bus_size   <= q_sz;
-                                    bus_cached <= tr_res[32];
-                                    bus_addr   <= tr_res[31:0];
-                                    bus_wdata  <= q_raw0;
-                                    state      <= ST_MEM_WAIT;
-                                end
+                                state         <= ST_PSQ_ST_PREP;
                             end else begin
                                 fpu_req_valid <= 1'b1;
                                 fpu_req_opcd  <= 6'd4;
@@ -918,8 +1102,8 @@ module gekko_cpu
                         6'd17: begin
                             srr0 <= pc + 32'd4;
                             srr1 <= msr & 32'h0000_FF73;
-                            msr  <= msr & ~32'h0000_8000;
-                            pc   <= msr[6] ? 32'hFFF0_0C00 : 32'h8000_0C00;
+                            msr  <= msr & 32'h0004_0040;
+                            pc   <= msr[6] ? 32'hFFF0_0C00 : 32'h0000_0C00;
                         end
 
                         // -----------------------------------------------------
@@ -1175,11 +1359,28 @@ module gekko_cpu
                                         10'd914: spr_rval = gqr[2]; 10'd915: spr_rval = gqr[3];
                                         10'd916: spr_rval = gqr[4]; 10'd917: spr_rval = gqr[5];
                                         10'd918: spr_rval = gqr[6]; 10'd919: spr_rval = gqr[7];
+                                        10'd25:  spr_rval = sdr1;
+                                        10'd282: spr_rval = ear;
                                         10'd920: spr_rval = hid2;
                                         10'd921: spr_rval = wpar;
+                                        10'd922: spr_rval = dma_u;
+                                        10'd923: spr_rval = dma_l;
+                                        10'd936, 10'd952: spr_rval = mmcr0;
+                                        10'd937, 10'd953: spr_rval = pmc1;
+                                        10'd938, 10'd954: spr_rval = pmc2;
+                                        10'd939, 10'd955: spr_rval = sia;
+                                        10'd940, 10'd956: spr_rval = mmcr1;
+                                        10'd941, 10'd957: spr_rval = pmc3;
+                                        10'd942, 10'd958: spr_rval = pmc4;
                                         10'd1008: spr_rval = hid0;
                                         10'd1009: spr_rval = hid1;
+                                        10'd1010: spr_rval = iabr;
+                                        10'd1013: spr_rval = dabr;
                                         10'd1017: spr_rval = l2cr;
+                                        10'd1019: spr_rval = ictc;
+                                        10'd1020: spr_rval = thrm1 | 32'h0000_0002;
+                                        10'd1021: spr_rval = thrm2 | 32'h0000_0002;
+                                        10'd1022: spr_rval = thrm3;
                                         default:  spr_rval = 32'd0;
                                     endcase
                                     gpr[rD] <= spr_rval;
@@ -1201,10 +1402,14 @@ module gekko_cpu
                                         10'd275: sprg[3]  <= val_rs;
                                         10'd284: tb[31:0] <= val_rs;
                                         10'd285: tb[63:32]<= val_rs;
-                                        10'd528: ibat_u[0]<= val_rs; 10'd529: ibat_l[0]<= val_rs;
-                                        10'd530: ibat_u[1]<= val_rs; 10'd531: ibat_l[1]<= val_rs;
-                                        10'd532: ibat_u[2]<= val_rs; 10'd533: ibat_l[2]<= val_rs;
-                                        10'd534: ibat_u[3]<= val_rs; 10'd535: ibat_l[3]<= val_rs;
+                                        10'd528: begin ibat_u[0]<= val_rs; ic_valid <= 1024'd0; end
+                                        10'd529: begin ibat_l[0]<= val_rs; ic_valid <= 1024'd0; end
+                                        10'd530: begin ibat_u[1]<= val_rs; ic_valid <= 1024'd0; end
+                                        10'd531: begin ibat_l[1]<= val_rs; ic_valid <= 1024'd0; end
+                                        10'd532: begin ibat_u[2]<= val_rs; ic_valid <= 1024'd0; end
+                                        10'd533: begin ibat_l[2]<= val_rs; ic_valid <= 1024'd0; end
+                                        10'd534: begin ibat_u[3]<= val_rs; ic_valid <= 1024'd0; end
+                                        10'd535: begin ibat_l[3]<= val_rs; ic_valid <= 1024'd0; end
                                         10'd536: dbat_u[0]<= val_rs; 10'd537: dbat_l[0]<= val_rs;
                                         10'd538: dbat_u[1]<= val_rs; 10'd539: dbat_l[1]<= val_rs;
                                         10'd540: dbat_u[2]<= val_rs; 10'd541: dbat_l[2]<= val_rs;
@@ -1213,10 +1418,49 @@ module gekko_cpu
                                         10'd914: gqr[2]   <= val_rs; 10'd915: gqr[3]   <= val_rs;
                                         10'd916: gqr[4]   <= val_rs; 10'd917: gqr[5]   <= val_rs;
                                         10'd918: gqr[6]   <= val_rs; 10'd919: gqr[7]   <= val_rs;
+                                        10'd25:  sdr1     <= val_rs;
+                                        10'd282: ear      <= val_rs;
                                         10'd920: hid2     <= val_rs;
                                         10'd921: begin wpar <= val_rs & 32'hFFFF_FFE0; wgp_flush <= 1'b1; end
-                                        10'd1008: hid0    <= val_rs;
+                                        10'd922: dma_u    <= val_rs;
+                                        10'd923: begin
+                                            dma_l <= val_rs & 32'hFFFF_FFFC;
+                                            if (val_rs[1]) begin
+                                                logic [6:0] nblk;
+                                                nblk = {dma_u[4:0], val_rs[3:2]};
+                                                lc_dma_mem_addr  <= {dma_u[31:5], 5'b00000};
+                                                lc_dma_lc_off    <= {val_rs[13:5], 5'b00000};
+                                                lc_dma_words_rem <= (nblk == 7'd0) ? 11'd1024 : {1'b0, nblk, 3'b000};
+                                                dbg_retired      <= 1'b0;
+                                                if (val_rs[4]) begin
+                                                    // Load: MEM1 -> Locked Cache
+                                                    bus_req    <= 1'b1;
+                                                    bus_we     <= 1'b0;
+                                                    bus_size   <= 3'd4;
+                                                    bus_addr   <= {dma_u[31:5], 5'b00000};
+                                                    bus_cached <= 1'b0;
+                                                    state      <= ST_LC_DMA_LOAD;
+                                                end else begin
+                                                    // Store: Locked Cache -> MEM1
+                                                    state      <= ST_LC_DMA_ST_RD;
+                                                end
+                                            end
+                                        end
+                                        10'd952: mmcr0    <= val_rs;
+                                        10'd953: pmc1     <= val_rs;
+                                        10'd954: pmc2     <= val_rs;
+                                        10'd955: sia      <= val_rs;
+                                        10'd956: mmcr1    <= val_rs;
+                                        10'd957: pmc3     <= val_rs;
+                                        10'd958: pmc4     <= val_rs;
+                                        10'd1008: begin hid0 <= val_rs; if (val_rs[11]) ic_valid <= 1024'd0; end
+                                        10'd1010: iabr    <= val_rs;
+                                        10'd1013: dabr    <= val_rs;
                                         10'd1017: l2cr    <= val_rs;
+                                        10'd1019: ictc    <= val_rs;
+                                        10'd1020: thrm1   <= val_rs;
+                                        10'd1021: thrm2   <= val_rs;
+                                        10'd1022: thrm3   <= val_rs;
                                         default: ;
                                     endcase
                                 end
@@ -1226,10 +1470,12 @@ module gekko_cpu
                                 // ---------------------------------------------
                                 10'd4, 10'd306, 10'd54, 10'd246, 10'd278, 10'd598, 10'd854: ;
 
-                                10'd86, 10'd470, 10'd982: begin // dcbf / dcbi / icbi -> invalidate L2 line
+                                10'd86, 10'd470, 10'd982: begin // dcbf / dcbi / icbi -> invalidate 32B L1+L2 line (BAT-translated PA!)
                                     ea_calc          = val_ra0 + val_rb;
+                                    tr_res           = translate_ea(ea_calc, 1'b0, msr[4], dbat_u[0], dbat_l[0], dbat_u[1], dbat_l[1], dbat_u[2], dbat_l[2], dbat_u[3], dbat_l[3]);
                                     cache_inval_en   <= 1'b1;
-                                    cache_inval_addr <= ea_calc[24:0];
+                                    cache_inval_addr <= tr_res[24:0];
+                                    ic_valid[{tr_res[11:5], 3'd0} +: 8] <= 8'd0;
                                 end
 
                                 10'd210: sr[insn[19:16]] <= val_rs;   // mtsr
@@ -1288,6 +1534,23 @@ module gekko_cpu
                                     end
                                 end
 
+                                10'd533, 10'd661: begin // lswx (533) / stswx (661): byte count = XER[6:0]
+                                    if (xer[6:0] != 7'd0) begin
+                                        ea_calc       = val_ra0 + val_rb;
+                                        multi_is_load <= (xo10 == 10'd533);
+                                        multi_is_dcbz <= 1'b0;
+                                        multi_is_str  <= 1'b1;
+                                        multi_reg     <= rD;
+                                        multi_ea      <= ea_calc;
+                                        str_bytes_rem <= xer[5:0];
+                                        str_byte_pos  <= 2'd0;
+                                        str_accum     <= 32'd0;
+                                        dbg_retired   <= 1'b0;
+                                        state         <= ST_MULTI_LOOP;
+                                        if (xo10 == 10'd533) gpr[rD] <= 32'd0;
+                                    end
+                                end
+
                                 10'd597, 10'd725: begin // lswi (597) / stswi (725)
                                     multi_is_load <= (xo10 == 10'd597);
                                     multi_is_dcbz <= 1'b0;
@@ -1341,7 +1604,7 @@ module gekko_cpu
                                                    (xo10 == 10'd727 || xo10 == 10'd759) ? fpr_rd_ps0[63:32] : fpr_rd_ps0_f32;
                                     mem_hi_word <= fpr_rd_ps0[31:0];
                                     dbg_retired <= 1'b0;
-                                    if (is_wgp_addr(ea_calc, wpar)) begin
+                                    if (is_wgp_addr(tr_res[31:0], wpar, hid2[30])) begin
                                         state <= ST_WGP_WAIT;
                                     end else begin
                                         bus_req    <= 1'b1;
@@ -1401,6 +1664,7 @@ module gekko_cpu
 
                                 10'd151, 10'd183, 10'd215, 10'd247, 10'd407, 10'd439, 10'd662, 10'd918: begin
                                     ea_calc     = val_ra0 + val_rb;
+                                    tr_res      = translate_ea(ea_calc, 1'b0, msr[4], dbat_u[0], dbat_l[0], dbat_u[1], dbat_l[1], dbat_u[2], dbat_l[2], dbat_u[3], dbat_l[3]);
                                     mem_ea      <= ea_calc;
                                     mem_is_load <= 1'b0;
                                     mem_is_fp   <= 1'b0;
@@ -1412,7 +1676,7 @@ module gekko_cpu
                                     mem_wval    <= (xo10 == 10'd662) ? bswap32(val_rs) :
                                                    (xo10 == 10'd918) ? {16'd0, bswap16(val_rs[15:0])} : val_rs;
                                     dbg_retired <= 1'b0;
-                                    if (is_wgp_addr(ea_calc, wpar)) begin
+                                    if (is_wgp_addr(tr_res[31:0], wpar, hid2[30])) begin
                                         state <= ST_WGP_WAIT;
                                     end else if (is_lcache_addr(ea_calc)) begin
                                         // Synchronous write performed by u_lcache on this clock edge
@@ -1541,10 +1805,12 @@ module gekko_cpu
                                             div_ovf    <= (xo9 == 9'd491) && (val_ra == 32'h8000_0000) && (val_rb == 32'hFFFF_FFFF);
                                             if (xo9 == 9'd491) begin
                                                 div_neg_q    <= val_ra[31] ^ val_rb[31];
+                                                div_neg_a    <= val_ra[31];
                                                 div_dividend <= val_ra[31] ? (~val_ra + 32'd1) : val_ra;
                                                 div_divisor  <= val_rb[31] ? (~val_rb + 32'd1) : val_rb;
                                             end else begin
                                                 div_neg_q    <= 1'b0;
+                                                div_neg_a    <= 1'b0;
                                                 div_dividend <= val_ra;
                                                 div_divisor  <= val_rb;
                                             end
@@ -1593,6 +1859,7 @@ module gekko_cpu
                         // -----------------------------------------------------
                         6'd36, 6'd37, 6'd38, 6'd39, 6'd44, 6'd45: begin
                             ea_calc     = val_ra0 + simm;
+                            tr_res      = translate_ea(ea_calc, 1'b0, msr[4], dbat_u[0], dbat_l[0], dbat_u[1], dbat_l[1], dbat_u[2], dbat_l[2], dbat_u[3], dbat_l[3]);
                             mem_ea      <= ea_calc;
                             mem_is_load <= 1'b0;
                             mem_is_fp   <= 1'b0;
@@ -1603,7 +1870,7 @@ module gekko_cpu
                                            (opcd == 6'd44 || opcd == 6'd45) ? 3'd2 : 3'd4;
                             mem_wval    <= val_rs;
                             dbg_retired <= 1'b0;
-                            if (is_wgp_addr(ea_calc, wpar)) begin
+                            if (is_wgp_addr(tr_res[31:0], wpar, hid2[30])) begin
                                 state <= ST_WGP_WAIT;
                             end else if (is_lcache_addr(ea_calc)) begin
                                 // Synchronous write performed by u_lcache on this clock edge
@@ -1676,7 +1943,7 @@ module gekko_cpu
                             mem_wval    <= (opcd == 6'd54 || opcd == 6'd55) ? fpr_rd_ps0[63:32] : fpr_rd_ps0_f32;
                             mem_hi_word <= fpr_rd_ps0[31:0];
                             dbg_retired <= 1'b0;
-                            if (is_wgp_addr(ea_calc, wpar)) begin
+                            if (is_wgp_addr(tr_res[31:0], wpar, hid2[30])) begin
                                 state <= ST_WGP_WAIT;
                             end else begin
                                 bus_req    <= 1'b1;
@@ -1725,8 +1992,6 @@ module gekko_cpu
                             q_type  = gqr[insn[14:12]][2:0];
                             q_scale = gqr[insn[14:12]][13:8];
                             q_sz    = gqr_elem_size(q_type);
-                            q_raw0  = gqr_quant(fpr_rd_ps0_f32, q_type, q_scale);
-                            q_raw1  = gqr_quant(fpr_rd_ps1_f32, q_type, q_scale);
                             ea_calc = val_ra0 + {{20{insn[11]}}, insn[11:0]};
                             tr_res  = translate_ea(ea_calc, 1'b0, msr[4], dbat_u[0], dbat_l[0], dbat_u[1], dbat_l[1], dbat_u[2], dbat_l[2], dbat_u[3], dbat_l[3]);
                             mem_ea        <= ea_calc;
@@ -1740,20 +2005,12 @@ module gekko_cpu
                             mem_ra        <= rA;
                             mem_update    <= opcd[0];
                             mem_sz        <= q_sz;
-                            mem_wval      <= q_raw0;
-                            mem_hi_word   <= q_raw1;
+                            psq_st_f0     <= fpr_rd_ps0_f32;
+                            psq_st_f1     <= fpr_rd_ps1_f32;
+                            psq_st_paddr  <= tr_res[31:0];
+                            psq_st_cached <= tr_res[32];
                             dbg_retired   <= 1'b0;
-                            if (is_wgp_addr(ea_calc, wpar)) begin
-                                state <= ST_WGP_WAIT;
-                            end else begin
-                                bus_req    <= 1'b1;
-                                bus_we     <= 1'b1;
-                                bus_size   <= q_sz;
-                                bus_cached <= tr_res[32];
-                                bus_addr   <= tr_res[31:0];
-                                bus_wdata  <= q_raw0;
-                                state      <= ST_MEM_WAIT;
-                            end
+                            state         <= ST_PSQ_ST_PREP;
                         end
 
                         // -----------------------------------------------------
@@ -1813,8 +2070,26 @@ module gekko_cpu
                 // -------------------------------------------------------------
                 // WRITE-GATHER PIPE WRITE HANDSHAKE
                 // -------------------------------------------------------------
+                ST_PSQ_ST_PREP: begin
+                    q_raw0      = gqr_quant(psq_st_f0, mem_psq_type, mem_psq_scale);
+                    q_raw1      = gqr_quant(psq_st_f1, mem_psq_type, mem_psq_scale);
+                    mem_wval    <= q_raw0;
+                    mem_hi_word <= q_raw1;
+                    if (is_wgp_addr(psq_st_paddr, wpar, hid2[30])) begin
+                        state <= ST_WGP_WAIT;
+                    end else begin
+                        bus_req    <= 1'b1;
+                        bus_we     <= 1'b1;
+                        bus_size   <= mem_sz;
+                        bus_cached <= psq_st_cached;
+                        bus_addr   <= psq_st_paddr;
+                        bus_wdata  <= q_raw0;
+                        state      <= ST_MEM_WAIT;
+                    end
+                end
+
                 ST_WGP_WAIT: begin
-                    if (wgp_wr_ready) begin
+                    if (wgp_wr_ready && !wgp_wr_en) begin
                         wgp_wr_en   <= 1'b1;
                         wgp_wr_size <= mem_sz;
                         wgp_wr_data <= mem_wval;
@@ -1859,7 +2134,13 @@ module gekko_cpu
                                     end
                                     if (mem_update) gpr[mem_ra] <= mem_ea;
                                     dbg_retired <= 1'b1;
-                                    state       <= ST_FETCH_REQ;
+                                    if (!irq_take_ext && !irq_take_dec && fetch_ic_hit) begin
+                                        ic_pa_r     <= fetch_tr_w[31:0];
+                                        ic_cached_r <= 1'b1;
+                                        state       <= ST_IC_CHK;
+                                    end else begin
+                                        state       <= ST_FETCH_REQ;
+                                    end
                                 end
                             end else begin
                                 case (mem_sz)
@@ -1877,7 +2158,13 @@ module gekko_cpu
                                 gpr[mem_reg] <= load_val;
                                 if (mem_update) gpr[mem_ra] <= mem_ea;
                                 dbg_retired <= 1'b1;
-                                state       <= ST_FETCH_REQ;
+                                if (!irq_take_ext && !irq_take_dec && fetch_ic_hit) begin
+                                    ic_pa_r     <= fetch_tr_w[31:0];
+                                    ic_cached_r <= 1'b1;
+                                    state       <= ST_IC_CHK;
+                                end else begin
+                                    state       <= ST_FETCH_REQ;
+                                end
                             end
                         end else begin
                             // Store complete
@@ -1994,9 +2281,11 @@ module gekko_cpu
                 // -------------------------------------------------------------
                 ST_DIV_EXEC: begin
                     if (div_zero || div_ovf) begin
-                        gpr[div_rd] <= 32'd0;
+                        // Authentic Gekko PPC750CXe: divw x/0 or INT_MIN/-1 yields sign-spread of rA
+                        alu_res = (div_signed && div_neg_a) ? 32'hFFFF_FFFF : 32'd0;
+                        gpr[div_rd] <= alu_res;
                         if (div_oe) begin xer[30] <= 1'b1; xer[31] <= 1'b1; end
-                        if (div_rc) cr[31:28] <= calc_cr0(32'd0, xer[31] | div_oe);
+                        if (div_rc) cr[31:28] <= calc_cr0(alu_res, xer[31] | div_oe);
                         dbg_retired <= 1'b1;
                         state       <= ST_FETCH_REQ;
                     end else if (div_step > 6'd0) begin
@@ -2029,6 +2318,61 @@ module gekko_cpu
                             cr[31 - 4*fpu_resp_cr_field -: 4] <= fpu_resp_cr_val;
                         dbg_retired <= 1'b1;
                         state       <= ST_FETCH_REQ;
+                    end
+                end
+
+                // -------------------------------------------------------------
+                // HARDWARE LOCKED-CACHE <-> MEM1 32B-BLOCK DMA (SPR 922/923)
+                // -------------------------------------------------------------
+                ST_LC_DMA_LOAD: begin
+                    if (bus_ready) begin
+                        if (lc_dma_words_rem <= 11'd1) begin
+                            bus_req     <= 1'b0;
+                            dbg_retired <= 1'b1;
+                            state       <= ST_FETCH_REQ;
+                        end else begin
+                            lc_dma_words_rem <= lc_dma_words_rem - 11'd1;
+                            lc_dma_mem_addr  <= lc_dma_mem_addr + 32'd4;
+                            lc_dma_lc_off    <= lc_dma_lc_off + 14'd4;
+                            bus_req          <= 1'b1;
+                            bus_we           <= 1'b0;
+                            bus_size         <= 3'd4;
+                            bus_addr         <= lc_dma_mem_addr + 32'd4;
+                            bus_cached       <= 1'b0;
+                        end
+                    end
+                end
+
+                ST_LC_DMA_ST_RD: begin
+                    // Cycle 0: lc_en=1 reads u_lcache BRAM -> lc_rdata valid on next edge
+                    state <= ST_LC_DMA_ST_ISS;
+                end
+
+                ST_LC_DMA_ST_ISS: begin
+                    // Cycle 1: latch lc_rdata into bus_wdata and issue MEM1 write
+                    bus_req    <= 1'b1;
+                    bus_we     <= 1'b1;
+                    bus_size   <= 3'd4;
+                    bus_addr   <= lc_dma_mem_addr;
+                    bus_wdata  <= lc_rdata;
+                    bus_cached <= 1'b0;
+                    state      <= ST_LC_DMA_ST_WR;
+                end
+
+                ST_LC_DMA_ST_WR: begin
+                    if (bus_ready) begin
+                        bus_req          <= 1'b0;
+                        cache_inval_en   <= 1'b1;
+                        cache_inval_addr <= lc_dma_mem_addr[24:0];
+                        if (lc_dma_words_rem <= 11'd1) begin
+                            dbg_retired <= 1'b1;
+                            state       <= ST_FETCH_REQ;
+                        end else begin
+                            lc_dma_words_rem <= lc_dma_words_rem - 11'd1;
+                            lc_dma_mem_addr  <= lc_dma_mem_addr + 32'd4;
+                            lc_dma_lc_off    <= lc_dma_lc_off + 14'd4;
+                            state            <= ST_LC_DMA_ST_RD;
+                        end
                     end
                 end
 
