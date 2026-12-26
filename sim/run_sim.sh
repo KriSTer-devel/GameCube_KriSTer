@@ -36,6 +36,9 @@ mkdir -p "$BUILD/obj_dir" "$BUILD/obj_o"
   "$REPO/rtl/flipper/flipper_exi.sv" \
   "$REPO/rtl/flipper/flipper_si.sv" \
   "$REPO/rtl/flipper/flipper_di.sv" \
+  "$REPO/rtl/flipper/flipper_gx_xf.sv" \
+  "$REPO/rtl/flipper/flipper_gx_tex.sv" \
+  "$REPO/rtl/flipper/flipper_gx_tev.sv" \
   "$REPO/rtl/flipper/flipper_gx_efb.sv" \
   "$REPO/rtl/flipper/flipper_gx_cp.sv" \
   "$REPO/rtl/top/gamecube_top.sv" \
@@ -61,10 +64,11 @@ wait
 g++ -pthread "${OBJS[@]}" -o "$BUILD/sim_gamecube"
 
 echo "[3/4] Running Shift-Left Gate 0 (ISA+FPU+PS+MMIO) and Gate 1+2 (GX 3D + 56-URAM EFB -> XFB -> VI 640x480)..."
-"$BUILD/sim_gamecube" "$BUILD/isa_test.bin" "$BUILD/gc_3d_demo.bin" "$BUILD/frame_640x480.ppm"
+"$BUILD/sim_gamecube" "$BUILD/isa_test.bin" "$BUILD/gc_3d_demo.bin" "$BUILD/frame_640x480.ppm" "$BUILD/gc_sprintB_3d.bin" "$BUILD/sprintB_640x480.ppm"
 
 echo "[4/4] Encoding simulated 640x480 RGB888 frame to PNG..."
-python3 - "$BUILD/frame_640x480.ppm" "$BUILD/frame_640x480.png" << 'PY'
+encode_png() {
+python3 - "$1" "$2" << 'PY'
 import struct, sys, zlib
 
 ppm_path, png_path = sys.argv[1], sys.argv[2]
@@ -93,3 +97,7 @@ with open(png_path, "wb") as f:
     f.write(png)
 print(f"Wrote verified 640x480 PNG: {png_path} ({len(png)} bytes)")
 PY
+
+}
+encode_png "$BUILD/frame_640x480.ppm" "$BUILD/frame_640x480.png"
+encode_png "$BUILD/sprintB_640x480.ppm" "$BUILD/sprintB_640x480.png"

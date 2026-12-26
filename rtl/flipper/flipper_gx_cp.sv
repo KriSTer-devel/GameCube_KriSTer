@@ -1,8 +1,12 @@
-// flipper_gx_cp.sv — Flipper GX Command Processor (0xCC00_0000) & Pixel Engine (0xCC00_1000)
-// Parses authentic Nintendo GameCube GX FIFO command streams from the Write-Gather Pipe:
-//   0x00 NOP, 0x08 LOAD_CP (VCD/VAT), 0x10 LOAD_XF (Viewport/Matrix), 0x61 LOAD_BP (Clear/ZMode/
-//   Scissor/Copy/DrawDone/Token), 0x80..0xBF DRAW (Quads/Tris/TriStrip/TriFan with S16/U16/F32
-//   XYZ and RGB888/RGBA8888/RGB565 direct colors) -> dispatches directly to 56-URAM288 flipper_gx_efb!
+// flipper_gx_cp.sv — 100% PL GameCube Flipper Command Processor (CP) + Pixel Engine (PE)
+// Supports:
+//   - Full CP/PE MMIO registers (0xCC00_0000 & 0xCC00_1000), CP Ring FIFO pointers & status
+//   - Full GX FIFO opcodes: NOP, LOAD_CP (0x08), LOAD_XF (0x10), LOAD_INDX_A..D (0x20..38),
+//     CALL_DL (0x40 Display List DMA from MEM1), INVAL_VTX (0x48), LOAD_BP (0x61),
+//     and Primitives (QUADS, QUADS2, TRIS, TRISTRIP, TRIFAN, LINES, LINESTRIP, POINTS)
+//   - Full Commercial GameCube VCD_LO/HI + VAT_A/B/C[0..7] + ARRAY_BASE/STRIDE[0..15]
+//     with DIRECT, INDEX8, INDEX16 attribute loading (U8/S8/U16/S16/F32 + fixed-point shifts)
+//   - Backwards-compatible legacy 9-byte direct-screen mode when VCD has not been programmed
 `timescale 1ns / 1ps
 
 module flipper_gx_cp
@@ -11,30 +15,57 @@ module flipper_gx_cp
     input  logic        clk,
     input  logic        rst_n,
 
-    // CP 16-bit MMIO Bus (0xCC00_0000..0xCC00_007E)
+    // CP MMIO (0xCC00_0000, 16-bit registers)
     input  logic        cp_mmio_req,
     input  logic        cp_mmio_we,
     input  logic [11:0] cp_mmio_off,
     input  logic [15:0] cp_mmio_wdata,
     output logic [15:0] cp_mmio_rdata,
 
-    // PE 16-bit MMIO Bus (0xCC00_1000..0xCC00_101E)
+    // PE MMIO (0xCC00_1000, 16-bit registers)
     input  logic        pe_mmio_req,
     input  logic        pe_mmio_we,
     input  logic [11:0] pe_mmio_off,
     input  logic [15:0] pe_mmio_wdata,
     output logic [15:0] pe_mmio_rdata,
 
-    // Byte Stream Input from gekko_wgp
+    // Byte Stream Input from Gekko Write-Gather Pipe (0xCC00_8000)
     input  logic        fifo_valid,
     input  logic [7:0]  fifo_byte,
     output logic        fifo_ready,
 
-    // Outputs to flipper_gx_efb
+    // MEM1 Read Master (for Display Lists, Indexed Vertex Arrays, LOAD_INDX, Ring FIFO)
+    output logic        mem_rd_req,
+    output logic [24:0] mem_rd_addr,
+    input  logic        mem_rd_ready,
+    input  logic [31:0] mem_rd_rdata,
+
+    // XF Register / Matrix RAM Write Bus -> flipper_gx_xf
+    output logic        xf_we,
+    output logic [15:0] xf_addr,
+    output logic [31:0] xf_wdata,
+
+    // Vertex Stream CP -> XF and Transformed Vertex XF -> CP Primitive Assembler
+    output logic        vtx_in_valid,
+    input  logic        vtx_in_ready,
+    output gx_vtx_in_t  vtx_in,
+    input  logic        vtx_out_valid,
+    output logic        vtx_out_ready,
+    input  gx_vtx_out_t vtx_out,
+    input  logic        xf_busy,
+    input  logic        xf_vp_loaded,
+
+    // BP Register Write Broadcast -> flipper_gx_xf, flipper_gx_tex, flipper_gx_tev, flipper_gx_efb
+    output logic        bp_we,
+    output logic [7:0]  bp_reg,
+    output logic [23:0] bp_val,
+
+    // Screen-Space Triangle Output -> flipper_gx_efb
     output logic        tri_valid,
     input  logic        tri_ready,
     output gx_tri_t     tri_out,
 
+    // BP Rasterizer & EFB Copy Controls -> flipper_gx_efb
     output logic        bp_z_enable,
     output logic [2:0]  bp_z_func,
     output logic        bp_z_update,
@@ -60,7 +91,7 @@ module flipper_gx_cp
     output logic [23:0] clear_z,
     input  logic        efb_busy,
 
-    // Interrupt Outputs to PI
+    // PI Interrupts
     output logic        cp_irq,
     output logic        pe_token_irq,
     output logic        pe_finish_irq
@@ -70,636 +101,1220 @@ module flipper_gx_cp
     // CP & PE MMIO Registers
     // -------------------------------------------------------------------------
     logic [15:0] cp_cr;
-    logic [15:0] cp_fifo_regs [0:15]; // 0x20..0x3E
-    logic [15:0] pe_zconf, pe_aconf, pe_dalpha, pe_amode, pe_ablend;
-    logic        pe_token_en, pe_finish_en;
-    logic        pe_token_pending, pe_finish_pending;
-    logic [15:0] pe_token_val;
+    logic [15:0] cp_fifo_base_lo, cp_fifo_base_hi;
+    logic [15:0] cp_fifo_end_lo,  cp_fifo_end_hi;
+    logic [15:0] cp_fifo_hiwm_lo, cp_fifo_hiwm_hi;
+    logic [15:0] cp_fifo_lowm_lo, cp_fifo_lowm_hi;
+    logic [15:0] cp_fifo_dist_lo, cp_fifo_dist_hi;
+    logic [15:0] cp_fifo_wptr_lo, cp_fifo_wptr_hi;
+    logic [15:0] cp_fifo_rptr_lo, cp_fifo_rptr_hi;
+    logic [15:0] cp_fifo_bp_lo,   cp_fifo_bp_hi;
 
+    logic [15:0] pe_zconf, pe_aconf, pe_dalpha, pe_amode, pe_aconf2;
+    logic [15:0] pe_icr;   // bit0=TOKEN_EN, bit1=FINISH_EN, bit2=TOKEN_ST, bit3=FINISH_ST
+    logic [15:0] pe_token;
+
+    assign pe_token_irq  = pe_icr[0] & pe_icr[2];
+    assign pe_finish_irq = pe_icr[1] & pe_icr[3];
     assign cp_irq        = 1'b0;
-    assign pe_token_irq  = pe_token_pending  & pe_token_en;
-    assign pe_finish_irq = pe_finish_pending & pe_finish_en;
-
-    typedef enum logic [3:0] {
-        P_OP,
-        P_LOAD_CP_REG,
-        P_LOAD_CP_VAL,
-        P_LOAD_XF_HDR,
-        P_LOAD_XF_DATA,
-        P_LOAD_BP,
-        P_DRAW_CNT,
-        P_DRAW_VTX,
-        P_EMIT_TRI,
-        P_EMIT_QUAD2,
-        P_WAIT_EFB_COPY,
-        P_WAIT_EFB_DONE,
-        P_WAIT_EFB_TOKEN
-    } parse_st_t;
-
-    parse_st_t pst;
-
-    // CP Status (0x00): bit 2 = GP idle, bit 3 = GP cmd idle
-    wire cp_is_idle = (pst == P_OP) && !fifo_valid && !efb_busy;
-    wire [15:0] cp_status_val = {12'd0, cp_is_idle, cp_is_idle, 2'b00};
 
     // -------------------------------------------------------------------------
-    // CP / XF / BP Internal Pipeline State
+    // Internal CP Register File (GXC_LOAD_CP = 0x08)
     // -------------------------------------------------------------------------
+    logic [31:0] cp_matidx_a, cp_matidx_b;
     logic [31:0] vcd_lo, vcd_hi;
     logic [31:0] vat_a [0:7];
-    logic [31:0] xf_viewport [0:5]; // 0x101A..0x101F
-    logic [9:0]  sc_raw_x0, sc_raw_y0, sc_raw_x1, sc_raw_y1;
-    logic [9:0]  sc_ofs_x, sc_ofs_y;
-
-    assign bp_scissor_x0 = (sc_raw_x0 >= sc_ofs_x) ? (sc_raw_x0 - sc_ofs_x) : 10'd0;
-    assign bp_scissor_y0 = (sc_raw_y0 >= sc_ofs_y) ? (sc_raw_y0 - sc_ofs_y) : 10'd0;
-    assign bp_scissor_x1 = (sc_raw_x1 >= sc_ofs_x) ? (sc_raw_x1 - sc_ofs_x) : 10'd639;
-    assign bp_scissor_y1 = (sc_raw_y1 >= sc_ofs_y) ? (sc_raw_y1 - sc_ofs_y) : 10'd479;
+    logic [31:0] vat_b [0:7];
+    logic [31:0] vat_c [0:7];
+    logic [31:0] array_base   [0:15];
+    logic [31:0] array_stride [0:15];
+    logic        vcd_programmed;
 
     // -------------------------------------------------------------------------
-    // Synthesizable IEEE-754 F32 -> Signed 16-bit Integer Helper (for F32 pos)
+    // Internal BP Control Registers
     // -------------------------------------------------------------------------
-    function automatic logic signed [15:0] fp32_to_i16(input logic [31:0] f);
-        logic        s;
-        logic [7:0]  e;
-        logic [23:0] m;
+    logic [23:0] r_genmode, r_scis_tl, r_scis_br, r_zmode, r_blend;
+    logic [23:0] r_copy_src, r_copy_size, r_copy_dst, r_copy_stride;
+    logic [23:0] r_clear_ar, r_clear_gb, r_clear_z;
+
+    assign bp_z_enable     = r_zmode[0];
+    assign bp_z_func       = r_zmode[3:1];
+    assign bp_z_update     = r_zmode[4];
+    assign bp_color_update = r_blend[3];
+    assign bp_cull_mode    = r_genmode[15:14];
+    assign bp_scissor_y0   = r_scis_tl[9:0];
+    assign bp_scissor_x0   = r_scis_tl[21:12];
+    assign bp_scissor_y1   = r_scis_br[9:0];
+    assign bp_scissor_x1   = r_scis_br[21:12];
+
+    assign copy_src_x      = r_copy_src[9:0];
+    assign copy_src_y      = r_copy_src[19:10];
+    assign copy_w          = r_copy_size[9:0] + 10'd1;
+    assign copy_h          = r_copy_size[19:10] + 10'd1;
+    assign copy_dst_addr   = {r_copy_dst[19:0], 5'b00000};
+    assign copy_stride     = {1'b0, r_copy_stride[9:0], 5'b00000};
+    assign clear_r         = r_clear_ar[7:0];
+    assign clear_g         = r_clear_gb[15:8];
+    assign clear_b         = r_clear_gb[7:0];
+    assign clear_z         = r_clear_z;
+
+    // -------------------------------------------------------------------------
+    // Helper Functions: Integer/Fixed -> IEEE-754 FP32 & Color Unpacking
+    // -------------------------------------------------------------------------
+    function automatic logic [31:0] fixed16_to_fp32(
+        input logic [15:0] raw,
+        input logic        is_signed,
+        input logic [4:0]  shft
+    );
+        logic        neg;
         logic [15:0] mag;
-        int          sh;
+        logic [3:0]  msb;
+        logic signed [9:0] exp_s;
+        logic [23:0] mant;
+        integer b;
         begin
-            s = f[31]; e = f[30:23]; m = {1'b1, f[22:0]};
-            if (e < 8'd127) begin
-                mag = 16'd0;
-            end else if (e >= 8'd142) begin
-                mag = 16'h7FFF;
+            neg = is_signed && raw[15];
+            mag = neg ? (~raw + 16'd1) : raw;
+            if (mag == 16'd0) begin
+                fixed16_to_fp32 = 32'd0;
             end else begin
-                sh  = int'(e) - 127;
-                mag = 16'((m >> (23 - sh)));
+                msb = 4'd0;
+                for (b = 0; b < 16; b = b + 1)
+                    if (mag[b]) msb = b[3:0];
+                exp_s = 10'sd127 + {6'd0, msb} - {5'd0, shft};
+                mant  = ({8'd0, mag} << (5'd23 - {1'b0, msb}));
+                if (exp_s <= 10'sd0)
+                    fixed16_to_fp32 = {neg, 31'd0};
+                else
+                    fixed16_to_fp32 = {neg, exp_s[7:0], mant[22:0]};
             end
-            fp32_to_i16 = s ? -$signed(mag) : $signed(mag);
         end
     endfunction
 
-    // -------------------------------------------------------------------------
-    // GX FIFO Command Parser State Machine
-    // -------------------------------------------------------------------------
-    // parse_st_t / pst declared above for zero forward-reference warnings
+    function automatic logic [31:0] decode_color_bytes(
+        input logic [2:0]  cfmt,
+        input logic [31:0] raw32 // bytes packed MSB-first: [31:24]=b0, [23:16]=b1, [15:8]=b2, [7:0]=b3
+    );
+        logic [15:0] h16;
+        logic [23:0] c24;
+        logic [7:0]  r, g, b, a;
+        begin
+            h16 = raw32[31:16];
+            c24 = raw32[31:8];
+            case (cfmt)
+                3'd0: begin // RGB565 (2B)
+                    r = {h16[15:11], h16[15:13]};
+                    g = {h16[10:5],  h16[10:9]};
+                    b = {h16[4:0],   h16[4:2]};
+                    a = 8'hFF;
+                end
+                3'd1: begin // RGB8 (3B)
+                    r = raw32[31:24]; g = raw32[23:16]; b = raw32[15:8]; a = 8'hFF;
+                end
+                3'd2: begin // RGBX8 (4B)
+                    r = raw32[31:24]; g = raw32[23:16]; b = raw32[15:8]; a = 8'hFF;
+                end
+                3'd3: begin // RGBA4 (2B)
+                    r = {h16[15:12], h16[15:12]};
+                    g = {h16[11:8],  h16[11:8]};
+                    b = {h16[7:4],   h16[7:4]};
+                    a = {h16[3:0],   h16[3:0]};
+                end
+                3'd4: begin // RGBA6 (3B: 6666)
+                    r = {c24[23:18], c24[23:22]};
+                    g = {c24[17:12], c24[17:16]};
+                    b = {c24[11:6],  c24[11:10]};
+                    a = {c24[5:0],   c24[5:4]};
+                end
+                default: begin // 3'd5 RGBA8 (4B)
+                    r = raw32[31:24]; g = raw32[23:16]; b = raw32[15:8]; a = raw32[7:0];
+                end
+            endcase
+            decode_color_bytes = {r, g, b, a};
+        end
+    endfunction
 
-    // Working parser regs
-    logic [7:0]  cur_op;
-    logic [7:0]  cp_reg_addr;
-    logic [31:0] shift_w;
-    logic [2:0]  byte_cnt;
-    logic [15:0] xf_words_rem;
-    logic [15:0] xf_cur_addr;
-    logic [23:0] pending_bp_val;
-    logic [15:0] pending_token_val;
-
-    // Draw & Primitive Assembly State
-    logic [2:0]  draw_prim;
-    logic [2:0]  draw_vat;
-    logic [15:0] draw_vtx_rem;
-    logic [15:0] draw_vtx_idx;
-    logic [1:0]  tri_slot;
-    logic [4:0]  vtx_bytes_total;
-    logic [4:0]  vtx_byte_pos;
-    logic [7:0]  vtx_buf [0:19]; // Up to 20 bytes per direct vertex (F32 XYZ + RGBA8888 = 16B)
-
-    // 4-vertex ring for Quads / Tris / Strips / Fans
-    logic signed [15:0] pv_x [0:3], pv_y [0:3];
-    logic [23:0]        pv_z [0:3];
-    logic [7:0]         pv_r [0:3], pv_g [0:3], pv_b [0:3];
-
-    // Vertex format decode for current VAT
-    wire [31:0] cur_vat_a  = vat_a[draw_vat];
-    wire        pos_is_xyz = cur_vat_a[0];
-    wire [2:0]  pos_fmt    = cur_vat_a[3:1];
-    wire [1:0]  clr0_mode  = vcd_lo[14:13];
-    wire [2:0]  clr0_fmt   = cur_vat_a[16:14];
-
-    logic [4:0] pos_bytes, clr_bytes;
-    always_comb begin
-        case (pos_fmt)
-            3'd0, 3'd1: pos_bytes = pos_is_xyz ? 5'd3 : 5'd2;
-            3'd2, 3'd3: pos_bytes = pos_is_xyz ? 5'd6 : 5'd4;
-            3'd4:       pos_bytes = pos_is_xyz ? 5'd12 : 5'd8;
-            default:    pos_bytes = 5'd6;
+    // Byte size of a component format (0=U8, 1=S8, 2=U16, 3=S16, 4=F32)
+    function automatic logic [3:0] comp_bytes(input logic [2:0] fmt);
+        case (fmt)
+            3'd0, 3'd1: comp_bytes = 4'd1;
+            3'd2, 3'd3: comp_bytes = 4'd2;
+            default:    comp_bytes = 4'd4;
         endcase
-        if (clr0_mode == 2'd1) begin
-            case (clr0_fmt)
-                3'd0:       clr_bytes = 5'd2; // RGB565
-                3'd1:       clr_bytes = 5'd3; // RGB888
-                3'd2, 3'd5: clr_bytes = 5'd4; // RGB888X / RGBA8888
-                default:    clr_bytes = 5'd4;
-            endcase
-        end else begin
-            clr_bytes = 5'd0;
-        end
-    end
+    endfunction
 
-    // Ready to consume FIFO byte only in byte-reading states
-    assign fifo_ready = (pst == P_OP) || (pst == P_LOAD_CP_REG) || (pst == P_LOAD_CP_VAL) ||
-                        (pst == P_LOAD_XF_HDR) || (pst == P_LOAD_XF_DATA) || (pst == P_LOAD_BP) ||
-                        (pst == P_DRAW_CNT) || (pst == P_DRAW_VTX);
+    function automatic logic [3:0] color_bytes(input logic [2:0] cfmt);
+        case (cfmt)
+            3'd0, 3'd3: color_bytes = 4'd2;
+            3'd1, 3'd4: color_bytes = 4'd3;
+            default:    color_bytes = 4'd4;
+        endcase
+    endfunction
 
-    // Combinational vertex unpack from vtx_buf
-    logic signed [15:0] dec_x, dec_y;
-    logic [23:0]        dec_z;
-    logic [7:0]         dec_r, dec_g, dec_b;
-    logic [15:0]        c565;
-    logic [31:0]        fx_w, fy_w, fz_w;
-    logic signed [15:0] fz_i;
+    // -------------------------------------------------------------------------
+    // Unified Byte Stream Source (Display List DMA > CP Ring FIFO > Direct WGP FIFO)
+    // -------------------------------------------------------------------------
+    logic        dl_active;
+    logic [24:0] dl_addr;
+    logic [31:0] dl_rem;
+    logic [31:0] dl_buf;
+    logic [2:0]  dl_buf_cnt; // 0..4 valid bytes in dl_buf (MSB-first)
+
+    // Unlinked CP Ring FIFO DMA (active when GP_READ_EN=1, GP_LINK_EN=0, RPTR != WPTR)
+    wire [24:0] cp_rptr_full = {cp_fifo_rptr_hi[8:0], cp_fifo_rptr_lo};
+    wire [24:0] cp_wptr_full = {cp_fifo_wptr_hi[8:0], cp_fifo_wptr_lo};
+    wire [24:0] cp_base_full = {cp_fifo_base_hi[8:0], cp_fifo_base_lo};
+    wire [24:0] cp_end_full  = {cp_fifo_end_hi[8:0],  cp_fifo_end_lo};
+    wire        ring_has_data = cp_cr[0] && !cp_cr[4] && (cp_rptr_full != cp_wptr_full);
+
+    logic [31:0] ring_buf;
+    logic [2:0]  ring_buf_cnt;
+
+    // -------------------------------------------------------------------------
+    // Main Command Processor & Vertex Loader State Machine
+    // -------------------------------------------------------------------------
+    typedef enum logic [4:0] {
+        P_OP,
+        // LOAD_CP (1B reg + 4B val)
+        P_CP_REG, P_CP_VAL,
+        // LOAD_XF (2B len + 2B addr + (len+1)*4B)
+        P_XF_HDR, P_XF_DATA,
+        // LOAD_INDX_A..D (2B idx + 2B {len,addr} -> MEM1 DMA to XF)
+        P_INDX_HDR, P_INDX_RD,
+        // CALL_DL (4B addr + 4B size)
+        P_DL_HDR,
+        // LOAD_BP (4B: [31:24]=reg, [23:0]=val)
+        P_BP_DATA,
+        // Wait for XF + EFB drain before BP_COPY / BP_DRAW_DONE / BP_TOKEN
+        P_WAIT_DRAIN,
+        // Primitive Header (2B vertex count)
+        P_PRIM_CNT,
+        // Legacy 9-byte direct screen vertex
+        P_LEG_VTX,
+        // Commercial VCD/VAT Vertex Attribute Walker (attrs 0..20)
+        P_VTX_NEXT_ATTR,
+        P_VTX_READ_STREAM,  // Read direct bytes OR 1B/2B index from command stream
+        P_VTX_IDX_FETCH,    // Read indexed attribute bytes from MEM1 array
+        P_VTX_SEND_XF,      // Send decoded vertex to flipper_gx_xf
+        P_VTX_WAIT_XF,      // Wait for transformed screen vertex from flipper_gx_xf
+        P_TRI_EMIT,
+        // Stream refill states (DL or Ring FIFO word fetch from MEM1)
+        P_DL_REFILL,
+        P_RING_REFILL
+    } parse_st_t;
+
+    parse_st_t pst, pst_ret;
+
+    // Byte stream mux
+    logic        strm_valid;
+    logic [7:0]  strm_byte;
+    logic        strm_pop;
 
     always_comb begin
-        // Default values
-        dec_x = 16'sd0; dec_y = 16'sd0; dec_z = 24'h80_0000;
-        dec_r = 8'hFF;  dec_g = 8'hFF;  dec_b = 8'hFF;
-
-        if (pos_fmt == 3'd4) begin
-            fx_w  = {vtx_buf[0], vtx_buf[1], vtx_buf[2], vtx_buf[3]};
-            fy_w  = {vtx_buf[4], vtx_buf[5], vtx_buf[6], vtx_buf[7]};
-            dec_x = fp32_to_i16(fx_w);
-            dec_y = fp32_to_i16(fy_w);
-            if (pos_is_xyz) begin
-                fz_w  = {vtx_buf[8], vtx_buf[9], vtx_buf[10], vtx_buf[11]};
-                fz_i  = fp32_to_i16(fz_w);
-                dec_z = (fz_i < 16'sd0) ? 24'd0 : {fz_i[15:0], 8'h00};
-            end
+        if (dl_active) begin
+            strm_valid = (dl_buf_cnt != 3'd0);
+            strm_byte  = dl_buf[31:24];
+        end else if (ring_buf_cnt != 3'd0) begin
+            strm_valid = 1'b1;
+            strm_byte  = ring_buf[31:24];
+        end else if (ring_has_data) begin
+            strm_valid = 1'b0; // triggers P_RING_REFILL
+            strm_byte  = 8'd0;
         end else begin
-            // S16 / U16
-            dec_x = $signed({vtx_buf[0], vtx_buf[1]});
-            dec_y = $signed({vtx_buf[2], vtx_buf[3]});
-            if (pos_is_xyz)
-                dec_z = {vtx_buf[4], vtx_buf[5], 8'h00};
+            strm_valid = fifo_valid;
+            strm_byte  = fifo_byte;
+        end
+    end
+
+    // Only accept WGP byte when not in DL/Ring mode and parser is actively consuming stream
+    // Ensure state-changing commands (BP/XF/CP/INDX) never overtake an in-flight triangle in XF/EFB!
+    wire hold_state_cmd = (pst == P_OP) && strm_valid && !strm_byte[7] &&
+                          (strm_byte != GXC_NOP) && (strm_byte != GXC_CALL_DL) &&
+                          (xf_busy || efb_busy || tri_vreg);
+
+    wire parser_wants_byte =
+        ((pst == P_OP) && !hold_state_cmd) || (pst == P_CP_REG) || (pst == P_CP_VAL) ||
+        (pst == P_XF_HDR) || (pst == P_XF_DATA) || (pst == P_INDX_HDR) ||
+        (pst == P_DL_HDR) || (pst == P_BP_DATA) || (pst == P_PRIM_CNT) ||
+        (pst == P_LEG_VTX) || (pst == P_VTX_READ_STREAM);
+
+    assign strm_pop   = parser_wants_byte && strm_valid;
+    assign fifo_ready = strm_pop && !dl_active && (ring_buf_cnt == 3'd0) && !ring_has_data;
+
+    // Parser working registers
+    logic [7:0]  cur_cp_reg;
+    logic [15:0] cur_xf_addr;
+    logic [15:0] cur_xf_words;
+    logic [1:0]  indx_arr_id; // 0..3 -> array 12..15
+    logic [24:0] indx_mem_addr;
+    logic [4:0]  indx_words_rem;
+    logic [31:0] accum32;
+    logic [31:0] dl_addr_tmp;
+    logic [3:0]  bcnt;
+
+    // Pending drain actions
+    logic        pend_copy, pend_copy_xfb, pend_copy_clr, copy_wait_busy;
+    logic        pend_finish, pend_token, pend_token_int;
+    logic [15:0] pend_token_val;
+
+    // Primitive state
+    logic [2:0]  prim_type;
+    logic [2:0]  prim_vat;
+    logic [15:0] prim_rem;
+    logic [15:0] prim_vidx;
+    logic [71:0] leg_vtx_buf;
+
+    // Commercial VCD/VAT per-vertex attribute decoder state
+    logic [4:0]  attr_id;       // 0..20
+    logic [1:0]  attr_mode;     // 0=none, 1=direct, 2=idx8, 3=idx16
+    logic [3:0]  attr_nbytes;   // bytes to read from stream (direct) or MEM1 (indexed)
+    logic [3:0]  attr_bcnt;
+    logic [95:0] attr_buf;      // up to 12 bytes (3 x f32) MSB-first
+    logic [15:0] attr_idx_val;
+    logic [24:0] idx_fetch_addr;
+    logic [3:0]  idx_bytes_rem;
+    logic [3:0]  idx_bytes_got;
+    logic [1:0]  idx_byte_off;
+
+    gx_vtx_in_t  cur_vin;
+
+    // Primitive assembly vertex ring (transformed screen vertices!)
+    gx_vtx_out_t v_first, v_prev2, v_prev1;
+    gx_tri_t     tri_reg;
+    logic        tri_vreg;
+    logic        quad_second_pend;
+    gx_tri_t     quad_second_tri;
+
+    assign tri_valid = tri_vreg;
+    assign tri_out   = tri_reg;
+
+    // CP Status Register: bit0=OVF, bit1=UDF, bit2=READ_IDLE, bit3=CMD_IDLE, bit4=BP_INT
+    wire cp_is_idle = (pst == P_OP) && !dl_active && !ring_has_data && (ring_buf_cnt == 3'd0) && !fifo_valid && !xf_busy && !efb_busy && !tri_vreg;
+    wire [15:0] cp_sr = {11'd0, 1'b0, cp_is_idle, cp_is_idle, 1'b0, 1'b0};
+
+    // CP/PE MMIO Reads
+    always_comb begin
+        cp_mmio_rdata = 16'd0;
+        if (cp_mmio_req) begin
+            case (cp_mmio_off[7:0])
+                8'h00: cp_mmio_rdata = cp_sr;
+                8'h02: cp_mmio_rdata = cp_cr;
+                8'h20: cp_mmio_rdata = cp_fifo_base_lo;
+                8'h22: cp_mmio_rdata = cp_fifo_base_hi;
+                8'h24: cp_mmio_rdata = cp_fifo_end_lo;
+                8'h26: cp_mmio_rdata = cp_fifo_end_hi;
+                8'h28: cp_mmio_rdata = cp_fifo_hiwm_lo;
+                8'h2A: cp_mmio_rdata = cp_fifo_hiwm_hi;
+                8'h2C: cp_mmio_rdata = cp_fifo_lowm_lo;
+                8'h2E: cp_mmio_rdata = cp_fifo_lowm_hi;
+                8'h30: cp_mmio_rdata = cp_fifo_dist_lo;
+                8'h32: cp_mmio_rdata = cp_fifo_dist_hi;
+                8'h34: cp_mmio_rdata = cp_fifo_wptr_lo;
+                8'h36: cp_mmio_rdata = cp_fifo_wptr_hi;
+                8'h38: cp_mmio_rdata = cp_fifo_rptr_lo;
+                8'h3A: cp_mmio_rdata = cp_fifo_rptr_hi;
+                8'h3C: cp_mmio_rdata = cp_fifo_bp_lo;
+                8'h3E: cp_mmio_rdata = cp_fifo_bp_hi;
+                default: cp_mmio_rdata = 16'd0;
+            endcase
         end
 
-        if (clr0_mode == 2'd1) begin
-            case (clr0_fmt)
-                3'd0: begin // RGB565
-                    c565  = {vtx_buf[pos_bytes], vtx_buf[pos_bytes + 5'd1]};
-                    dec_r = {c565[15:11], c565[15:13]};
-                    dec_g = {c565[10:5],  c565[10:9]};
-                    dec_b = {c565[4:0],   c565[4:2]};
-                end
-                default: begin // RGB888 / RGB888X / RGBA8888
-                    dec_r = vtx_buf[pos_bytes];
-                    dec_g = vtx_buf[pos_bytes + 5'd1];
-                    dec_b = vtx_buf[pos_bytes + 5'd2];
-                end
+        pe_mmio_rdata = 16'd0;
+        if (pe_mmio_req) begin
+            case (pe_mmio_off[7:0])
+                8'h00: pe_mmio_rdata = pe_zconf;
+                8'h02: pe_mmio_rdata = pe_aconf;
+                8'h04: pe_mmio_rdata = pe_dalpha;
+                8'h06: pe_mmio_rdata = pe_amode;
+                8'h08: pe_mmio_rdata = pe_aconf2;
+                8'h0A: pe_mmio_rdata = pe_icr;
+                8'h0E: pe_mmio_rdata = pe_token;
+                default: pe_mmio_rdata = 16'd0;
             endcase
         end
     end
 
+    // Compute attribute mode & direct byte length for attr_id (0..20)
+    wire [31:0] cur_va = vat_a[prim_vat];
+    wire [31:0] cur_vb = vat_b[prim_vat];
+    wire [31:0] cur_vc = vat_c[prim_vat];
+
+    logic [1:0] next_amode;
+    logic [3:0] next_abytes;
+    logic [3:0] next_arr_idx;
+
+    always_comb begin
+        next_amode   = 2'd0;
+        next_abytes  = 4'd0;
+        next_arr_idx = 4'd0;
+        case (attr_id)
+            5'd0:  begin next_amode = {1'b0, vcd_lo[0]}; next_abytes = 4'd1; end // PNMTXIDX
+            5'd1:  begin next_amode = {1'b0, vcd_lo[1]}; next_abytes = 4'd1; end // T0MIDX
+            5'd2:  begin next_amode = {1'b0, vcd_lo[2]}; next_abytes = 4'd1; end // T1MIDX
+            5'd3:  begin next_amode = {1'b0, vcd_lo[3]}; next_abytes = 4'd1; end // T2MIDX
+            5'd4:  begin next_amode = {1'b0, vcd_lo[4]}; next_abytes = 4'd1; end // T3MIDX
+            5'd5:  begin next_amode = {1'b0, vcd_lo[5]}; next_abytes = 4'd1; end // T4MIDX
+            5'd6:  begin next_amode = {1'b0, vcd_lo[6]}; next_abytes = 4'd1; end // T5MIDX
+            5'd7:  begin next_amode = {1'b0, vcd_lo[7]}; next_abytes = 4'd1; end // T6MIDX
+            5'd8:  begin next_amode = {1'b0, vcd_lo[8]}; next_abytes = 4'd1; end // T7MIDX
+            5'd9:  begin // POS (array 0)
+                next_amode   = vcd_lo[10:9];
+                next_abytes  = (cur_va[0] ? 4'd3 : 4'd2) * comp_bytes(cur_va[3:1]);
+                next_arr_idx = 4'd0;
+            end
+            5'd10: begin // NRM (array 1)
+                next_amode   = vcd_lo[12:11];
+                // NRMCNT=0 -> 3 comps; NRMCNT=1 (NBT) -> 9 comps (or 3 if indexed & nrmidx3)
+                next_abytes  = (cur_va[9] ? 4'd9 : 4'd3) * comp_bytes(cur_va[12:10]);
+                next_arr_idx = 4'd1;
+            end
+            5'd11: begin // CLR0 (array 2)
+                next_amode   = vcd_lo[14:13];
+                next_abytes  = color_bytes(cur_va[16:14]);
+                next_arr_idx = 4'd2;
+            end
+            5'd12: begin // CLR1 (array 3)
+                next_amode   = vcd_lo[16:15];
+                next_abytes  = color_bytes(cur_va[20:18]);
+                next_arr_idx = 4'd3;
+            end
+            5'd13: begin // TEX0 (array 4)
+                next_amode   = vcd_hi[1:0];
+                next_abytes  = (cur_va[21] ? 4'd2 : 4'd1) * comp_bytes(cur_va[24:22]);
+                next_arr_idx = 4'd4;
+            end
+            5'd14: begin // TEX1 (array 5)
+                next_amode   = vcd_hi[3:2];
+                next_abytes  = (cur_vb[0] ? 4'd2 : 4'd1) * comp_bytes(cur_vb[3:1]);
+                next_arr_idx = 4'd5;
+            end
+            5'd15: begin // TEX2 (array 6)
+                next_amode   = vcd_hi[5:4];
+                next_abytes  = (cur_vb[9] ? 4'd2 : 4'd1) * comp_bytes(cur_vb[12:10]);
+                next_arr_idx = 4'd6;
+            end
+            5'd16: begin // TEX3 (array 7)
+                next_amode   = vcd_hi[7:6];
+                next_abytes  = (cur_vb[18] ? 4'd2 : 4'd1) * comp_bytes(cur_vb[21:19]);
+                next_arr_idx = 4'd7;
+            end
+            5'd17: begin // TEX4 (array 8)
+                next_amode   = vcd_hi[9:8];
+                next_abytes  = (cur_vb[27] ? 4'd2 : 4'd1) * comp_bytes(cur_vb[30:28]);
+                next_arr_idx = 4'd8;
+            end
+            5'd18: begin // TEX5 (array 9)
+                next_amode   = vcd_hi[11:10];
+                next_abytes  = (cur_vc[5] ? 4'd2 : 4'd1) * comp_bytes(cur_vc[8:6]);
+                next_arr_idx = 4'd9;
+            end
+            5'd19: begin // TEX6 (array 10)
+                next_amode   = vcd_hi[13:12];
+                next_abytes  = (cur_vc[14] ? 4'd2 : 4'd1) * comp_bytes(cur_vc[17:15]);
+                next_arr_idx = 4'd10;
+            end
+            5'd20: begin // TEX7 (array 11)
+                next_amode   = vcd_hi[15:14];
+                next_abytes  = (cur_vc[23] ? 4'd2 : 4'd1) * comp_bytes(cur_vc[26:24]);
+                next_arr_idx = 4'd11;
+            end
+            default: ;
+        endcase
+    end
+
+    // Helper: unpack collected `attr_buf` (left-aligned: first byte at [95:88]) into `cur_vin`
+    logic [31:0] dec_c0;
+    logic [7:0]  bp_id_w;
+    logic [23:0] bp_val_w;
+    logic [15:0] c0_16, c1_16, c2_16;
+    logic [4:0]  n_shft;
+    logic [24:0] next_rptr;
+    logic [31:0] shifted_w;
     integer k;
-    logic [31:0] full_w;
-    logic [7:0]  bp_id;
-    logic [23:0] bp_val;
+
+    // Unpack attribute from MSB-aligned `abuf` (`attr_buf`)
+    function automatic logic [31:0] unpack_comp(
+        input logic [95:0] abuf,
+        input logic [1:0]  cidx, // 0, 1, 2
+        input logic [2:0]  fmt,
+        input logic [4:0]  shft
+    );
+        logic [7:0]  b8;
+        logic [15:0] h16;
+        logic [31:0] w32;
+        begin
+            case (fmt)
+                3'd0: begin // U8
+                    b8 = (cidx == 2'd0) ? abuf[95:88] : (cidx == 2'd1) ? abuf[87:80] : abuf[79:72];
+                    unpack_comp = fixed16_to_fp32({8'd0, b8}, 1'b0, shft);
+                end
+                3'd1: begin // S8
+                    b8 = (cidx == 2'd0) ? abuf[95:88] : (cidx == 2'd1) ? abuf[87:80] : abuf[79:72];
+                    unpack_comp = fixed16_to_fp32({{8{b8[7]}}, b8}, 1'b1, shft);
+                end
+                3'd2: begin // U16
+                    h16 = (cidx == 2'd0) ? abuf[95:80] : (cidx == 2'd1) ? abuf[79:64] : abuf[63:48];
+                    unpack_comp = fixed16_to_fp32(h16, 1'b0, shft);
+                end
+                3'd3: begin // S16
+                    h16 = (cidx == 2'd0) ? abuf[95:80] : (cidx == 2'd1) ? abuf[79:64] : abuf[63:48];
+                    unpack_comp = fixed16_to_fp32(h16, 1'b1, shft);
+                end
+                default: begin // F32
+                    w32 = (cidx == 2'd0) ? abuf[95:64] : (cidx == 2'd1) ? abuf[63:32] : abuf[31:0];
+                    unpack_comp = w32;
+                end
+            endcase
+        end
+    endfunction
+
+    // Helper: pack a triangle from 3 screen vertices
+    function automatic gx_tri_t make_tri(input gx_vtx_out_t a, input gx_vtx_out_t b, input gx_vtx_out_t c);
+        gx_tri_t t;
+        begin
+            t.x0 = a.x; t.y0 = a.y; t.z0 = a.z; t.r0 = a.r; t.g0 = a.g; t.b0 = a.b; t.a0 = a.a; t.u0 = a.u; t.v0 = a.v;
+            t.x1 = b.x; t.y1 = b.y; t.z1 = b.z; t.r1 = b.r; t.g1 = b.g; t.b1 = b.b; t.a1 = b.a; t.u1 = b.u; t.v1 = b.v;
+            t.x2 = c.x; t.y2 = c.y; t.z2 = c.z; t.r2 = c.r; t.g2 = c.g; t.b2 = c.b; t.a2 = c.a; t.u2 = c.u; t.v2 = c.v;
+            make_tri = t;
+        end
+    endfunction
+
+    // Left-align `attr_buf` given total bytes shifted in (`nb`)
+    logic [95:0] abuf_aligned;
+    logic [3:0]  abuf_len;
+    logic [7:0]  cur_byte;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            pst <= P_OP;
-            cp_cr <= 16'd0;
-            for (k = 0; k < 16; k = k + 1) cp_fifo_regs[k] <= 16'd0;
+            cp_cr           <= 16'h0011; // GP_LINK_EN=1, GP_READ_EN=1
+            cp_fifo_base_lo <= 16'd0; cp_fifo_base_hi <= 16'd0;
+            cp_fifo_end_lo  <= 16'd0; cp_fifo_end_hi  <= 16'd0;
+            cp_fifo_hiwm_lo <= 16'd0; cp_fifo_hiwm_hi <= 16'd0;
+            cp_fifo_lowm_lo <= 16'd0; cp_fifo_lowm_hi <= 16'd0;
+            cp_fifo_dist_lo <= 16'd0; cp_fifo_dist_hi <= 16'd0;
+            cp_fifo_wptr_lo <= 16'd0; cp_fifo_wptr_hi <= 16'd0;
+            cp_fifo_rptr_lo <= 16'd0; cp_fifo_rptr_hi <= 16'd0;
+            cp_fifo_bp_lo   <= 16'd0; cp_fifo_bp_hi   <= 16'd0;
+
             pe_zconf <= 16'd0; pe_aconf <= 16'd0; pe_dalpha <= 16'd0;
-            pe_amode <= 16'd0; pe_ablend <= 16'd0;
-            pe_token_en       <= 1'b0;
-            pe_finish_en      <= 1'b0;
-            pe_token_pending  <= 1'b0;
-            pe_finish_pending <= 1'b0;
-            pe_token_val      <= 16'd0;
+            pe_amode <= 16'd0; pe_aconf2 <= 16'd0; pe_icr <= 16'd0; pe_token <= 16'd0;
 
-            vcd_lo <= 32'h0000_2200; // Default: POS=Direct, CLR0=Direct
-            vcd_hi <= 32'd0;
-            for (k = 0; k < 8; k = k + 1) vat_a[k] <= 32'h0000_C007; // XYZ S16 + RGB888
-            for (k = 0; k < 6; k = k + 1) xf_viewport[k] <= 32'd0;
-
-            bp_z_enable     <= 1'b1;
-            bp_z_func       <= 3'd3; // LEQUAL
-            bp_z_update     <= 1'b1;
-            bp_color_update <= 1'b1;
-            bp_cull_mode    <= 2'd0; // NONE
-            sc_raw_x0       <= 10'd0;   sc_raw_y0 <= 10'd0;
-            sc_raw_x1       <= 10'd639; sc_raw_y1 <= 10'd479;
-            sc_ofs_x        <= 10'd0;   sc_ofs_y  <= 10'd0;
-
-            copy_start      <= 1'b0;
-            copy_to_xfb     <= 1'b0;
-            copy_clear      <= 1'b0;
-            copy_src_x      <= 10'd0;
-            copy_src_y      <= 10'd0;
-            copy_w          <= 10'd640;
-            copy_h          <= 10'd480;
-            copy_dst_addr   <= 25'd0;
-            copy_stride     <= 16'd1280;
-            clear_r         <= 8'd0;
-            clear_g         <= 8'd0;
-            clear_b         <= 8'd0;
-            clear_z         <= 24'hFF_FFFF;
-
-            tri_valid       <= 1'b0;
-            tri_out         <= '0;
-            cur_op          <= 8'd0;
-            cp_reg_addr     <= 8'd0;
-            shift_w         <= 32'd0;
-            byte_cnt        <= 3'd0;
-            xf_words_rem    <= 16'd0;
-            xf_cur_addr     <= 16'd0;
-            pending_bp_val  <= 24'd0;
-            pending_token_val <= 16'd0;
-            draw_prim       <= 3'd0;
-            draw_vat        <= 3'd0;
-            draw_vtx_rem    <= 16'd0;
-            draw_vtx_idx    <= 16'd0;
-            tri_slot        <= 2'd0;
-            vtx_bytes_total <= 5'd0;
-            vtx_byte_pos    <= 5'd0;
-            for (k = 0; k < 20; k = k + 1) vtx_buf[k] <= 8'd0;
-            for (k = 0; k < 4; k = k + 1) begin
-                pv_x[k] <= 0; pv_y[k] <= 0; pv_z[k] <= 0;
-                pv_r[k] <= 0; pv_g[k] <= 0; pv_b[k] <= 0;
+            cp_matidx_a    <= 32'h0000_0F00; // pos=0, tex0=60 (GX_IDENTITY)
+            cp_matidx_b    <= 32'd0;
+            vcd_lo         <= 32'd0;
+            vcd_hi         <= 32'd0;
+            vcd_programmed <= 1'b0;
+            for (k = 0; k < 8; k = k + 1) begin
+                vat_a[k] <= 32'd0; vat_b[k] <= 32'd0; vat_c[k] <= 32'd0;
             end
+            for (k = 0; k < 16; k = k + 1) begin
+                array_base[k] <= 32'd0; array_stride[k] <= 32'd0;
+            end
+
+            r_genmode     <= 24'd0;
+            r_scis_tl     <= 24'd0;
+            r_scis_br     <= {2'd0, 10'd639, 2'd0, 10'd479};
+            r_zmode       <= 24'h00_0017;
+            r_blend       <= 24'h00_0008;
+            r_copy_src    <= 24'd0;
+            r_copy_size   <= {4'd0, 10'd479, 10'd639};
+            r_copy_dst    <= 24'd0;
+            r_copy_stride <= 24'd40;
+            r_clear_ar    <= 24'h00_FF00;
+            r_clear_gb    <= 24'h00_0000;
+            r_clear_z     <= 24'hFF_FFFF;
+
+            copy_start   <= 1'b0; copy_to_xfb <= 1'b0; copy_clear <= 1'b0;
+            xf_we        <= 1'b0; xf_addr     <= 16'd0; xf_wdata  <= 32'd0;
+            bp_we        <= 1'b0; bp_reg      <= 8'd0;  bp_val    <= 24'd0;
+            vtx_in_valid <= 1'b0; vtx_in      <= '0;    vtx_out_ready <= 1'b0;
+            mem_rd_req   <= 1'b0; mem_rd_addr <= 25'd0;
+
+            dl_active    <= 1'b0; dl_addr <= 25'd0; dl_rem <= 32'd0; dl_buf <= 32'd0; dl_buf_cnt <= 3'd0;
+            ring_buf     <= 32'd0; ring_buf_cnt <= 3'd0;
+
+            pst <= P_OP; pst_ret <= P_OP;
+            cur_cp_reg <= 8'd0; cur_xf_addr <= 16'd0; cur_xf_words <= 16'd0;
+            indx_arr_id <= 2'd0; indx_mem_addr <= 25'd0; indx_words_rem <= 5'd0;
+            accum32 <= 32'd0; dl_addr_tmp <= 32'd0; bcnt <= 4'd0;
+            pend_copy <= 1'b0; pend_copy_xfb <= 1'b0; pend_copy_clr <= 1'b0; copy_wait_busy <= 1'b0;
+            pend_finish <= 1'b0; pend_token <= 1'b0; pend_token_int <= 1'b0; pend_token_val <= 16'd0;
+
+            prim_type <= 3'd0; prim_vat <= 3'd0; prim_rem <= 16'd0; prim_vidx <= 16'd0;
+            leg_vtx_buf <= 72'd0;
+            attr_id <= 5'd0; attr_mode <= 2'd0; attr_nbytes <= 4'd0; attr_bcnt <= 4'd0;
+            attr_buf <= 96'd0; attr_idx_val <= 16'd0;
+            idx_fetch_addr <= 25'd0; idx_bytes_rem <= 4'd0; idx_bytes_got <= 4'd0; idx_byte_off <= 2'd0;
+            cur_vin <= '0;
+            v_first <= '0; v_prev2 <= '0; v_prev1 <= '0;
+            tri_reg <= '0; tri_vreg <= 1'b0;
+            quad_second_pend <= 1'b0; quad_second_tri <= '0;
         end else begin
-            copy_start <= 1'b0;
+            copy_start    <= 1'b0;
+            xf_we         <= 1'b0;
+            bp_we         <= 1'b0;
+            vtx_in_valid  <= 1'b0;
+            vtx_out_ready <= 1'b0;
 
-            // CP MMIO Writes
-            if (cp_mmio_req && cp_mmio_we) begin
-                if (cp_mmio_off[6:1] == 6'h01)
-                    cp_cr <= cp_mmio_wdata & 16'h003F;
-                else if (cp_mmio_off[6:1] >= 6'h10 && cp_mmio_off[6:1] <= 6'h1F)
-                    cp_fifo_regs[cp_mmio_off[4:1]] <= cp_mmio_wdata;
+            if (tri_vreg && tri_ready)
+                tri_vreg <= 1'b0;
+
+            // Advance DL / Ring byte buffer whenever popped
+            if (strm_pop) begin
+                if (dl_active) begin
+                    dl_buf     <= {dl_buf[23:0], 8'd0};
+                    dl_buf_cnt <= dl_buf_cnt - 3'd1;
+                    if (dl_rem <= 32'd1) begin
+                        dl_active  <= 1'b0;
+                        dl_rem     <= 32'd0;
+                        dl_buf_cnt <= 3'd0;
+                    end else begin
+                        dl_rem <= dl_rem - 32'd1;
+                    end
+                end else if (ring_buf_cnt != 3'd0) begin
+                    ring_buf     <= {ring_buf[23:0], 8'd0};
+                    ring_buf_cnt <= ring_buf_cnt - 3'd1;
+                end
             end
 
-            // PE MMIO Writes (authentic Wii/GC measured PE 0x0A behavior!)
+            // MMIO Writes (CP + PE)
+            if (cp_mmio_req && cp_mmio_we) begin
+                case (cp_mmio_off[7:0])
+                    8'h02: cp_cr           <= cp_mmio_wdata;
+                    8'h20: cp_fifo_base_lo <= cp_mmio_wdata;
+                    8'h22: cp_fifo_base_hi <= cp_mmio_wdata;
+                    8'h24: cp_fifo_end_lo  <= cp_mmio_wdata;
+                    8'h26: cp_fifo_end_hi  <= cp_mmio_wdata;
+                    8'h28: cp_fifo_hiwm_lo <= cp_mmio_wdata;
+                    8'h2A: cp_fifo_hiwm_hi <= cp_mmio_wdata;
+                    8'h2C: cp_fifo_lowm_lo <= cp_mmio_wdata;
+                    8'h2E: cp_fifo_lowm_hi <= cp_mmio_wdata;
+                    8'h30: cp_fifo_dist_lo <= cp_mmio_wdata;
+                    8'h32: cp_fifo_dist_hi <= cp_mmio_wdata;
+                    8'h34: cp_fifo_wptr_lo <= cp_mmio_wdata;
+                    8'h36: cp_fifo_wptr_hi <= cp_mmio_wdata;
+                    8'h38: cp_fifo_rptr_lo <= cp_mmio_wdata;
+                    8'h3A: cp_fifo_rptr_hi <= cp_mmio_wdata;
+                    8'h3C: cp_fifo_bp_lo   <= cp_mmio_wdata;
+                    8'h3E: cp_fifo_bp_hi   <= cp_mmio_wdata;
+                    default: ;
+                endcase
+            end
+
             if (pe_mmio_req && pe_mmio_we) begin
-                case (pe_mmio_off[4:1])
-                    4'h0: pe_zconf  <= pe_mmio_wdata;
-                    4'h1: pe_aconf  <= pe_mmio_wdata;
-                    4'h2: pe_dalpha <= pe_mmio_wdata;
-                    4'h3: pe_amode  <= pe_mmio_wdata;
-                    4'h4: pe_ablend <= pe_mmio_wdata;
-                    4'h5: begin // 0x0A PE_ISR: [0]=TOKEN_EN, [1]=FINISH_EN, [2]=TOKEN_ACK(W1C), [3]=FINISH_ACK(W1C)
-                        pe_token_en  <= pe_mmio_wdata[0];
-                        pe_finish_en <= pe_mmio_wdata[1];
-                        if (pe_mmio_wdata[2]) pe_token_pending  <= 1'b0;
-                        if (pe_mmio_wdata[3]) pe_finish_pending <= 1'b0;
+                case (pe_mmio_off[7:0])
+                    8'h00: pe_zconf  <= pe_mmio_wdata;
+                    8'h02: pe_aconf  <= pe_mmio_wdata;
+                    8'h04: pe_dalpha <= pe_mmio_wdata;
+                    8'h06: pe_amode  <= pe_mmio_wdata;
+                    8'h08: pe_aconf2 <= pe_mmio_wdata;
+                    8'h0A: begin
+                        pe_icr[0] <= pe_mmio_wdata[0];
+                        pe_icr[1] <= pe_mmio_wdata[1];
+                        if (pe_mmio_wdata[2]) pe_icr[2] <= 1'b0;
+                        if (pe_mmio_wdata[3]) pe_icr[3] <= 1'b0;
                     end
                     default: ;
                 endcase
             end
 
-            // GX FIFO Command Parser FSM
-            case (pst)
-                P_OP: begin
-                    if (fifo_valid) begin
-                        cur_op <= fifo_byte;
-                        if (fifo_byte == GXC_NOP || fifo_byte == GXC_INVAL_VTX) begin
-                            pst <= P_OP;
-                        end else if (fifo_byte == GXC_LOAD_CP) begin
-                            pst <= P_LOAD_CP_REG;
-                        end else if (fifo_byte == GXC_LOAD_XF) begin
-                            byte_cnt <= 3'd0;
-                            pst      <= P_LOAD_XF_HDR;
-                        end else if (fifo_byte == GXC_LOAD_BP) begin
-                            byte_cnt <= 3'd0;
-                            pst      <= P_LOAD_BP;
-                        end else if (fifo_byte[7] == 1'b1) begin
-                            draw_prim <= fifo_byte[5:3];
-                            draw_vat  <= fifo_byte[2:0];
-                            byte_cnt  <= 3'd0;
-                            pst       <= P_DRAW_CNT;
+            // Automatic Display List or Ring FIFO Refill interception when parser needs a byte
+            if (parser_wants_byte && dl_active && (dl_buf_cnt == 3'd0) && (dl_rem != 32'd0)) begin
+                mem_rd_req  <= 1'b1;
+                mem_rd_addr <= dl_addr;
+                pst_ret     <= pst;
+                pst         <= P_DL_REFILL;
+            end else if (parser_wants_byte && !dl_active && (ring_buf_cnt == 3'd0) && ring_has_data) begin
+                mem_rd_req  <= 1'b1;
+                mem_rd_addr <= cp_rptr_full;
+                pst_ret     <= pst;
+                pst         <= P_RING_REFILL;
+            end else begin
+                // Main Parser FSM
+                case (pst)
+                    P_DL_REFILL: begin
+                        if (mem_rd_ready) begin
+                            mem_rd_req <= 1'b0;
+                            dl_buf     <= mem_rd_rdata;
+                            dl_buf_cnt <= 3'd4;
+                            dl_addr    <= dl_addr + 25'd4;
+                            pst        <= pst_ret;
                         end
                     end
-                end
 
-                P_LOAD_CP_REG: begin
-                    if (fifo_valid) begin
-                        cp_reg_addr <= fifo_byte;
-                        byte_cnt    <= 3'd0;
-                        pst         <= P_LOAD_CP_VAL;
-                    end
-                end
-
-                P_LOAD_CP_VAL: begin
-                    if (fifo_valid) begin
-                        full_w  = {shift_w[23:0], fifo_byte};
-                        shift_w <= full_w;
-                        if (byte_cnt == 3'd3) begin
-                            if (cp_reg_addr == 8'h50)      vcd_lo <= full_w;
-                            else if (cp_reg_addr == 8'h60) vcd_hi <= full_w;
-                            else if (cp_reg_addr[7:3] == 5'b01110) // 0x70..0x77 VAT_A
-                                vat_a[cp_reg_addr[2:0]] <= full_w;
-                            pst <= P_OP;
-                        end else begin
-                            byte_cnt <= byte_cnt + 3'd1;
+                    P_RING_REFILL: begin
+                        if (mem_rd_ready) begin
+                            mem_rd_req   <= 1'b0;
+                            ring_buf     <= mem_rd_rdata;
+                            ring_buf_cnt <= 3'd4;
+                            next_rptr    = cp_rptr_full + 25'd4;
+                            if (next_rptr > cp_end_full) next_rptr = cp_base_full;
+                            cp_fifo_rptr_lo <= next_rptr[15:0];
+                            cp_fifo_rptr_hi <= {7'd0, next_rptr[24:16]};
+                            pst             <= pst_ret;
                         end
                     end
-                end
 
-                P_LOAD_XF_HDR: begin
-                    if (fifo_valid) begin
-                        full_w  = {shift_w[23:0], fifo_byte};
-                        shift_w <= full_w;
-                        if (byte_cnt == 3'd3) begin
-                            xf_words_rem <= full_w[31:16] + 16'd1;
-                            xf_cur_addr  <= full_w[15:0];
-                            byte_cnt     <= 3'd0;
-                            pst          <= P_LOAD_XF_DATA;
-                        end else begin
-                            byte_cnt <= byte_cnt + 3'd1;
-                        end
-                    end
-                end
-
-                P_LOAD_XF_DATA: begin
-                    if (fifo_valid) begin
-                        full_w  = {shift_w[23:0], fifo_byte};
-                        shift_w <= full_w;
-                        if (byte_cnt == 3'd3) begin
-                            if (xf_cur_addr >= 16'h101A && xf_cur_addr <= 16'h101F)
-                                xf_viewport[3'(xf_cur_addr - 16'h101A)] <= full_w;
-                            xf_cur_addr <= xf_cur_addr + 16'd1;
-                            byte_cnt    <= 3'd0;
-                            if (xf_words_rem <= 16'd1)
+                    P_OP: begin
+                        if (strm_valid && !hold_state_cmd) begin
+                            if (strm_byte == GXC_NOP || strm_byte == GXC_INVAL_VTX) begin
                                 pst <= P_OP;
-                            else
-                                xf_words_rem <= xf_words_rem - 16'd1;
-                        end else begin
-                            byte_cnt <= byte_cnt + 3'd1;
+                            end else if (strm_byte == GXC_LOAD_CP) begin
+                                pst <= P_CP_REG;
+                            end else if (strm_byte == GXC_LOAD_XF) begin
+                                bcnt <= 4'd0; accum32 <= 32'd0;
+                                pst  <= P_XF_HDR;
+                            end else if (strm_byte == GXC_LOAD_INDX_A || strm_byte == GXC_LOAD_INDX_B ||
+                                         strm_byte == GXC_LOAD_INDX_C || strm_byte == GXC_LOAD_INDX_D) begin
+                                indx_arr_id <= strm_byte[4:3]; // 0x20->0(12), 0x28->1(13), 0x30->2(14), 0x38->3(15)
+                                bcnt <= 4'd0; accum32 <= 32'd0;
+                                pst  <= P_INDX_HDR;
+                            end else if (strm_byte == GXC_CALL_DL) begin
+                                bcnt <= 4'd0; accum32 <= 32'd0;
+                                pst  <= P_DL_HDR;
+                            end else if (strm_byte == GXC_LOAD_BP) begin
+                                bcnt <= 4'd0; accum32 <= 32'd0;
+                                pst  <= P_BP_DATA;
+                            end else if (strm_byte[7]) begin
+                                prim_type        <= strm_byte[5:3];
+                                prim_vat         <= strm_byte[2:0];
+                                bcnt             <= 4'd0;
+                                accum32          <= 32'd0;
+                                quad_second_pend <= 1'b0;
+                                pst              <= P_PRIM_CNT;
+                            end
                         end
                     end
-                end
 
-                P_LOAD_BP: begin
-                    if (fifo_valid) begin
-                        full_w  = {shift_w[23:0], fifo_byte};
-                        shift_w <= full_w;
-                        if (byte_cnt == 3'd3) begin
-                            bp_id  = full_w[31:24];
-                            bp_val = full_w[23:0];
-                            pst    <= P_OP;
-                            case (bp_id)
-                                BP_GENMODE:    bp_cull_mode    <= bp_val[15:14];
-                                BP_SCISSOR_TL: begin sc_raw_y0 <= bp_val[9:0]; sc_raw_x0 <= bp_val[21:12]; end
-                                BP_SCISSOR_BR: begin sc_raw_y1 <= bp_val[9:0]; sc_raw_x1 <= bp_val[21:12]; end
-                                8'h59:         begin sc_ofs_x  <= {bp_val[8:0], 1'b0}; sc_ofs_y <= {bp_val[18:10], 1'b0}; end
-                                BP_ZMODE:      begin bp_z_enable <= bp_val[0]; bp_z_func <= bp_val[3:1]; bp_z_update <= bp_val[4]; end
-                                BP_BLEND:      bp_color_update <= bp_val[3];
-                                BP_COPY_SRC:   begin copy_src_x <= bp_val[9:0]; copy_src_y <= bp_val[19:10]; end
-                                BP_COPY_SIZE:  begin copy_w <= bp_val[9:0] + 10'd1; copy_h <= bp_val[19:10] + 10'd1; end
-                                BP_COPY_DST:   copy_dst_addr <= {bp_val[19:0], 5'b00000};
-                                BP_COPY_STRIDE: copy_stride  <= {bp_val[10:0], 5'b00000};
-                                BP_CLEAR_AR:   clear_r       <= bp_val[7:0];
-                                BP_CLEAR_GB:   begin clear_g <= bp_val[15:8]; clear_b <= bp_val[7:0]; end
-                                BP_CLEAR_Z:    clear_z       <= bp_val[23:0];
-                                BP_COPY: begin
-                                    pending_bp_val <= bp_val;
-                                    pst            <= P_WAIT_EFB_COPY;
+                    // ---- LOAD_CP (0x08) ----
+                    P_CP_REG: begin
+                        if (strm_valid) begin
+                            cur_cp_reg <= strm_byte;
+                            bcnt       <= 4'd0;
+                            accum32    <= 32'd0;
+                            pst        <= P_CP_VAL;
+                        end
+                    end
+
+                    P_CP_VAL: begin
+                        if (strm_valid) begin
+                            accum32 <= {accum32[23:0], strm_byte};
+                            if (bcnt == 4'd3) begin
+                                logic [31:0] v32;
+                                v32 = {accum32[23:0], strm_byte};
+                                if (cur_cp_reg == 8'h30)      cp_matidx_a <= v32;
+                                else if (cur_cp_reg == 8'h40) cp_matidx_b <= v32;
+                                else if (cur_cp_reg == 8'h50) begin vcd_lo <= v32; vcd_programmed <= 1'b1; end
+                                else if (cur_cp_reg == 8'h60) begin vcd_hi <= v32; vcd_programmed <= 1'b1; end
+                                else if (cur_cp_reg >= 8'h70 && cur_cp_reg <= 8'h77) begin vat_a[cur_cp_reg[2:0]] <= v32; vcd_programmed <= 1'b1; end
+                                else if (cur_cp_reg >= 8'h80 && cur_cp_reg <= 8'h87) vat_b[cur_cp_reg[2:0]] <= v32;
+                                else if (cur_cp_reg >= 8'h90 && cur_cp_reg <= 8'h97) vat_c[cur_cp_reg[2:0]] <= v32;
+                                else if (cur_cp_reg >= 8'hA0 && cur_cp_reg <= 8'hAF) array_base[cur_cp_reg[3:0]]   <= v32;
+                                else if (cur_cp_reg >= 8'hB0 && cur_cp_reg <= 8'hBF) array_stride[cur_cp_reg[3:0]] <= v32;
+                                pst <= P_OP;
+                            end else begin
+                                bcnt <= bcnt + 4'd1;
+                            end
+                        end
+                    end
+
+                    // ---- LOAD_XF (0x10) ----
+                    P_XF_HDR: begin
+                        if (strm_valid) begin
+                            accum32 <= {accum32[23:0], strm_byte};
+                            if (bcnt == 4'd3) begin
+                                cur_xf_words <= {accum32[23:8]} + 16'd1; // length - 1 in [31:16]
+                                cur_xf_addr  <= {accum32[7:0], strm_byte};
+                                bcnt         <= 4'd0;
+                                accum32      <= 32'd0;
+                                pst          <= P_XF_DATA;
+                            end else begin
+                                bcnt <= bcnt + 4'd1;
+                            end
+                        end
+                    end
+
+                    P_XF_DATA: begin
+                        if (strm_valid) begin
+                            accum32 <= {accum32[23:0], strm_byte};
+                            if (bcnt == 4'd3) begin
+                                xf_we       <= 1'b1;
+                                xf_addr     <= cur_xf_addr;
+                                xf_wdata    <= {accum32[23:0], strm_byte};
+                                cur_xf_addr <= cur_xf_addr + 16'd1;
+                                bcnt        <= 4'd0;
+                                if (cur_xf_words <= 16'd1)
+                                    pst <= P_OP;
+                                else
+                                    cur_xf_words <= cur_xf_words - 16'd1;
+                            end else begin
+                                bcnt <= bcnt + 4'd1;
+                            end
+                        end
+                    end
+
+                    // ---- LOAD_INDX_A..D (0x20..0x38) ----
+                    P_INDX_HDR: begin
+                        if (strm_valid) begin
+                            accum32 <= {accum32[23:0], strm_byte};
+                            if (bcnt == 4'd3) begin
+                                logic [15:0] i_idx;
+                                logic [15:0] i_dst;
+                                i_idx = accum32[23:8];
+                                i_dst = {accum32[7:0], strm_byte};
+                                indx_words_rem <= {1'b0, i_dst[15:12]} + 5'd1;
+                                cur_xf_addr    <= {4'd0, i_dst[11:0]};
+                                indx_mem_addr  <= array_base[{2'b11, indx_arr_id}][24:0] +
+                                                  25'(i_idx * array_stride[{2'b11, indx_arr_id}][15:0]);
+                                mem_rd_req     <= 1'b1;
+                                mem_rd_addr    <= array_base[{2'b11, indx_arr_id}][24:0] +
+                                                  25'(i_idx * array_stride[{2'b11, indx_arr_id}][15:0]);
+                                pst            <= P_INDX_RD;
+                            end else begin
+                                bcnt <= bcnt + 4'd1;
+                            end
+                        end
+                    end
+
+                    P_INDX_RD: begin
+                        if (mem_rd_ready) begin
+                            xf_we       <= 1'b1;
+                            xf_addr     <= cur_xf_addr;
+                            xf_wdata    <= mem_rd_rdata;
+                            cur_xf_addr <= cur_xf_addr + 16'd1;
+                            if (indx_words_rem <= 5'd1) begin
+                                mem_rd_req <= 1'b0;
+                                pst        <= P_OP;
+                            end else begin
+                                indx_words_rem <= indx_words_rem - 5'd1;
+                                indx_mem_addr  <= indx_mem_addr + 25'd4;
+                                mem_rd_addr    <= indx_mem_addr + 25'd4;
+                                mem_rd_req     <= 1'b1;
+                            end
+                        end
+                    end
+
+                    // ---- CALL_DL (0x40) ----
+                    P_DL_HDR: begin
+                        if (strm_valid) begin
+                            accum32 <= {accum32[23:0], strm_byte};
+                            if (bcnt == 4'd3) begin
+                                dl_addr_tmp <= {accum32[23:0], strm_byte};
+                                bcnt        <= 4'd4;
+                                accum32     <= 32'd0;
+                            end else if (bcnt == 4'd7) begin
+                                logic [31:0] dl_sz;
+                                dl_sz = {accum32[23:0], strm_byte};
+                                if (!dl_active && dl_sz != 32'd0) begin
+                                    dl_active  <= 1'b1;
+                                    dl_addr    <= dl_addr_tmp[24:0];
+                                    dl_rem     <= dl_sz;
+                                    dl_buf_cnt <= 3'd0;
                                 end
-                                BP_DRAW_DONE: begin
-                                    pst <= P_WAIT_EFB_DONE;
+                                pst <= P_OP;
+                            end else begin
+                                bcnt <= bcnt + 4'd1;
+                            end
+                        end
+                    end
+
+                    // ---- LOAD_BP (0x61) ----
+                    P_BP_DATA: begin
+                        if (strm_valid) begin
+                            accum32 <= {accum32[23:0], strm_byte};
+                            if (bcnt == 4'd3) begin
+                                bp_id_w  = accum32[23:16];
+                                bp_val_w = {accum32[15:0], strm_byte};
+                                // Broadcast EVERY BP write to XF / TEX / TEV / EFB!
+                                bp_we  <= 1'b1;
+                                bp_reg <= bp_id_w;
+                                bp_val <= bp_val_w;
+
+                                case (bp_id_w)
+                                    BP_GENMODE:     r_genmode     <= bp_val_w;
+                                    BP_SCISSOR_TL:  r_scis_tl     <= bp_val_w;
+                                    BP_SCISSOR_BR:  r_scis_br     <= bp_val_w;
+                                    BP_ZMODE:       r_zmode       <= bp_val_w;
+                                    BP_BLEND:       r_blend       <= bp_val_w;
+                                    BP_COPY_SRC:    r_copy_src    <= bp_val_w;
+                                    BP_COPY_SIZE:   r_copy_size   <= bp_val_w;
+                                    BP_COPY_DST:    r_copy_dst    <= bp_val_w;
+                                    BP_COPY_STRIDE: r_copy_stride <= bp_val_w;
+                                    BP_CLEAR_AR:    r_clear_ar    <= bp_val_w;
+                                    BP_CLEAR_GB:    r_clear_gb    <= bp_val_w;
+                                    BP_CLEAR_Z:     r_clear_z     <= bp_val_w;
+                                    BP_DRAW_DONE: begin
+                                        pend_finish <= 1'b1;
+                                        pst         <= P_WAIT_DRAIN;
+                                    end
+                                    BP_TOKEN: begin
+                                        pend_token     <= 1'b1;
+                                        pend_token_int <= 1'b0;
+                                        pend_token_val <= bp_val_w[15:0];
+                                        pst            <= P_WAIT_DRAIN;
+                                    end
+                                    BP_TOKEN_INT: begin
+                                        pend_token     <= 1'b1;
+                                        pend_token_int <= 1'b1;
+                                        pend_token_val <= bp_val_w[15:0];
+                                        pst            <= P_WAIT_DRAIN;
+                                    end
+                                    BP_COPY: begin
+                                        pend_copy     <= 1'b1;
+                                        pend_copy_xfb <= bp_val_w[14];
+                                        pend_copy_clr <= bp_val_w[11];
+                                        pst           <= P_WAIT_DRAIN;
+                                    end
+                                    default: ;
+                                endcase
+                                if (bp_id_w != BP_DRAW_DONE && bp_id_w != BP_TOKEN &&
+                                    bp_id_w != BP_TOKEN_INT && bp_id_w != BP_COPY)
+                                    pst <= P_OP;
+                            end else begin
+                                bcnt <= bcnt + 4'd1;
+                            end
+                        end
+                    end
+
+                    P_WAIT_DRAIN: begin
+                        if (copy_wait_busy) begin
+                            copy_wait_busy <= 1'b0;
+                        end else if (!xf_busy && !efb_busy && !tri_vreg) begin
+                            if (pend_copy) begin
+                                copy_start     <= 1'b1;
+                                copy_to_xfb    <= pend_copy_xfb;
+                                copy_clear     <= pend_copy_clr;
+                                pend_copy      <= 1'b0;
+                                copy_wait_busy <= 1'b1;
+                            end else begin
+                                if (pend_finish) begin
+                                    pe_icr[3]   <= 1'b1;
+                                    pend_finish <= 1'b0;
                                 end
-                                BP_TOKEN: begin
-                                    pe_token_val <= bp_val[15:0];
+                                if (pend_token) begin
+                                    pe_token       <= pend_token_val;
+                                    if (pend_token_int) pe_icr[2] <= 1'b1;
+                                    pend_token     <= 1'b0;
+                                    pend_token_int <= 1'b0;
                                 end
-                                BP_TOKEN_INT: begin
-                                    pending_token_val <= bp_val[15:0];
-                                    pst               <= P_WAIT_EFB_TOKEN;
+                                pst <= P_OP;
+                            end
+                        end
+                    end
+
+                    // ---- Primitive Header (2B Vertex Count) ----
+                    P_PRIM_CNT: begin
+                        if (strm_valid) begin
+                            accum32 <= {accum32[23:0], strm_byte};
+                            if (bcnt == 4'd1) begin
+                                prim_rem  <= {accum32[7:0], strm_byte};
+                                prim_vidx <= 16'd0;
+                                bcnt      <= 4'd0;
+                                if ({accum32[7:0], strm_byte} == 16'd0) begin
+                                    pst <= P_OP;
+                                end else if (!vcd_programmed) begin
+                                    pst <= P_LEG_VTX;
+                                end else begin
+                                    // Initialize commercial vertex defaults
+                                    cur_vin.pos_x         <= 32'd0;
+                                    cur_vin.pos_y         <= 32'd0;
+                                    cur_vin.pos_z         <= 32'd0;
+                                    cur_vin.nrm_x         <= 32'd0;
+                                    cur_vin.nrm_y         <= 32'd0;
+                                    cur_vin.nrm_z         <= 32'h3F80_0000;
+                                    cur_vin.tex_u         <= 32'd0;
+                                    cur_vin.tex_v         <= 32'd0;
+                                    cur_vin.r             <= 8'hFF;
+                                    cur_vin.g             <= 8'hFF;
+                                    cur_vin.b             <= 8'hFF;
+                                    cur_vin.a             <= 8'hFF;
+                                    cur_vin.pos_mtx       <= cp_matidx_a[5:0];
+                                    cur_vin.tex_mtx       <= cp_matidx_a[11:6];
+                                    cur_vin.is_raw_screen <= 1'b0;
+                                    attr_id               <= 5'd0;
+                                    pst                   <= P_VTX_NEXT_ATTR;
                                 end
-                                default: ;
+                            end else begin
+                                bcnt <= bcnt + 4'd1;
+                            end
+                        end
+                    end
+
+                    // ---- Phase-1 Legacy 9-Byte Direct Screen Vertex ----
+                    P_LEG_VTX: begin
+                        if (strm_valid) begin
+                            leg_vtx_buf <= {leg_vtx_buf[63:0], strm_byte};
+                            if (bcnt == 4'd8) begin
+                                logic [71:0] lv;
+                                lv = {leg_vtx_buf[63:0], strm_byte};
+                                cur_vin.pos_x         <= {{16{lv[71]}}, lv[71:56]};
+                                cur_vin.pos_y         <= {{16{lv[55]}}, lv[55:40]};
+                                cur_vin.pos_z         <= {8'd0, lv[39:24], 8'd0};
+                                cur_vin.r             <= lv[23:16];
+                                cur_vin.g             <= lv[15:8];
+                                cur_vin.b             <= lv[7:0];
+                                cur_vin.a             <= 8'hFF;
+                                cur_vin.tex_u         <= 32'd0;
+                                cur_vin.tex_v         <= 32'd0;
+                                cur_vin.is_raw_screen <= 1'b1;
+                                pst                   <= P_VTX_SEND_XF;
+                            end else begin
+                                bcnt <= bcnt + 4'd1;
+                            end
+                        end
+                    end
+
+                    // ---- Commercial VCD/VAT Vertex Attribute Walker ----
+                    P_VTX_NEXT_ATTR: begin
+                        if (attr_id > 5'd20) begin
+                            pst <= P_VTX_SEND_XF;
+                        end else if (next_amode == 2'd0) begin
+                            attr_id <= attr_id + 5'd1;
+                        end else begin
+                            attr_mode   <= next_amode;
+                            attr_nbytes <= (next_amode == 2'd1) ? next_abytes :
+                                           (next_amode == 2'd2) ? 4'd1 : 4'd2;
+                            attr_bcnt   <= 4'd0;
+                            attr_buf    <= 96'd0;
+                            pst         <= P_VTX_READ_STREAM;
+                        end
+                    end
+
+                    P_VTX_READ_STREAM: begin
+                        if (strm_valid) begin
+                            attr_buf  <= {attr_buf[87:0], strm_byte};
+                            if (attr_bcnt + 4'd1 >= attr_nbytes) begin
+                                logic [95:0] raw_in;
+                                raw_in = {attr_buf[87:0], strm_byte};
+                                if (attr_mode == 2'd1) begin
+                                    // Direct bytes ready -> left-align to bit 95!
+                                    abuf_aligned = raw_in << ((4'd12 - attr_nbytes) * 8);
+                                    case (attr_id)
+                                        5'd0: cur_vin.pos_mtx <= abuf_aligned[93:88];
+                                        5'd1: cur_vin.tex_mtx <= abuf_aligned[93:88];
+                                        5'd9: begin // POS
+                                            if (!xf_vp_loaded && cur_va[3:1] == 3'd3) begin
+                                                // Screen-space direct bypass (when XF Viewport not loaded yet)
+                                                cur_vin.pos_x         <= {{16{abuf_aligned[95]}}, abuf_aligned[95:80]};
+                                                cur_vin.pos_y         <= {{16{abuf_aligned[79]}}, abuf_aligned[79:64]};
+                                                cur_vin.pos_z         <= {8'd0, abuf_aligned[63:48], 8'd0};
+                                                cur_vin.is_raw_screen <= 1'b1;
+                                            end else begin
+                                                cur_vin.pos_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[3:1], cur_va[8:4]);
+                                                cur_vin.pos_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[3:1], cur_va[8:4]);
+                                                cur_vin.pos_z <= cur_va[0] ? unpack_comp(abuf_aligned, 2'd2, cur_va[3:1], cur_va[8:4]) : 32'd0;
+                                            end
+                                        end
+                                        5'd10: begin // NRM (S8 shft=6, S16 shft=14, F32 shft=0)
+                                            n_shft = (cur_va[12:10] == 3'd1) ? 5'd6 : (cur_va[12:10] == 3'd3) ? 5'd14 : 5'd0;
+                                            cur_vin.nrm_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[12:10], n_shft);
+                                            cur_vin.nrm_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[12:10], n_shft);
+                                            cur_vin.nrm_z <= unpack_comp(abuf_aligned, 2'd2, cur_va[12:10], n_shft);
+                                        end
+                                        5'd11: begin // CLR0
+                                            dec_c0 = decode_color_bytes(cur_va[16:14], abuf_aligned[95:64]);
+                                            cur_vin.r <= dec_c0[31:24]; cur_vin.g <= dec_c0[23:16];
+                                            cur_vin.b <= dec_c0[15:8];  cur_vin.a <= dec_c0[7:0];
+                                        end
+                                        5'd13: begin // TEX0
+                                            cur_vin.tex_u <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], cur_va[29:25]);
+                                            cur_vin.tex_v <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], cur_va[29:25]) : 32'd0;
+                                        end
+                                        default: ; // Skip CLR1 / TEX1..7 / T1..T7MIDX cleanly!
+                                    endcase
+                                    attr_id <= attr_id + 5'd1;
+                                    pst     <= P_VTX_NEXT_ATTR;
+                                end else begin
+                                    // INDEX8 or INDEX16 -> fetch from MEM1 array!
+                                    // Skip MEM1 fetch for attributes we don't store (CLR1, TEX1..7)
+                                    if (attr_id == 5'd9 || attr_id == 5'd10 || attr_id == 5'd11 || attr_id == 5'd13) begin
+                                        logic [15:0] v_idx;
+                                        logic [24:0] a_byte_addr;
+                                        v_idx        = (attr_mode == 2'd2) ? {8'd0, raw_in[7:0]} : raw_in[15:0];
+                                        a_byte_addr  = array_base[next_arr_idx][24:0] +
+                                                       25'(v_idx * array_stride[next_arr_idx][15:0]);
+                                        idx_fetch_addr <= {a_byte_addr[24:2], 2'b00};
+                                        idx_byte_off   <= a_byte_addr[1:0];
+                                        idx_bytes_rem  <= next_abytes;
+                                        idx_bytes_got  <= 4'd0;
+                                        attr_nbytes    <= next_abytes;
+                                        attr_buf       <= 96'd0;
+                                        mem_rd_req     <= 1'b1;
+                                        mem_rd_addr    <= {a_byte_addr[24:2], 2'b00};
+                                        pst            <= P_VTX_IDX_FETCH;
+                                    end else begin
+                                        attr_id <= attr_id + 5'd1;
+                                        pst     <= P_VTX_NEXT_ATTR;
+                                    end
+                                end
+                            end else begin
+                                attr_bcnt <= attr_bcnt + 4'd1;
+                            end
+                        end
+                    end
+
+                    // Indexed Vertex Array Byte Fetcher (handles any alignment & 1..12B sizes!)
+                    P_VTX_IDX_FETCH: begin
+                        if (mem_rd_ready) begin
+                            logic [95:0] nb_buf;
+                            logic [3:0]  rem_n;
+                            logic [2:0]  avail_b, take_b;
+                            nb_buf  = attr_buf;
+                            rem_n   = idx_bytes_rem;
+                            avail_b = 3'd4 - {1'b0, idx_byte_off};
+                            take_b  = (rem_n < {1'b0, avail_b}) ? rem_n[2:0] : avail_b;
+                            // Shift selected bytes from big-endian word into attr_buf
+                            shifted_w = mem_rd_rdata << (idx_byte_off * 8);
+                            for (k = 0; k < 4; k = k + 1) begin
+                                if (k < take_b) begin
+                                    nb_buf = {nb_buf[87:0], shifted_w[31:24]};
+                                    shifted_w = {shifted_w[23:0], 8'd0};
+                                end
+                            end
+                            attr_buf <= nb_buf;
+                            if (rem_n <= {1'b0, take_b}) begin
+                                mem_rd_req <= 1'b0;
+                                // Left-align & decode
+                                abuf_aligned = nb_buf << ((4'd12 - attr_nbytes) * 8);
+                                case (attr_id)
+                                    5'd9: begin
+                                        cur_vin.pos_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[3:1], cur_va[8:4]);
+                                        cur_vin.pos_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[3:1], cur_va[8:4]);
+                                        cur_vin.pos_z <= cur_va[0] ? unpack_comp(abuf_aligned, 2'd2, cur_va[3:1], cur_va[8:4]) : 32'd0;
+                                    end
+                                    5'd10: begin
+                                        n_shft = (cur_va[12:10] == 3'd1) ? 5'd6 : (cur_va[12:10] == 3'd3) ? 5'd14 : 5'd0;
+                                        cur_vin.nrm_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[12:10], n_shft);
+                                        cur_vin.nrm_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[12:10], n_shft);
+                                        cur_vin.nrm_z <= unpack_comp(abuf_aligned, 2'd2, cur_va[12:10], n_shft);
+                                    end
+                                    5'd11: begin
+                                        dec_c0 = decode_color_bytes(cur_va[16:14], abuf_aligned[95:64]);
+                                        cur_vin.r <= dec_c0[31:24]; cur_vin.g <= dec_c0[23:16];
+                                        cur_vin.b <= dec_c0[15:8];  cur_vin.a <= dec_c0[7:0];
+                                    end
+                                    5'd13: begin
+                                        cur_vin.tex_u <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], cur_va[29:25]);
+                                        cur_vin.tex_v <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], cur_va[29:25]) : 32'd0;
+                                    end
+                                    default: ;
+                                endcase
+                                attr_id <= attr_id + 5'd1;
+                                pst     <= P_VTX_NEXT_ATTR;
+                            end else begin
+                                idx_bytes_rem  <= rem_n - {1'b0, take_b};
+                                idx_byte_off   <= 2'd0;
+                                idx_fetch_addr <= idx_fetch_addr + 25'd4;
+                                mem_rd_addr    <= idx_fetch_addr + 25'd4;
+                                mem_rd_req     <= 1'b1;
+                            end
+                        end
+                    end
+
+                    // ---- Send Vertex to XF ----
+                    P_VTX_SEND_XF: begin
+                        if (vtx_in_ready) begin
+                            vtx_in       <= cur_vin;
+                            vtx_in_valid <= 1'b1;
+                            pst          <= P_VTX_WAIT_XF;
+                        end
+                    end
+
+                    // ---- Receive Transformed Vertex & Assemble Primitives ----
+                    P_VTX_WAIT_XF: begin
+                        if (vtx_out_valid && !tri_vreg) begin
+                            vtx_out_ready <= 1'b1;
+                            case (prim_type)
+                                GX_PRIM_TRIS: begin
+                                    if (prim_vidx % 3 == 0)      v_prev2 <= vtx_out;
+                                    else if (prim_vidx % 3 == 1) v_prev1 <= vtx_out;
+                                    else begin
+                                        tri_reg  <= make_tri(v_prev2, v_prev1, vtx_out);
+                                        tri_vreg <= 1'b1;
+                                    end
+                                end
+                                GX_PRIM_TRISTRIP: begin
+                                    if (prim_vidx == 16'd0)      v_prev2 <= vtx_out;
+                                    else if (prim_vidx == 16'd1) v_prev1 <= vtx_out;
+                                    else begin
+                                        if (prim_vidx[0] == 1'b0)
+                                            tri_reg <= make_tri(v_prev2, v_prev1, vtx_out);
+                                        else
+                                            tri_reg <= make_tri(v_prev1, v_prev2, vtx_out);
+                                        tri_vreg <= 1'b1;
+                                        v_prev2  <= v_prev1;
+                                        v_prev1  <= vtx_out;
+                                    end
+                                end
+                                GX_PRIM_TRIFAN: begin
+                                    if (prim_vidx == 16'd0)      v_first <= vtx_out;
+                                    else if (prim_vidx == 16'd1) v_prev1 <= vtx_out;
+                                    else begin
+                                        tri_reg  <= make_tri(v_first, v_prev1, vtx_out);
+                                        tri_vreg <= 1'b1;
+                                        v_prev1  <= vtx_out;
+                                    end
+                                end
+                                GX_PRIM_QUADS, GX_PRIM_QUADS2: begin
+                                    case (prim_vidx[1:0])
+                                        2'd0: v_first <= vtx_out;
+                                        2'd1: v_prev2 <= vtx_out;
+                                        2'd2: v_prev1 <= vtx_out;
+                                        2'd3: begin
+                                            tri_reg          <= make_tri(v_first, v_prev2, v_prev1);
+                                            tri_vreg         <= 1'b1;
+                                            quad_second_tri  <= make_tri(v_first, v_prev1, vtx_out);
+                                            quad_second_pend <= 1'b1;
+                                        end
+                                    endcase
+                                end
+                                default: ; // LINES / POINTS consumed cleanly
                             endcase
-                        end else begin
-                            byte_cnt <= byte_cnt + 3'd1;
+                            pst <= P_TRI_EMIT;
                         end
                     end
-                end
 
-                P_WAIT_EFB_COPY: begin
-                    if (!efb_busy) begin
-                        copy_start  <= 1'b1;
-                        copy_to_xfb <= pending_bp_val[14];
-                        copy_clear  <= pending_bp_val[11];
-                        pst         <= P_OP;
-                    end
-                end
-
-                P_WAIT_EFB_DONE: begin
-                    if (!efb_busy && !copy_start && !tri_valid) begin
-                        pe_finish_pending <= 1'b1;
-                        pst               <= P_OP;
-                    end
-                end
-
-                P_WAIT_EFB_TOKEN: begin
-                    if (!efb_busy && !copy_start && !tri_valid) begin
-                        pe_token_val     <= pending_token_val;
-                        pe_token_pending <= 1'b1;
-                        pst              <= P_OP;
-                    end
-                end
-
-                // -------------------------------------------------------------
-                // DRAW COMMANDS (0x80..0xBF)
-                // -------------------------------------------------------------
-                P_DRAW_CNT: begin
-                    if (fifo_valid) begin
-                        shift_w <= {shift_w[23:0], fifo_byte};
-                        if (byte_cnt == 3'd1) begin
-                            draw_vtx_rem    <= {shift_w[7:0], fifo_byte};
-                            draw_vtx_idx    <= 16'd0;
-                            tri_slot        <= 2'd0;
-            tri_slot        <= 2'd0;
-                            vtx_byte_pos    <= 5'd0;
-                            vtx_bytes_total <= pos_bytes + clr_bytes;
-                            if ({shift_w[7:0], fifo_byte} == 16'd0)
+                    P_TRI_EMIT: begin
+                        if (!tri_vreg) begin
+                            if (quad_second_pend) begin
+                                tri_reg          <= quad_second_tri;
+                                tri_vreg         <= 1'b1;
+                                quad_second_pend <= 1'b0;
+                            end else if (prim_rem <= 16'd1) begin
                                 pst <= P_OP;
-                            else
-                                pst <= P_DRAW_VTX;
-                        end else begin
-                            byte_cnt <= byte_cnt + 3'd1;
+                            end else begin
+                                prim_rem  <= prim_rem - 16'd1;
+                                prim_vidx <= prim_vidx + 16'd1;
+                                bcnt      <= 4'd0;
+                                if (!vcd_programmed) begin
+                                    pst <= P_LEG_VTX;
+                                end else begin
+                                    cur_vin.pos_x         <= 32'd0;
+                                    cur_vin.pos_y         <= 32'd0;
+                                    cur_vin.pos_z         <= 32'd0;
+                                    cur_vin.nrm_x         <= 32'd0;
+                                    cur_vin.nrm_y         <= 32'd0;
+                                    cur_vin.nrm_z         <= 32'h3F80_0000;
+                                    cur_vin.tex_u         <= 32'd0;
+                                    cur_vin.tex_v         <= 32'd0;
+                                    cur_vin.r             <= 8'hFF;
+                                    cur_vin.g             <= 8'hFF;
+                                    cur_vin.b             <= 8'hFF;
+                                    cur_vin.a             <= 8'hFF;
+                                    cur_vin.pos_mtx       <= cp_matidx_a[5:0];
+                                    cur_vin.tex_mtx       <= cp_matidx_a[11:6];
+                                    cur_vin.is_raw_screen <= 1'b0;
+                                    attr_id               <= 5'd0;
+                                    pst                   <= P_VTX_NEXT_ATTR;
+                                end
+                            end
                         end
                     end
-                end
 
-                P_DRAW_VTX: begin
-                    if (fifo_valid) begin
-                        vtx_buf[vtx_byte_pos] <= fifo_byte;
-                        if (vtx_byte_pos + 5'd1 >= vtx_bytes_total) begin
-                            // Vertex complete! Wait 1 cycle or unpack via next-cycle register:
-                            // Actually vtx_buf[last] is written this cycle, so let's capture on state transition!
-                            // Wait: to keep combinational unpack 100% glitch-free, let's capture in a dedicated unpack step!
-                            vtx_byte_pos <= 5'd0;
-                            pst          <= P_EMIT_TRI;
-                        end else begin
-                            vtx_byte_pos <= vtx_byte_pos + 5'd1;
-                        end
-                    end
-                end
-
-                P_EMIT_TRI: begin
-                    // All bytes of current vertex are now settled in vtx_buf[0..total-1]!
-                    if (!tri_valid) begin
-                        // Push decoded vertex into primitive assembly slots
-                        case (draw_prim)
-                            GX_PRIM_TRIS: begin
-                                pv_x[tri_slot] <= dec_x;
-                                pv_y[tri_slot] <= dec_y;
-                                pv_z[tri_slot] <= dec_z;
-                                pv_r[tri_slot] <= dec_r;
-                                pv_g[tri_slot] <= dec_g;
-                                pv_b[tri_slot] <= dec_b;
-                                if (tri_slot == 2'd2) begin
-                                    tri_slot   <= 2'd0;
-                                    tri_out.x0 <= pv_x[0]; tri_out.y0 <= pv_y[0]; tri_out.z0 <= pv_z[0];
-                                    tri_out.r0 <= pv_r[0]; tri_out.g0 <= pv_g[0]; tri_out.b0 <= pv_b[0];
-                                    tri_out.x1 <= pv_x[1]; tri_out.y1 <= pv_y[1]; tri_out.z1 <= pv_z[1];
-                                    tri_out.r1 <= pv_r[1]; tri_out.g1 <= pv_g[1]; tri_out.b1 <= pv_b[1];
-                                    tri_out.x2 <= dec_x;   tri_out.y2 <= dec_y;   tri_out.z2 <= dec_z;
-                                    tri_out.r2 <= dec_r;   tri_out.g2 <= dec_g;   tri_out.b2 <= dec_b;
-                                    tri_valid  <= 1'b1;
-                                end else begin
-                                    tri_slot     <= tri_slot + 2'd1;
-                                    draw_vtx_idx <= draw_vtx_idx + 16'd1;
-                                    draw_vtx_rem <= draw_vtx_rem - 16'd1;
-                                    pst          <= (draw_vtx_rem <= 16'd1) ? P_OP : P_DRAW_VTX;
-                                end
-                            end
-
-                            GX_PRIM_QUADS, GX_PRIM_QUADS2: begin
-                                pv_x[draw_vtx_idx[1:0]] <= dec_x;
-                                pv_y[draw_vtx_idx[1:0]] <= dec_y;
-                                pv_z[draw_vtx_idx[1:0]] <= dec_z;
-                                pv_r[draw_vtx_idx[1:0]] <= dec_r;
-                                pv_g[draw_vtx_idx[1:0]] <= dec_g;
-                                pv_b[draw_vtx_idx[1:0]] <= dec_b;
-                                if (draw_vtx_idx[1:0] == 2'd3) begin
-                                    // Emit Tri 1: (v0, v1, v2)
-                                    tri_out.x0 <= pv_x[0]; tri_out.y0 <= pv_y[0]; tri_out.z0 <= pv_z[0];
-                                    tri_out.r0 <= pv_r[0]; tri_out.g0 <= pv_g[0]; tri_out.b0 <= pv_b[0];
-                                    tri_out.x1 <= pv_x[1]; tri_out.y1 <= pv_y[1]; tri_out.z1 <= pv_z[1];
-                                    tri_out.r1 <= pv_r[1]; tri_out.g1 <= pv_g[1]; tri_out.b1 <= pv_b[1];
-                                    tri_out.x2 <= pv_x[2]; tri_out.y2 <= pv_y[2]; tri_out.z2 <= pv_z[2];
-                                    tri_out.r2 <= pv_r[2]; tri_out.g2 <= pv_g[2]; tri_out.b2 <= pv_b[2];
-                                    tri_valid  <= 1'b1;
-                                    pst        <= P_EMIT_QUAD2;
-                                end else begin
-                                    draw_vtx_idx <= draw_vtx_idx + 16'd1;
-                                    draw_vtx_rem <= draw_vtx_rem - 16'd1;
-                                    pst          <= (draw_vtx_rem <= 16'd1) ? P_OP : P_DRAW_VTX;
-                                end
-                            end
-
-                            GX_PRIM_TRISTRIP: begin
-                                if (draw_vtx_idx == 16'd0) begin
-                                    pv_x[0] <= dec_x; pv_y[0] <= dec_y; pv_z[0] <= dec_z;
-                                    pv_r[0] <= dec_r; pv_g[0] <= dec_g; pv_b[0] <= dec_b;
-                                    draw_vtx_idx <= 16'd1;
-                                    draw_vtx_rem <= draw_vtx_rem - 16'd1;
-                                    pst          <= (draw_vtx_rem <= 16'd1) ? P_OP : P_DRAW_VTX;
-                                end else if (draw_vtx_idx == 16'd1) begin
-                                    pv_x[1] <= dec_x; pv_y[1] <= dec_y; pv_z[1] <= dec_z;
-                                    pv_r[1] <= dec_r; pv_g[1] <= dec_g; pv_b[1] <= dec_b;
-                                    draw_vtx_idx <= 16'd2;
-                                    draw_vtx_rem <= draw_vtx_rem - 16'd1;
-                                    pst          <= (draw_vtx_rem <= 16'd1) ? P_OP : P_DRAW_VTX;
-                                end else begin
-                                    tri_out.x0 <= pv_x[0]; tri_out.y0 <= pv_y[0]; tri_out.z0 <= pv_z[0];
-                                    tri_out.r0 <= pv_r[0]; tri_out.g0 <= pv_g[0]; tri_out.b0 <= pv_b[0];
-                                    tri_out.x1 <= pv_x[1]; tri_out.y1 <= pv_y[1]; tri_out.z1 <= pv_z[1];
-                                    tri_out.r1 <= pv_r[1]; tri_out.g1 <= pv_g[1]; tri_out.b1 <= pv_b[1];
-                                    tri_out.x2 <= dec_x;   tri_out.y2 <= dec_y;   tri_out.z2 <= dec_z;
-                                    tri_out.r2 <= dec_r;   tri_out.g2 <= dec_g;   tri_out.b2 <= dec_b;
-                                    tri_valid  <= 1'b1;
-                                    pv_x[0] <= pv_x[1]; pv_y[0] <= pv_y[1]; pv_z[0] <= pv_z[1];
-                                    pv_r[0] <= pv_r[1]; pv_g[0] <= pv_g[1]; pv_b[0] <= pv_b[1];
-                                    pv_x[1] <= dec_x;   pv_y[1] <= dec_y;   pv_z[1] <= dec_z;
-                                    pv_r[1] <= dec_r;   pv_g[1] <= dec_g;   pv_b[1] <= dec_b;
-                                end
-                            end
-
-                            GX_PRIM_TRIFAN: begin
-                                if (draw_vtx_idx == 16'd0) begin
-                                    pv_x[0] <= dec_x; pv_y[0] <= dec_y; pv_z[0] <= dec_z;
-                                    pv_r[0] <= dec_r; pv_g[0] <= dec_g; pv_b[0] <= dec_b;
-                                    draw_vtx_idx <= 16'd1;
-                                    draw_vtx_rem <= draw_vtx_rem - 16'd1;
-                                    pst          <= (draw_vtx_rem <= 16'd1) ? P_OP : P_DRAW_VTX;
-                                end else if (draw_vtx_idx == 16'd1) begin
-                                    pv_x[1] <= dec_x; pv_y[1] <= dec_y; pv_z[1] <= dec_z;
-                                    pv_r[1] <= dec_r; pv_g[1] <= dec_g; pv_b[1] <= dec_b;
-                                    draw_vtx_idx <= 16'd2;
-                                    draw_vtx_rem <= draw_vtx_rem - 16'd1;
-                                    pst          <= (draw_vtx_rem <= 16'd1) ? P_OP : P_DRAW_VTX;
-                                end else begin
-                                    tri_out.x0 <= pv_x[0]; tri_out.y0 <= pv_y[0]; tri_out.z0 <= pv_z[0];
-                                    tri_out.r0 <= pv_r[0]; tri_out.g0 <= pv_g[0]; tri_out.b0 <= pv_b[0];
-                                    tri_out.x1 <= pv_x[1]; tri_out.y1 <= pv_y[1]; tri_out.z1 <= pv_z[1];
-                                    tri_out.r1 <= pv_r[1]; tri_out.g1 <= pv_g[1]; tri_out.b1 <= pv_b[1];
-                                    tri_out.x2 <= dec_x;   tri_out.y2 <= dec_y;   tri_out.z2 <= dec_z;
-                                    tri_out.r2 <= dec_r;   tri_out.g2 <= dec_g;   tri_out.b2 <= dec_b;
-                                    tri_valid  <= 1'b1;
-                                    pv_x[1] <= dec_x; pv_y[1] <= dec_y; pv_z[1] <= dec_z;
-                                    pv_r[1] <= dec_r; pv_g[1] <= dec_g; pv_b[1] <= dec_b;
-                                end
-                            end
-
-                            default: begin
-                                draw_vtx_idx <= draw_vtx_idx + 16'd1;
-                                draw_vtx_rem <= draw_vtx_rem - 16'd1;
-                                pst          <= (draw_vtx_rem <= 16'd1) ? P_OP : P_DRAW_VTX;
-                            end
-                        endcase
-                    end else if (tri_ready) begin
-                        tri_valid    <= 1'b0;
-                        draw_vtx_idx <= draw_vtx_idx + 16'd1;
-                        draw_vtx_rem <= draw_vtx_rem - 16'd1;
-                        pst          <= (draw_vtx_rem <= 16'd1) ? P_OP : P_DRAW_VTX;
-                    end
-                end
-
-                P_EMIT_QUAD2: begin
-                    // Wait for Tri 1 acceptance, then emit Tri 2: (v0, v2, v3)
-                    if (tri_valid && tri_ready) begin
-                        tri_out.x0 <= pv_x[0]; tri_out.y0 <= pv_y[0]; tri_out.z0 <= pv_z[0];
-                        tri_out.r0 <= pv_r[0]; tri_out.g0 <= pv_g[0]; tri_out.b0 <= pv_b[0];
-                        tri_out.x1 <= pv_x[2]; tri_out.y1 <= pv_y[2]; tri_out.z1 <= pv_z[2];
-                        tri_out.r1 <= pv_r[2]; tri_out.g1 <= pv_g[2]; tri_out.b1 <= pv_b[2];
-                        tri_out.x2 <= pv_x[3]; tri_out.y2 <= pv_y[3]; tri_out.z2 <= pv_z[3];
-                        tri_out.r2 <= pv_r[3]; tri_out.g2 <= pv_g[3]; tri_out.b2 <= pv_b[3];
-                        tri_valid  <= 1'b1;
-                        pst        <= P_EMIT_TRI;
-                    end
-                end
-
-                default: pst <= P_OP;
-            endcase
-        end
-    end
-
-    // CP MMIO Read Mux
-    always_comb begin
-        case (cp_mmio_off[6:1])
-            6'h00: cp_mmio_rdata = cp_status_val;
-            6'h01: cp_mmio_rdata = cp_cr;
-            default: begin
-                if (cp_mmio_off[6:1] >= 6'h10 && cp_mmio_off[6:1] <= 6'h1F)
-                    cp_mmio_rdata = cp_fifo_regs[cp_mmio_off[4:1]];
-                else
-                    cp_mmio_rdata = 16'd0;
+                    default: pst <= P_OP;
+                endcase
             end
-        endcase
-    end
-
-    // PE MMIO Read Mux (authentic: 0x0A returns only enables [1:0], status bits read 0!)
-    always_comb begin
-        case (pe_mmio_off[4:1])
-            4'h0: pe_mmio_rdata = pe_zconf;
-            4'h1: pe_mmio_rdata = pe_aconf;
-            4'h2: pe_mmio_rdata = pe_dalpha;
-            4'h3: pe_mmio_rdata = pe_amode;
-            4'h4: pe_mmio_rdata = pe_ablend;
-            4'h5: pe_mmio_rdata = {14'd0, pe_finish_en, pe_token_en};
-            4'h7: pe_mmio_rdata = pe_token_val; // 0x0E PE_TOKEN
-            default: pe_mmio_rdata = 16'd0;
-        endcase
+        end
     end
 
 endmodule

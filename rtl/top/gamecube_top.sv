@@ -177,6 +177,7 @@ module gamecube_top
     // CPU Address Decoder: MEM1 (0x00/0x80/0xC0) vs Flipper MMIO (0x0C/0xCC)
     // -------------------------------------------------------------------------
     wire is_mmio_space = (cpu_bus_addr[31:16] == 16'hCC00) || (cpu_bus_addr[31:16] == 16'h0C00);
+    wire is_efb_space  = (cpu_bus_addr[31:24] == 8'hC8)    || (cpu_bus_addr[31:24] == 8'h08);
     wire [15:0] mmio_addr16 = cpu_bus_addr[15:0];
 
     // 16-bit vs 32-bit MMIO Bridge FSM (cleanly splits 32-bit CPU accesses to 16-bit Flipper blocks)
@@ -304,7 +305,9 @@ module gamecube_top
     // -------------------------------------------------------------------------
     // Flipper MI + 64-bit AXI4 MEM1 Controller
     // -------------------------------------------------------------------------
-    wire        l2_cpu_req = cpu_bus_req && !is_mmio_space;
+    wire        l2_cpu_req = cpu_bus_req && !is_mmio_space && !is_efb_space;
+    logic       cpu_efb_ready;
+    logic [31:0] cpu_efb_rdata;
     logic       l2_cpu_ready;
     logic [31:0] l2_cpu_rdata;
 
@@ -328,9 +331,40 @@ module gamecube_top
     logic [2:0]  gx_rd_size;
     logic [24:0] gx_rd_addr;
     logic [31:0] gx_rd_rdata;
-    assign gx_rd_req  = 1'b0;
     assign gx_rd_size = 3'd4;
-    assign gx_rd_addr = 25'd0;
+
+    // 2-Way MEM1 Read Arbiter for GX (TEX priority > CP DisplayList/Index)
+    logic        tex_dma_req, tex_dma_ready;
+    logic [24:0] tex_dma_addr;
+    logic [31:0] tex_dma_rdata;
+    logic        cp_rd_req, cp_rd_ready;
+    logic [24:0] cp_rd_addr;
+    logic [31:0] cp_rd_rdata;
+    logic [1:0]  gx_rd_owner; // 0=idle, 1=tex, 2=cp
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            gx_rd_owner <= 2'd0;
+        end else begin
+            if (gx_rd_owner == 2'd0) begin
+                if (tex_dma_req)     gx_rd_owner <= 2'd1;
+                else if (cp_rd_req)  gx_rd_owner <= 2'd2;
+            end else if (gx_rd_ready) begin
+                gx_rd_owner <= 2'd0;
+            end
+        end
+    end
+
+    assign gx_rd_req     = (gx_rd_owner == 2'd1) ? tex_dma_req :
+                           (gx_rd_owner == 2'd2) ? cp_rd_req   :
+                           (tex_dma_req | cp_rd_req);
+    assign gx_rd_addr    = (gx_rd_owner == 2'd1) ? tex_dma_addr :
+                           (gx_rd_owner == 2'd2) ? cp_rd_addr   :
+                           (tex_dma_req ? tex_dma_addr : cp_rd_addr);
+    assign tex_dma_ready = (gx_rd_owner == 2'd1) && gx_rd_ready;
+    assign cp_rd_ready   = (gx_rd_owner == 2'd2) && gx_rd_ready;
+    assign tex_dma_rdata = gx_rd_rdata;
+    assign cp_rd_rdata   = gx_rd_rdata;
 
     logic        sys_dma_req, sys_dma_we, sys_dma_ready;
     logic [24:0] sys_dma_addr;
@@ -340,8 +374,10 @@ module gamecube_top
     assign sys_dma_addr  = 25'd0;
     assign sys_dma_wdata = 32'd0;
 
-    assign cpu_bus_ready = is_mmio_space ? mmio_done_r  : l2_cpu_ready;
-    assign cpu_bus_rdata = is_mmio_space ? mmio_rdata_r : l2_cpu_rdata;
+    assign cpu_bus_ready = is_mmio_space ? mmio_done_r  :
+                           is_efb_space  ? cpu_efb_ready : l2_cpu_ready;
+    assign cpu_bus_rdata = is_mmio_space ? mmio_rdata_r :
+                           is_efb_space  ? cpu_efb_rdata : l2_cpu_rdata;
 
     // 8-URAM288 (256 KB) Write-Through Gekko L2 Cache (56 EFB + 8 L2 = 64/64 KV260 URAM288!)
     gekko_l2_cache u_l2_cache (
@@ -565,8 +601,21 @@ module gamecube_top
     );
 
     // -------------------------------------------------------------------------
-    // Flipper GX Command Processor + PE + 56-URAM288 On-Chip EFB
+    // Flipper GX 3D Pipeline: CP/VCD/DL -> XF (T&L) -> TEX + 16-Stage TEV -> PE/56-URAM EFB
     // -------------------------------------------------------------------------
+    logic        xf_we;
+    logic [15:0] xf_addr;
+    logic [31:0] xf_wdata;
+    logic        vtx_in_valid, vtx_in_ready;
+    gx_vtx_in_t  vtx_in_pkt;
+    logic        vtx_out_valid, vtx_out_ready;
+    gx_vtx_out_t vtx_out_pkt;
+    logic        xf_busy, xf_vp_loaded;
+
+    logic        bp_we;
+    logic [7:0]  bp_reg;
+    logic [23:0] bp_val;
+
     logic        tri_valid, tri_ready;
     gx_tri_t     tri_pkt;
     logic        bp_z_enable, bp_z_update, bp_color_update;
@@ -579,6 +628,17 @@ module gamecube_top
     logic [15:0] copy_stride;
     logic [7:0]  clear_r, clear_g, clear_b;
     logic [23:0] clear_z;
+
+    logic        tev_pix_valid, tev_out_valid, tev_out_alpha_pass;
+    logic [7:0]  tev_ras_r, tev_ras_g, tev_ras_b, tev_ras_a;
+    logic signed [15:0] tev_u_texel, tev_v_texel;
+    logic [7:0]  tev_out_r, tev_out_g, tev_out_b, tev_out_a;
+
+    logic        tex_req_valid, tex_resp_valid, tex_busy;
+    logic [2:0]  tex_req_map;
+    logic signed [15:0] tex_req_u, tex_req_v;
+    logic [7:0]  tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a;
+    logic [10:0] map0_width, map0_height;
 
     flipper_gx_cp u_gx_cp (
         .clk             (clk),
@@ -596,6 +656,24 @@ module gamecube_top
         .fifo_valid      (wgp_cp_valid),
         .fifo_byte       (wgp_cp_byte),
         .fifo_ready      (wgp_cp_ready),
+        .mem_rd_req      (cp_rd_req),
+        .mem_rd_addr     (cp_rd_addr),
+        .mem_rd_ready    (cp_rd_ready),
+        .mem_rd_rdata    (cp_rd_rdata),
+        .xf_we           (xf_we),
+        .xf_addr         (xf_addr),
+        .xf_wdata        (xf_wdata),
+        .vtx_in_valid    (vtx_in_valid),
+        .vtx_in_ready    (vtx_in_ready),
+        .vtx_in          (vtx_in_pkt),
+        .vtx_out_valid   (vtx_out_valid),
+        .vtx_out_ready   (vtx_out_ready),
+        .vtx_out         (vtx_out_pkt),
+        .xf_busy         (xf_busy),
+        .xf_vp_loaded    (xf_vp_loaded),
+        .bp_we           (bp_we),
+        .bp_reg          (bp_reg),
+        .bp_val          (bp_val),
         .tri_valid       (tri_valid),
         .tri_ready       (tri_ready),
         .tri_out         (tri_pkt),
@@ -627,40 +705,137 @@ module gamecube_top
         .pe_finish_irq   (irq_pe_finish)
     );
 
+    flipper_gx_xf u_gx_xf (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .xf_we         (xf_we),
+        .xf_addr       (xf_addr),
+        .xf_wdata      (xf_wdata),
+        .bp_we         (bp_we),
+        .bp_reg        (bp_reg),
+        .bp_val        (bp_val),
+        .map0_width    (map0_width),
+        .map0_height   (map0_height),
+        .vtx_in_valid  (vtx_in_valid),
+        .vtx_in_ready  (vtx_in_ready),
+        .vtx_in        (vtx_in_pkt),
+        .vtx_out_valid (vtx_out_valid),
+        .vtx_out_ready (vtx_out_ready),
+        .vtx_out       (vtx_out_pkt),
+        .xf_busy          (xf_busy),
+        .xf_vp_loaded_out (xf_vp_loaded)
+    );
+
+    flipper_gx_tex u_gx_tex (
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .bp_we       (bp_we),
+        .bp_reg      (bp_reg),
+        .bp_val      (bp_val),
+        .req_valid   (tex_req_valid),
+        .req_map     (tex_req_map),
+        .req_u       (tex_req_u),
+        .req_v       (tex_req_v),
+        .resp_valid  (tex_resp_valid),
+        .resp_r      (tex_resp_r),
+        .resp_g      (tex_resp_g),
+        .resp_b      (tex_resp_b),
+        .resp_a      (tex_resp_a),
+        .tex_busy    (tex_busy),
+        .map0_width  (map0_width),
+        .map0_height (map0_height),
+        .dma_req     (tex_dma_req),
+        .dma_addr    (tex_dma_addr),
+        .dma_ready   (tex_dma_ready),
+        .dma_rdata   (tex_dma_rdata)
+    );
+
+    flipper_gx_tev u_gx_tev (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .bp_we          (bp_we),
+        .bp_reg         (bp_reg),
+        .bp_val         (bp_val),
+        .pix_valid      (tev_pix_valid),
+        .ras_r          (tev_ras_r),
+        .ras_g          (tev_ras_g),
+        .ras_b          (tev_ras_b),
+        .ras_a          (tev_ras_a),
+        .pix_u_texel    (tev_u_texel),
+        .pix_v_texel    (tev_v_texel),
+        .out_valid      (tev_out_valid),
+        .out_alpha_pass (tev_out_alpha_pass),
+        .out_r          (tev_out_r),
+        .out_g          (tev_out_g),
+        .out_b          (tev_out_b),
+        .out_a          (tev_out_a),
+        .tex_req_valid  (tex_req_valid),
+        .tex_req_map    (tex_req_map),
+        .tex_req_u      (tex_req_u),
+        .tex_req_v      (tex_req_v),
+        .tex_resp_valid (tex_resp_valid),
+        .tex_resp_r     (tex_resp_r),
+        .tex_resp_g     (tex_resp_g),
+        .tex_resp_b     (tex_resp_b),
+        .tex_resp_a     (tex_resp_a)
+    );
+
     flipper_gx_efb u_gx_efb (
-        .clk             (clk),
-        .rst_n           (rst_n),
-        .tri_valid       (tri_valid),
-        .tri_ready       (tri_ready),
-        .tri_in          (tri_pkt),
-        .bp_z_enable     (bp_z_enable),
-        .bp_z_func       (bp_z_func),
-        .bp_z_update     (bp_z_update),
-        .bp_color_update (bp_color_update),
-        .bp_cull_mode    (bp_cull_mode),
-        .bp_scissor_x0   (bp_scissor_x0),
-        .bp_scissor_y0   (bp_scissor_y0),
-        .bp_scissor_x1   (bp_scissor_x1),
-        .bp_scissor_y1   (bp_scissor_y1),
-        .copy_start      (copy_start),
-        .copy_to_xfb     (copy_to_xfb),
-        .copy_clear      (copy_clear),
-        .copy_src_x      (copy_src_x),
-        .copy_src_y      (copy_src_y),
-        .copy_w          (copy_w),
-        .copy_h          (copy_h),
-        .copy_dst_addr   (copy_dst_addr),
-        .copy_stride     (copy_stride),
-        .clear_r         (clear_r),
-        .clear_g         (clear_g),
-        .clear_b         (clear_b),
-        .clear_z         (clear_z),
-        .efb_busy        (efb_busy),
-        .dma_req         (gx_dma_req),
-        .dma_we          (gx_dma_we),
-        .dma_addr        (gx_dma_addr),
-        .dma_wdata       (gx_dma_wdata),
-        .dma_ready       (gx_dma_ready)
+        .clk                (clk),
+        .rst_n              (rst_n),
+        .bp_we              (bp_we),
+        .bp_reg             (bp_reg),
+        .bp_val             (bp_val),
+        .tri_valid          (tri_valid),
+        .tri_ready          (tri_ready),
+        .tri_in             (tri_pkt),
+        .tev_pix_valid      (tev_pix_valid),
+        .tev_ras_r          (tev_ras_r),
+        .tev_ras_g          (tev_ras_g),
+        .tev_ras_b          (tev_ras_b),
+        .tev_ras_a          (tev_ras_a),
+        .tev_u_texel        (tev_u_texel),
+        .tev_v_texel        (tev_v_texel),
+        .tev_out_valid      (tev_out_valid),
+        .tev_out_alpha_pass (tev_out_alpha_pass),
+        .tev_out_r          (tev_out_r),
+        .tev_out_g          (tev_out_g),
+        .tev_out_b          (tev_out_b),
+        .tev_out_a          (tev_out_a),
+        .bp_z_enable        (bp_z_enable),
+        .bp_z_func          (bp_z_func),
+        .bp_z_update        (bp_z_update),
+        .bp_color_update    (bp_color_update),
+        .bp_cull_mode       (bp_cull_mode),
+        .bp_scissor_x0      (bp_scissor_x0),
+        .bp_scissor_y0      (bp_scissor_y0),
+        .bp_scissor_x1      (bp_scissor_x1),
+        .bp_scissor_y1      (bp_scissor_y1),
+        .copy_start         (copy_start),
+        .copy_to_xfb        (copy_to_xfb),
+        .copy_clear         (copy_clear),
+        .copy_src_x         (copy_src_x),
+        .copy_src_y         (copy_src_y),
+        .copy_w             (copy_w),
+        .copy_h             (copy_h),
+        .copy_dst_addr      (copy_dst_addr),
+        .copy_stride        (copy_stride),
+        .clear_r            (clear_r),
+        .clear_g            (clear_g),
+        .clear_b            (clear_b),
+        .clear_z            (clear_z),
+        .efb_busy           (efb_busy),
+        .cpu_efb_req        (cpu_bus_req && is_efb_space),
+        .cpu_efb_we         (cpu_bus_we),
+        .cpu_efb_addr       (cpu_bus_addr[23:0]),
+        .cpu_efb_wdata      (cpu_bus_wdata),
+        .cpu_efb_ready      (cpu_efb_ready),
+        .cpu_efb_rdata      (cpu_efb_rdata),
+        .dma_req            (gx_dma_req),
+        .dma_we             (gx_dma_we),
+        .dma_addr           (gx_dma_addr),
+        .dma_wdata          (gx_dma_wdata),
+        .dma_ready          (gx_dma_ready)
     );
 
 endmodule

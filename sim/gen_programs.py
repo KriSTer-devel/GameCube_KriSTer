@@ -6,6 +6,7 @@ gen_programs.py — Generates real Big-Endian PowerPC 32-bit MEM1 binary images 
 """
 import os
 import sys
+import struct
 from ppc_asm import PPCAsm
 
 def emit_uart_str(a: PPCAsm, text: str, r_exi=27, r_tmp=10):
@@ -664,8 +665,369 @@ def build_gc_3d_demo(out_dir: str):
         f.write(mem)
     print(f"Generated {out_path}: full GX 3D Z24 + EFB->XFB + VI 640x480 demo ({len(code)} bytes code)")
 
+
+def float_to_u32(f):
+    return struct.unpack(">I", struct.pack(">f", float(f)))[0]
+
+def rgb888_to_rgb565(r, g, b):
+    return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+
+def rgb888_to_rgb5a3(r, g, b, a=255):
+    if a >= 224:
+        return 0x8000 | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+    return ((a >> 5) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+
+def encode_cmpr_32x32():
+    """Authentic GameCube 32x32 CMPR (S3TC DXT1) 8x8 macroblock texture: Royal Blue + Gold Triforce Crest!"""
+    # Build 32x32 pixel pattern (0=deep royal blue, 1=bright gold, 2=mid gold-blue, 3=sky cyan)
+    img = [[0]*32 for _ in range(32)]
+    for y in range(32):
+        for x in range(32):
+            if x < 2 or x >= 30 or y < 2 or y >= 30:
+                img[y][x] = 1 # Gold frame border
+            else:
+                # 3 Triforce triangles (top, bottom-left, bottom-right)
+                in_tri = False
+                # Top triangle: y in [4..15], center x=15.5
+                if 4 <= y <= 15:
+                    hw = (y - 4) * 0.55
+                    if abs(x - 15.5) <= hw: in_tri = True
+                # Bottom-left: y in [16..27], center x=9.5
+                if 16 <= y <= 27:
+                    hw = (y - 16) * 0.55
+                    if abs(x - 9.5) <= hw: in_tri = True
+                # Bottom-right: y in [16..27], center x=21.5
+                if 16 <= y <= 27:
+                    hw = (y - 16) * 0.55
+                    if abs(x - 21.5) <= hw: in_tri = True
+                if in_tri:
+                    img[y][x] = 1
+                elif ((x >> 2) ^ (y >> 2)) & 1:
+                    img[y][x] = 2
+                else:
+                    img[y][x] = 0
+    c0 = rgb888_to_rgb565(255, 215, 40)  # Bright Gold (c0 > c1 => 4-color mode!)
+    c1 = rgb888_to_rgb565(22,  52, 168)  # Royal Cobalt Blue
+    assert c0 > c1
+    out = bytearray()
+    # GameCube CMPR tile layout: 8x8 macroblocks, each = four 4x4 subblocks (TL, TR, BL, BR)
+    for ty in range(0, 32, 8):
+        for tx in range(0, 32, 8):
+            for sby in (0, 4):
+                for sbx in (0, 4):
+                    out += struct.pack(">HH", c0, c1)
+                    for row in range(4):
+                        b = 0
+                        for col in range(4):
+                            p = img[ty + sby + row][tx + sbx + col]
+                            # index: 0=c0(gold), 1=c1(blue), 2=5/8*c0+3/8*c1, 3=3/8*c0+5/8*c1
+                            idx = 0 if p == 1 else (3 if p == 2 else 1)
+                            b = (b << 2) | idx
+                        out.append(b)
+    assert len(out) == 512
+    return bytes(out)
+
+def encode_rgb5a3_32x32():
+    """Authentic GameCube 32x32 RGB5A3 4x4 tiled texture: Wind Waker Emerald/Aqua Ocean Swirl!"""
+    out = bytearray()
+    for ty in range(0, 32, 4):
+        for tx in range(0, 32, 4):
+            for ry in range(4):
+                for rx in range(4):
+                    x, y = tx + rx, ty + ry
+                    if x < 2 or x >= 30 or y < 2 or y >= 30:
+                        px = rgb888_to_rgb5a3(240, 255, 255)
+                    elif ((x // 4) + (y // 4)) % 2 == 0:
+                        px = rgb888_to_rgb5a3(20, 225, 195)
+                    else:
+                        px = rgb888_to_rgb5a3(16, 120, 210)
+                    out += struct.pack(">H", px)
+    assert len(out) == 2048
+    return bytes(out)
+
+def build_sprintB_3d_demo():
+    """Sprint B Full Commercial GX Pipeline Proof:
+    - Real 3x4 ModelView + Perspective Projection + Viewport (XF 0x0000, 0x101A..0x1026)
+    - Real 3x3 Normal Matrix + Directional Key Light + Ambient (XF 0x0400, 0x0600, 0x100A..0x100E)
+    - Real Indexed Vertex Arrays (INDEX16 + S16 POSSHFT=8) + Display List DMA (GXC_CALL_DL 0x40)
+    - Real CMPR (S3TC DXT1) on TexMap 0 + RGB5A3 on TexMap 1 via BRAM Tile Cache
+    - Real TEV TEXC*RASC modulation + Orthographic PE Alpha-Blended HUD (SRCALPHA/INVSRCALPHA)
+    - Real CPU Direct EFB Poke + Peek Readback Verification (0xC800_0000)
+    """
+    import math
+    a = PPCAsm(0x80003100)
+
+    def emit_uart(msg):
+        a.load32(20, 0xCC006800)
+        a.load32(6, 0x00000100); a.stw(6, 0x00, 20)
+        a.load32(6, 0xA0010000); a.stw(6, 0x10, 20)
+        a.li(6, 0x35);           a.stw(6, 0x0C, 20)
+        for ch in msg.encode("ascii"):
+            a.load32(6, ch << 24); a.stw(6, 0x10, 20)
+            a.li(6, 0x05);         a.stw(6, 0x0C, 20)
+        a.li(6, 0); a.stw(6, 0x00, 20)
+
+    def write_mem_blob(base_va, data_bytes):
+        pad = (4 - (len(data_bytes) % 4)) % 4
+        blob = data_bytes + b"\x00" * pad
+        a.load32(25, base_va)
+        for off in range(0, len(blob), 4):
+            w = struct.unpack(">I", blob[off:off+4])[0]
+            a.load32(6, w)
+            a.stw(6, off, 25)
+
+    emit_uart("SprintB GX 3D+XF+CMPR+TEV+Blend!\n")
+
+    # 1. Configure VI (XFB @ 0x0010_0000, 640x480p)
+    a.load32(21, 0xCC002000)
+    a.li(6, 0x0F06); a.sth(6, 0x00, 21)
+    a.li(6, 0x2828); a.sth(6, 0x48, 21)
+    a.load32(6, 0x10008000); a.stw(6, 0x1C, 21)
+    a.li(6, 0x0005); a.sth(6, 0x02, 21)
+
+    # 2. Populate MEM1 Textures: CMPR @ 0x0004_0000, RGB5A3 @ 0x0004_1000
+    write_mem_blob(0x80040000, encode_cmpr_32x32())
+    write_mem_blob(0x80041000, encode_rgb5a3_32x32())
+
+    # 3. Populate MEM1 Indexed Vertex Arrays for a 3D Cube ([-1..+1]^3)
+    # 3 visible faces (Front +Z, Top +Y, Right +X) + 3 back faces (for Z24/cull test)
+    # POS S16 (scale 256, POSSHFT=8) @ 0x0004_4000 (stride 6)
+    s = 256
+    verts_pos = [
+        # Front face (+Z): 0..3
+        (-s,  s,  s), ( s,  s,  s), ( s, -s,  s), (-s, -s,  s),
+        # Top face (+Y): 4..7
+        (-s,  s, -s), ( s,  s, -s), ( s,  s,  s), (-s,  s,  s),
+        # Right face (+X): 8..11
+        ( s,  s,  s), ( s,  s, -s), ( s, -s, -s), ( s, -s,  s),
+        # Back face (-Z): 12..15 (behind cube — tests Z24 occlusion!)
+        ( s,  s, -s), (-s,  s, -s), (-s, -s, -s), ( s, -s, -s),
+    ]
+    pos_blob = b"".join(struct.pack(">hhh", x, y, z) for (x, y, z) in verts_pos)
+    write_mem_blob(0x80044000, pos_blob)
+
+    # NRM S16 (scale 16384) @ 0x0004_4400 (stride 6)
+    n1 = 16384
+    nrms = [(0, 0, n1), (0, n1, 0), (n1, 0, 0), (0, 0, -n1)]
+    nrm_blob = b"".join(struct.pack(">hhh", nx, ny, nz) for (nx, ny, nz) in nrms)
+    write_mem_blob(0x80044400, nrm_blob)
+
+    # TEX0 U16 (scale 256, TEX0SHFT=8) @ 0x0004_4800 (stride 4)
+    uvs = [(0, 0), (256, 0), (256, 256), (0, 256)]
+    uv_blob = b"".join(struct.pack(">HH", u, v) for (u, v) in uvs)
+    write_mem_blob(0x80044800, uv_blob)
+
+    # 4. Build Real GX Display List in MEM1 @ 0x0004_8000!
+    # Draws Front (+Z) & Top (+Y) faces with TexMap 0 (CMPR), then switches to TexMap 1 (RGB5A3) for Right (+X) face!
+    dl = bytearray()
+    def dl_bp(reg_id, val24):
+        dl.append(0x61)
+        dl.extend(struct.pack(">I", ((reg_id & 0xFF) << 24) | (val24 & 0xFFFFFF)))
+    def dl_quad_idx(pos_ids, nrm_id):
+        dl.append(0x80) # QUADS, VAT0
+        dl.extend(struct.pack(">H", 4))
+        for i in range(4):
+            # VCD: POS=INDEX16, NRM=INDEX16, TEX0=INDEX16
+            dl.extend(struct.pack(">HHH", pos_ids[i], nrm_id, i))
+
+    # TexMap 0 (CMPR Triforce) -> Front + Top faces
+    dl_bp(0x28, 0x000040) # TEV_ORDER0: tex_en=1, texmap=0
+    dl_quad_idx([0, 1, 2, 3], 0) # Front (+Z)
+    dl_quad_idx([4, 5, 6, 7], 1) # Top (+Y)
+    # Back face drawn after Front/Top -> MUST be Z24 occluded!
+    dl_quad_idx([12, 13, 14, 15], 3)
+    # Switch to TexMap 1 (RGB5A3 Emerald Ocean) -> Right (+X) face!
+    dl_bp(0x28, 0x000041) # TEV_ORDER0: tex_en=1, texmap=1
+    dl_quad_idx([8, 9, 10, 11], 2) # Right (+X)
+    # Pad Display List to 32-byte boundary with NOPs (just like Dolphin SDK!)
+    while len(dl) % 32 != 0:
+        dl.append(0x00)
+    write_mem_blob(0x80048000, bytes(dl))
+
+    # 5. GX FIFO Commands via Write-Gather Pipe (0xCC00_8000)
+    a.load32(22, 0xCC008000)
+    def gx_u8(v):  a.li(6, v & 0xFF); a.stb(6, 0, 22)
+    def gx_u16(v): a.li(6, v & 0xFFFF); a.sth(6, 0, 22)
+    def gx_u32(v): a.load32(6, v & 0xFFFFFFFF); a.stw(6, 0, 22)
+    def gx_bp(reg_id, val24):
+        gx_u8(0x61); gx_u32(((reg_id & 0xFF) << 24) | (val24 & 0xFFFFFF))
+    def gx_cp(reg_id, val32):
+        gx_u8(0x08); gx_u8(reg_id); gx_u32(val32)
+    def gx_xf(addr, vals):
+        gx_u8(0x10)
+        gx_u16(len(vals) - 1)
+        gx_u16(addr)
+        for v in vals: gx_u32(v)
+
+    # Clear EFB to deep midnight ocean blue (12, 20, 52), Z = 0xFFFFFF
+    gx_bp(0x20, 0)
+    gx_bp(0x21, (639 << 12) | 479)
+    gx_bp(0x40, 0x000017)      # Z_EN=1, LEQUAL(3), Z_UPD=1
+    gx_bp(0x41, 0x000008)      # COLOR_UPD=1, BLEND=0
+    gx_bp(0x00, 0x000000)      # GENMODE: 1 TEV stage, CULL=NONE
+    gx_bp(0x4F, 0x00FF0C)      # CLEAR R=12
+    gx_bp(0x50, 0x001434)      # CLEAR G=20, B=52
+    gx_bp(0x51, 0xFFFFFF)      # CLEAR Z=0xFFFFFF
+    gx_bp(0x49, 0)
+    gx_bp(0x4A, (479 << 10) | 639)
+    gx_bp(0x52, 0x000800)      # Standalone EFB Clear
+
+    # Configure TexMap 0 (CMPR 32x32 @ 0x0004_0000) & TexMap 1 (RGB5A3 32x32 @ 0x0004_1000)
+    gx_bp(0x80, 0x000005)                              # TX_MODE0[0]: REPEAT S, REPEAT T
+    gx_bp(0x88, (14 << 20) | (31 << 10) | 31)          # TX_IMAGE0[0]: 32x32 CMPR(14)
+    gx_bp(0x94, 0x00040000 >> 5)                       # TX_IMAGE3[0]: PA >> 5
+    gx_bp(0x81, 0x000005)                              # TX_MODE0[1]: REPEAT S, REPEAT T
+    gx_bp(0x89, (5 << 20) | (31 << 10) | 31)           # TX_IMAGE0[1]: 32x32 RGB5A3(5)
+    gx_bp(0x95, 0x00041000 >> 5)                       # TX_IMAGE3[1]: PA >> 5
+    gx_bp(0x30, 31)                                    # SU_SSIZE0 = 31 (32 texels)
+    gx_bp(0x31, 31)                                    # SU_TSIZE0 = 31 (32 texels)
+
+    # Configure TEV Stage 0: Modulate TEXC * RASC! (a=ZERO(15), b=TEXC(8), c=RASC(10), d=ZERO(15), clamp=1)
+    gx_bp(0xC0, 0x08F8AF)
+    gx_bp(0xC1, 0x08FFD0)
+    gx_bp(0xF3, 0x3F0000)                              # Alpha test: ALWAYS & ALWAYS
+
+    # Configure XF ModelView 3x4 = Translate(0, 0, -4.0) * RotX(26 deg) * RotY(-34 deg)
+    ax, ay = math.radians(26.0), math.radians(-34.0)
+    cx, sx = math.cos(ax), math.sin(ax)
+    cy, sy = math.cos(ay), math.sin(ay)
+    # R = Rx * Ry
+    r00, r01, r02 = cy,      0.0,  sy
+    r10, r11, r12 = sx*sy,   cx,  -sx*cy
+    r20, r21, r22 = -cx*sy,  sx,   cx*cy
+    gx_xf(0x0000, [
+        float_to_u32(r00), float_to_u32(r01), float_to_u32(r02), float_to_u32(0.0),
+        float_to_u32(r10), float_to_u32(r11), float_to_u32(r12), float_to_u32(0.0),
+        float_to_u32(r20), float_to_u32(r21), float_to_u32(r22), float_to_u32(-4.0),
+    ])
+    # XF Normal Matrix 3x3
+    gx_xf(0x0400, [
+        float_to_u32(r00), float_to_u32(r01), float_to_u32(r02),
+        float_to_u32(r10), float_to_u32(r11), float_to_u32(r12),
+        float_to_u32(r20), float_to_u32(r21), float_to_u32(r22),
+    ])
+    # XF Light 0: Warm key light from top-right-front (0.45, 0.72, 0.53)
+    gx_xf(0x0603, [0xFFF4DCFF])
+    gx_xf(0x060D, [float_to_u32(0.45), float_to_u32(0.72), float_to_u32(0.53)])
+    # XF Lighting Controls: Ambient (52, 60, 96), Material White, Light0 enabled + Clamp diffuse
+    gx_xf(0x100A, [0x343C60FF]) # AMBIENT0
+    gx_xf(0x100C, [0xFFFFFFFF]) # MATERIAL0
+    gx_xf(0x100E, [0x00000106]) # COLOR0CNTRL: mat=REG(0), light_en=1, light0=bit2, diff=CLAMP(2)
+    gx_xf(0x1010, [0x00000000]) # ALPHA0CNTRL: mat=REG(0) -> 0xFF
+    gx_xf(0x1018, [0x00000F00]) # MATRIXINDEXA: pos=0, tex0=60 (GX_IDENTITY)
+    # XF Viewport (with authentic +342.0 Flipper guardband bias!)
+    gx_xf(0x101A, [
+        float_to_u32(320.0), float_to_u32(-240.0), float_to_u32(16777215.0),
+        float_to_u32(320.0 + 342.0), float_to_u32(240.0 + 342.0), float_to_u32(16777215.0),
+    ])
+    # XF Perspective Projection (FOV 45 deg, aspect 4/3, near=1.0, far=20.0)
+    f_fov = 1.0 / math.tan(math.radians(45.0 / 2.0))
+    near, far = 1.0, 20.0
+    gx_xf(0x1020, [
+        float_to_u32(f_fov / (640.0 / 480.0)), float_to_u32(0.0),
+        float_to_u32(f_fov),                   float_to_u32(0.0),
+        float_to_u32(-near / (far - near)),    float_to_u32(-(far * near) / (far - near)),
+        0, # proj_ortho = 0 (Perspective)
+    ])
+
+    # Configure CP Arrays + VCD (INDEX16 POS, NRM, TEX0) + VAT0 (S16 shft=8, S16 nrm, U16 shft=8)
+    gx_cp(0xA0, 0x00044000); gx_cp(0xB0, 6) # ARRAY 0 = POS
+    gx_cp(0xA1, 0x00044400); gx_cp(0xB1, 6) # ARRAY 1 = NRM
+    gx_cp(0xA4, 0x00044800); gx_cp(0xB4, 4) # ARRAY 4 = TEX0
+    gx_cp(0x50, (3 << 9) | (3 << 11))       # VCD_LO: POS=INDEX16(3), NRM=INDEX16(3)
+    gx_cp(0x60, 3)                          # VCD_HI: TEX0=INDEX16(3)
+    # VAT_A[0]: POS=XYZ(1) S16(3) shft=8, NRM=XYZ(0) S16(3), TEX0=ST(1) U16(2) shft=8
+    vat0 = (1 << 0) | (3 << 1) | (8 << 4) | (0 << 9) | (3 << 10) | (1 << 21) | (2 << 22) | (8 << 25)
+    gx_cp(0x70, vat0)
+
+    # CALL DISPLAY LIST IN MEM1 (0x0004_8000)!
+    gx_u8(0x40)
+    gx_u32(0x00048000)
+    gx_u32(len(dl))
+
+    # 6. Draw Translucent PE Alpha-Blended Orthographic HUD Bar OVER the 3D Textured Cube!
+    # Identity ModelView, Orthographic Projection [-1..1] -> Full Screen
+    gx_xf(0x0000, [
+        float_to_u32(1.0), 0, 0, 0,
+        0, float_to_u32(1.0), 0, 0,
+        0, 0, float_to_u32(1.0), 0,
+    ])
+    gx_xf(0x1020, [
+        float_to_u32(1.0), 0, float_to_u32(1.0), 0, float_to_u32(1.0), 0, 1 # proj_ortho = 1
+    ])
+    gx_xf(0x100E, [0x00000001]) # COLOR0CNTRL: vertex color, no lighting
+    gx_xf(0x1010, [0x00000001]) # ALPHA0CNTRL: vertex alpha
+    gx_bp(0x28, 0x000000)       # TEV_ORDER0: tex disabled
+    gx_bp(0xC0, 0x08FFFA)       # TEV_COLOR_ENV[0]: pass RASC
+    gx_bp(0xC1, 0x08FFD0)       # TEV_ALPHA_ENV[0]: pass RASA
+    gx_bp(0x40, 0x000000)       # Z_EN=0 for HUD overlay
+    # PE Alpha Blend: blend_en=1, color_upd=1, dst=INVSRCALPHA(5), src=SRCALPHA(4) -> 0x0004A9
+    gx_bp(0x41, 0x0004A9)
+    # VCD: DIRECT POS (F32 XYZ) + DIRECT CLR0 (RGBA8)
+    gx_cp(0x50, (1 << 9) | (1 << 13))
+    gx_cp(0x60, 0)
+    gx_cp(0x70, (1 << 0) | (4 << 1) | (1 << 13) | (5 << 14)) # POS=XYZ F32, CLR0=RGBA8
+
+    # Translucent Glass HUD Banner across y in [-0.75..-0.28], x in [-0.75..+0.75] (overlaps lower cube!)
+    gx_u8(0x80); gx_u16(4)
+    for (hx, hy, hr, hg, hb, ha) in [
+        (-0.75, -0.28, 255,  60, 140, 144),
+        ( 0.75, -0.28,  40, 220, 255, 144),
+        ( 0.75, -0.75,  30, 180, 255, 176),
+        (-0.75, -0.75, 220,  40, 160, 176),
+    ]:
+        gx_u32(float_to_u32(hx)); gx_u32(float_to_u32(hy)); gx_u32(float_to_u32(-0.5))
+        gx_u32((hr << 24) | (hg << 16) | (hb << 8) | ha)
+
+    # Flush GX before CPU direct EFB poke!
+    gx_bp(0x45, 0x000000) # BP_DRAW_DONE
+    for _ in range(8): gx_u32(0)
+    # Wait for PE_FINISH bit 3
+    a.load32(23, 0xCC001000)
+    a.label("wait_draw")
+    a.lhz(6, 0x0A, 23)
+    a.andi_(7, 6, 0x0008)
+    a.beq("wait_draw")
+    a.li(6, 0x0008); a.sth(6, 0x0A, 23) # Clear PE_FINISH
+
+    # 7. CPU Direct EFB Poke & Peek Verification (0xC800_0000 + y*4096 + x*4)
+    a.load32(26, 0xC8000000)
+    a.load32(27, 0xFFFFD020) # Bright Gold ARGB8
+    for py in range(24, 48):
+        a.load32(28, 0xC8000000 + py * 4096 + 24 * 4)
+        for px in range(24):
+            a.stw(27, px * 4, 28)
+    # Read back pixel (32, 32) from 56-URAM288 EFB via CPU!
+    a.load32(28, 0xC8000000 + 32 * 4096 + 32 * 4)
+    a.lwz(4, 0, 28) # r4 = CPU EFB Peek result (expect 0xFFFFD020!)
+
+    # 8. EFB -> XFB YUY2 Copy to 0x0010_0000 + PE_FINISH
+    gx_bp(0x49, 0)
+    gx_bp(0x4A, (479 << 10) | 639)
+    gx_bp(0x4B, 0x00100000 >> 5)
+    gx_bp(0x4D, 1280 >> 5)
+    gx_bp(0x52, 0x004000) # EFB -> XFB copy (no clear)
+    gx_bp(0x45, 0x000000) # BP_DRAW_DONE
+    for _ in range(8): gx_u32(0)
+
+    a.label("wait_copy")
+    a.lhz(6, 0x0A, 23)
+    a.andi_(7, 6, 0x0008)
+    a.beq("wait_copy")
+
+    emit_uart("SPRINTB_3D_XFB_READY\n")
+    a.load32(3, 0x6C697665) # "live"
+    a.load32(5, 0xCAFEBABE)
+    a.halt()
+    return a.finalize()
+
 if __name__ == "__main__":
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "/data/misterplex/kv260-cores/builds-gc/sim"
     os.makedirs(out_dir, exist_ok=True)
     build_isa_test(out_dir)
     build_gc_3d_demo(out_dir)
+    sb = build_sprintB_3d_demo()
+    sb_path = os.path.join(out_dir, "gc_sprintB_3d.bin")
+    with open(sb_path, "wb") as f:
+        f.write(sb)
+    print(f"Generated {sb_path}: Sprint B XF+CMPR+RGB5A3+TEV+Blend+CPUEFB demo ({len(sb)} bytes code)")

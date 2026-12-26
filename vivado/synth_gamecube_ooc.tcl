@@ -20,6 +20,9 @@ read_verilog -sv [list \
     "${repo_dir}/rtl/flipper/flipper_exi.sv" \
     "${repo_dir}/rtl/flipper/flipper_si.sv" \
     "${repo_dir}/rtl/flipper/flipper_di.sv" \
+    "${repo_dir}/rtl/flipper/flipper_gx_xf.sv" \
+    "${repo_dir}/rtl/flipper/flipper_gx_tex.sv" \
+    "${repo_dir}/rtl/flipper/flipper_gx_tev.sv" \
     "${repo_dir}/rtl/flipper/flipper_gx_efb.sv" \
     "${repo_dir}/rtl/flipper/flipper_gx_cp.sv" \
     "${repo_dir}/rtl/top/gamecube_top.sv" \

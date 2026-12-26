@@ -297,17 +297,120 @@ static bool run_gx_vi_gate12(const std::string& bin_path, const std::string& out
     return ok;
 }
 
+
+static bool run_sprintB_gate2b(const std::string& bin_path, const std::string& out_ppm) {
+    printf("\n=== [GATE 2B — SPRINT B] 100%% PL XF 3D + CMPR/RGB5A3 TEX + TEV + PE Alpha Blend + CPU EFB ===\n");
+    Vgamecube_top dut;
+    Axi4Mem1Model mem;
+    if (!mem.load_bin(bin_path, 0x00003100u)) return false;
+
+    dut.clk = 0; dut.rst_n = 0; dut.cpu_enable = 0;
+    dut.pad0_connected = 1; dut.pad0_buttons = 0;
+    dut.pad0_stick_x = 128; dut.pad0_stick_y = 128;
+    dut.pad0_cstick_x = 128; dut.pad0_cstick_y = 128;
+    dut.pad0_trig_l = 0; dut.pad0_trig_r = 0;
+    dut.di_host_read_done = 0;
+
+    for (int i = 0; i < 16; ++i) step_cycle(&dut, mem);
+    dut.rst_n = 1; dut.cpu_enable = 1;
+
+    std::string uart_log;
+    uint64_t cycles = 0, retired = 0;
+    const uint64_t MAX_C = 18000000;
+    while (cycles < MAX_C) {
+        step_cycle(&dut, mem);
+        cycles++;
+        if (dut.dbg_retired) retired++;
+        if (dut.uart_valid) uart_log.push_back((char)dut.uart_char);
+        if (dut.dbg_halted && dut.dbg_r3 == 0x6C697665u) break;
+    }
+
+    printf("  Render+Copy Cycles: %llu | Retired Insns: %llu | r3=0x%08X r4(CPU_EFB_PEEK)=0x%08X r5=0x%08X\n",
+           (unsigned long long)cycles, (unsigned long long)retired,
+           dut.dbg_r3, dut.dbg_r4, dut.dbg_r5);
+    printf("  EXI UART Log:\n%s", uart_log.c_str());
+    if (!dut.dbg_halted || dut.dbg_r3 != 0x6C697665u || dut.dbg_r5 != 0xCAFEBABEu) {
+        fprintf(stderr, "ERROR: Sprint B demo did not finish cleanly (pc=0x%08X)\n", dut.dbg_pc);
+        return false;
+    }
+
+    while (!dut.vid_frame_done && cycles < MAX_C + 4000000) {
+        step_cycle(&dut, mem); cycles++;
+    }
+    std::vector<uint8_t> fb(640 * 480 * 3, 0);
+    uint64_t active_pixels = 0;
+    while (cycles < MAX_C + 8000000) {
+        step_cycle(&dut, mem); cycles++;
+        if (dut.vid_pix_ce && dut.vid_de && dut.vid_x < 640 && dut.vid_y < 480) {
+            size_t idx = ((size_t)dut.vid_y * 640 + (size_t)dut.vid_x) * 3;
+            fb[idx] = dut.vid_r; fb[idx+1] = dut.vid_g; fb[idx+2] = dut.vid_b;
+            active_pixels++;
+        }
+        if (dut.vid_frame_done) break;
+    }
+
+    std::ofstream ppm(out_ppm, std::ios::binary);
+    ppm << "P6\n640 480\n255\n";
+    ppm.write(reinterpret_cast<const char*>(fb.data()), fb.size());
+    ppm.close();
+
+    auto px = [&](int x, int y, int& r, int& g, int& b) {
+        size_t idx = ((size_t)y * 640 + (size_t)x) * 3;
+        r = fb[idx]; g = fb[idx+1]; b = fb[idx+2];
+    };
+    int r, g, b;
+    bool efb_peek_ok = (dut.dbg_r4 == 0xFFFFD020u);
+    printf("  Probe CPU Direct EFB Peek (0xC8000000): 0x%08X (expect 0xFFFFD020) -> %s\n",
+           dut.dbg_r4, efb_peek_ok ? "PASS" : "FAIL");
+    px(36, 36, r, g, b);
+    bool poke_vis_ok = (r > 220 && g > 180 && b < 70);
+    printf("  Probe CPU EFB Poke Gold Badge (36,36): RGB=(%d,%d,%d) -> %s\n",
+           r, g, b, poke_vis_ok ? "PASS" : "FAIL");
+    px(265, 220, r, g, b);
+    printf("  Probe CMPR Front Face (265,220): RGB=(%d,%d,%d)\n", r, g, b);
+    px(320, 145, r, g, b);
+    printf("  Probe CMPR Top Face (320,145): RGB=(%d,%d,%d)\n", r, g, b);
+    px(385, 220, r, g, b);
+    printf("  Probe RGB5A3 Right Face (385,220): RGB=(%d,%d,%d)\n", r, g, b);
+    px(265, 340, r, g, b);
+    printf("  Probe Alpha-Blended HUD over Cube (265,340): RGB=(%d,%d,%d)\n", r, g, b);
+    px(150, 360, r, g, b);
+    printf("  Probe Alpha-Blended HUD over Ocean (150,360): RGB=(%d,%d,%d)\n", r, g, b);
+
+    // Count distinct non-background pixels to prove 3D textured cube + HUD actually rendered!
+    int non_bg = 0, cyan_green = 0, gold_px = 0, hud_px = 0;
+    for (int y = 0; y < 480; ++y) {
+        for (int x = 0; x < 640; ++x) {
+            px(x, y, r, g, b);
+            if (std::abs(r - 12) + std::abs(g - 20) + std::abs(b - 52) > 25) non_bg++;
+            if (x > 330 && x < 460 && y > 130 && y < 320 && g > 90 && b > 90) cyan_green++;
+            if (x > 180 && x < 380 && y > 90 && y < 300 && r > 140 && g > 110 && b < 90) gold_px++;
+            if (y > 320 && y < 410 && x > 100 && x < 540 && (r > 90 || g > 90)) hud_px++;
+        }
+    }
+    printf("  Pixel Coverage: non_bg=%d, CMPR_gold=%d, RGB5A3_emerald=%d, AlphaHUD=%d\n",
+           non_bg, gold_px, cyan_green, hud_px);
+    bool ok = efb_peek_ok && poke_vis_ok && (active_pixels == 307200) &&
+              (non_bg > 40000) && (gold_px > 1000) && (cyan_green > 1000) && (hud_px > 20000);
+    printf("  [GATE 2B SPRINT B VERDICT]: %s (Saved %s)\n", ok ? "PASS" : "FAIL", out_ppm.c_str());
+    return ok;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <isa_test.bin> <gc_3d_demo.bin> <out_frame.ppm>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <isa_test.bin> <gc_3d_demo.bin> <out_frame.ppm> [sprintB.bin sprintB.ppm]\n", argv[0]);
         return 2;
     }
     bool g0  = run_isa_gate0(argv[1]);
     bool g12 = run_gx_vi_gate12(argv[2], argv[3]);
+    bool g2b = true;
+    if (argc >= 6) {
+        g2b = run_sprintB_gate2b(argv[4], argv[5]);
+    }
     printf("\n=============================================================\n");
-    printf("  GAMECUBE_KRISTER SHIFT-LEFT SUMMARY: GATE0=%s  GATE1+2=%s\n",
-           g0 ? "PASS" : "FAIL", g12 ? "PASS" : "FAIL");
+    printf("  GAMECUBE_KRISTER SHIFT-LEFT SUMMARY: GATE0=%s  GATE1+2=%s  GATE2B=%s\n",
+           g0 ? "PASS" : "FAIL", g12 ? "PASS" : "FAIL", g2b ? "PASS" : "FAIL");
     printf("=============================================================\n");
-    return (g0 && g12) ? 0 : 1;
+    return (g0 && g12 && g2b) ? 0 : 1;
 }

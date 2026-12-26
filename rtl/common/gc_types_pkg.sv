@@ -67,40 +67,72 @@ package gc_types_pkg;
     localparam logic [2:0] GX_PRIM_POINTS    = 3'd7;
 
     // GX BP Register IDs
-    localparam logic [7:0] BP_GENMODE     = 8'h00;
-    localparam logic [7:0] BP_SCISSOR_TL  = 8'h20;
-    localparam logic [7:0] BP_SCISSOR_BR  = 8'h21;
-    localparam logic [7:0] BP_ZMODE       = 8'h40;
-    localparam logic [7:0] BP_BLEND       = 8'h41;
-    localparam logic [7:0] BP_PE_CTRL     = 8'h43;
-    localparam logic [7:0] BP_DRAW_DONE   = 8'h45;
-    localparam logic [7:0] BP_TOKEN       = 8'h47;
-    localparam logic [7:0] BP_TOKEN_INT   = 8'h48;
-    localparam logic [7:0] BP_COPY_SRC    = 8'h49;
-    localparam logic [7:0] BP_COPY_SIZE   = 8'h4A;
-    localparam logic [7:0] BP_COPY_DST    = 8'h4B;
-    localparam logic [7:0] BP_COPY_STRIDE = 8'h4D;
-    localparam logic [7:0] BP_COPY_YSCALE = 8'h4E;
-    localparam logic [7:0] BP_CLEAR_AR    = 8'h4F;
-    localparam logic [7:0] BP_CLEAR_GB    = 8'h50;
-    localparam logic [7:0] BP_CLEAR_Z     = 8'h51;
-    localparam logic [7:0] BP_COPY        = 8'h52;
+    localparam logic [7:0] BP_GENMODE      = 8'h00;
+    localparam logic [7:0] BP_SCISSOR_TL   = 8'h20;
+    localparam logic [7:0] BP_SCISSOR_BR   = 8'h21;
+    localparam logic [7:0] BP_SU_SSIZE0    = 8'h30;
+    localparam logic [7:0] BP_SU_TSIZE0    = 8'h31;
+    localparam logic [7:0] BP_ZMODE        = 8'h40;
+    localparam logic [7:0] BP_BLEND        = 8'h41;
+    localparam logic [7:0] BP_PE_CTRL      = 8'h43;
+    localparam logic [7:0] BP_DRAW_DONE    = 8'h45;
+    localparam logic [7:0] BP_TOKEN        = 8'h47;
+    localparam logic [7:0] BP_TOKEN_INT    = 8'h48;
+    localparam logic [7:0] BP_COPY_SRC     = 8'h49;
+    localparam logic [7:0] BP_COPY_SIZE    = 8'h4A;
+    localparam logic [7:0] BP_COPY_DST     = 8'h4B;
+    localparam logic [7:0] BP_COPY_STRIDE  = 8'h4D;
+    localparam logic [7:0] BP_COPY_YSCALE  = 8'h4E;
+    localparam logic [7:0] BP_CLEAR_AR     = 8'h4F;
+    localparam logic [7:0] BP_CLEAR_GB     = 8'h50;
+    localparam logic [7:0] BP_CLEAR_Z      = 8'h51;
+    localparam logic [7:0] BP_COPY         = 8'h52;
+    localparam logic [7:0] BP_ALPHACOMPARE = 8'hF3;
 
     // EFB Native Dimensions (GameCube 2 MB 1T-SRAM = 640 x 528 x 48-bit)
     localparam int EFB_WIDTH  = 640;
     localparam int EFB_HEIGHT = 528;
 
-    // Screen-Space Triangle Packet passed from GX CP/XF to GX EFB Rasterizer
+    // Raw Vertex Packet (CP Vertex Loader -> XF Transform & Lighting)
+    typedef struct packed {
+        logic [31:0] pos_x;     // IEEE-754 FP32 (or Q16.0 screen int in bypass mode)
+        logic [31:0] pos_y;
+        logic [31:0] pos_z;
+        logic [31:0] nrm_x;     // IEEE-754 FP32 normal
+        logic [31:0] nrm_y;
+        logic [31:0] nrm_z;
+        logic [31:0] tex_u;     // IEEE-754 FP32 UV0
+        logic [31:0] tex_v;
+        logic [7:0]  r, g, b, a;
+        logic [5:0]  pos_mtx;   // Position matrix index (0..63)
+        logic [5:0]  tex_mtx;   // Tex0 matrix index (0..63)
+        logic        is_raw_screen; // 1 = Phase-1 legacy integer screen-space vertex
+    } gx_vtx_in_t;
+
+    // Transformed Screen-Space Vertex (XF -> Primitive Assembler)
+    typedef struct packed {
+        logic signed [15:0] x;  // Screen pixel X
+        logic signed [15:0] y;  // Screen pixel Y
+        logic [23:0]        z;  // 24-bit depth [0 .. 0xFFFFFF]
+        logic [7:0]         r, g, b, a;
+        logic signed [15:0] u;  // Q12.4 texel U (16 = 1.0 texel)
+        logic signed [15:0] v;  // Q12.4 texel V (16 = 1.0 texel)
+    } gx_vtx_out_t;
+
+    // Screen-Space Triangle Packet (CP/XF -> EFB Rasterizer)
     typedef struct packed {
         logic signed [15:0] x0, y0;
         logic [23:0]        z0;
-        logic [7:0]         r0, g0, b0;
+        logic [7:0]         r0, g0, b0, a0;
+        logic signed [15:0] u0, v0;
         logic signed [15:0] x1, y1;
         logic [23:0]        z1;
-        logic [7:0]         r1, g1, b1;
+        logic [7:0]         r1, g1, b1, a1;
+        logic signed [15:0] u1, v1;
         logic signed [15:0] x2, y2;
         logic [23:0]        z2;
-        logic [7:0]         r2, g2, b2;
+        logic [7:0]         r2, g2, b2, a2;
+        logic signed [15:0] u2, v2;
     } gx_tri_t;
 
 endpackage
