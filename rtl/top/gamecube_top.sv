@@ -1,0 +1,599 @@
+// gamecube_top.sv — Top-Level 100% PL FPGA Nintendo GameCube (DOL-001) for AMD Kria KV260
+// Integrates:
+//   - IBM Gekko PPC750CXe CPU + IEEE-754 FPU/Paired-Singles + 16 KB Locked Cache + 128B WGP
+//   - Flipper MMIO Crossbar: CP, PE, VI, PI, MI, DSP (stub), DI, SI, EXI, AI (stub)
+//   - Flipper GX 56-URAM288 Native 640x528x48b On-Chip EFB + Z24 Rasterizer + YUY2 Copy Engine
+//   - Flipper MI Multi-Master 64-bit AXI4 MEM1 Controller (ZynqMP HP0 compatible)
+//   - Flipper VI Real YUY2 -> BT.601 RGB888 640x480p Video Output
+`timescale 1ns / 1ps
+
+module gamecube_top
+    import gc_types_pkg::*;
+#(
+    parameter logic [31:0] RESET_PC      = 32'h8000_3100,
+    parameter logic [31:0] DDR_BASE_ADDR = 32'h4000_0000,
+    parameter int          VI_PIX_DIV    = 4
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        cpu_enable,
+
+    // 64-bit AXI4 Master for 24 MB MEM1 (KV260 ZynqMP HP0)
+    output logic [3:0]  m_axi_awid,
+    output logic [31:0] m_axi_awaddr,
+    output logic [7:0]  m_axi_awlen,
+    output logic [2:0]  m_axi_awsize,
+    output logic [1:0]  m_axi_awburst,
+    output logic [3:0]  m_axi_awcache,
+    output logic [2:0]  m_axi_awprot,
+    output logic        m_axi_awvalid,
+    input  logic        m_axi_awready,
+
+    output logic [63:0] m_axi_wdata,
+    output logic [7:0]  m_axi_wstrb,
+    output logic        m_axi_wlast,
+    output logic        m_axi_wvalid,
+    input  logic        m_axi_wready,
+
+    input  logic [3:0]  m_axi_bid,
+    input  logic [1:0]  m_axi_bresp,
+    input  logic        m_axi_bvalid,
+    output logic        m_axi_bready,
+
+    output logic [3:0]  m_axi_arid,
+    output logic [31:0] m_axi_araddr,
+    output logic [7:0]  m_axi_arlen,
+    output logic [2:0]  m_axi_arsize,
+    output logic [1:0]  m_axi_arburst,
+    output logic [3:0]  m_axi_arcache,
+    output logic [2:0]  m_axi_arprot,
+    output logic        m_axi_arvalid,
+    input  logic        m_axi_arready,
+
+    input  logic [3:0]  m_axi_rid,
+    input  logic [1:0]  m_axi_rresp,
+    input  logic [63:0] m_axi_rdata,
+    input  logic        m_axi_rlast,
+    input  logic        m_axi_rvalid,
+    output logic        m_axi_rready,
+
+    // RGB888 + Sync Video Output (640x480p -> KV260 DP Live Video)
+    output logic        vid_pix_ce,
+    output logic [7:0]  vid_r,
+    output logic [7:0]  vid_g,
+    output logic [7:0]  vid_b,
+    output logic        vid_hsync,
+    output logic        vid_vsync,
+    output logic        vid_de,
+    output logic [9:0]  vid_x,
+    output logic [9:0]  vid_y,
+    output logic        vid_frame_done,
+
+    // GameCube Controller Port 0 Input (from PS USB HID bridge)
+    input  logic        pad0_connected,
+    input  logic [15:0] pad0_buttons,
+    input  logic [7:0]  pad0_stick_x,
+    input  logic [7:0]  pad0_stick_y,
+    input  logic [7:0]  pad0_cstick_x,
+    input  logic [7:0]  pad0_cstick_y,
+    input  logic [7:0]  pad0_trig_l,
+    input  logic [7:0]  pad0_trig_r,
+
+    // DVD Host Block-Storage Bridge (PS SD/ISO DMA)
+    output logic        di_host_read_req,
+    output logic [31:0] di_host_disc_off_words,
+    output logic [31:0] di_host_mem_addr,
+    output logic [31:0] di_host_length,
+    input  logic        di_host_read_done,
+
+    // EXI Ch0 Dev1 Debug UART Output
+    output logic        uart_valid,
+    output logic [7:0]  uart_char,
+
+    // CPU Telemetry / Shift-Left Verification
+    output logic [31:0] dbg_pc,
+    output logic [31:0] dbg_insn,
+    output logic        dbg_retired,
+    output logic [31:0] dbg_r3,
+    output logic [31:0] dbg_r4,
+    output logic [31:0] dbg_r5,
+    output logic        dbg_halted
+);
+
+    // -------------------------------------------------------------------------
+    // Internal Interconnect Wires
+    // -------------------------------------------------------------------------
+    logic        cpu_bus_req, cpu_bus_we, cpu_bus_ready;
+    logic [2:0]  cpu_bus_size;
+    logic [31:0] cpu_bus_addr, cpu_bus_wdata, cpu_bus_rdata;
+
+    logic        wgp_wr_en, wgp_wr_ready, wgp_flush, wgp_burst32;
+    logic [2:0]  wgp_wr_size;
+    logic [31:0] wgp_wr_data;
+    logic [7:0]  wgp_level;
+    logic        wgp_cp_valid, wgp_cp_ready;
+    logic [7:0]  wgp_cp_byte;
+
+    logic        cpu_ext_irq;
+    logic        irq_di, irq_si, irq_exi, irq_mi, irq_vi, irq_pe_token, irq_pe_finish, irq_cp;
+    logic        pi_fifo_reset_pulse;
+    logic [31:0] pi_fifo_base_out, pi_fifo_end_out, pi_fifo_wptr_out;
+
+    // -------------------------------------------------------------------------
+    // IBM Gekko PPC750CXe CPU
+    // -------------------------------------------------------------------------
+    gekko_cpu #(
+        .RESET_PC (RESET_PC)
+    ) u_gekko (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .cpu_enable   (cpu_enable),
+        .ext_irq      (cpu_ext_irq),
+        .bus_req      (cpu_bus_req),
+        .bus_we       (cpu_bus_we),
+        .bus_size     (cpu_bus_size),
+        .bus_addr     (cpu_bus_addr),
+        .bus_wdata    (cpu_bus_wdata),
+        .bus_ready    (cpu_bus_ready),
+        .bus_rdata    (cpu_bus_rdata),
+        .wgp_wr_en    (wgp_wr_en),
+        .wgp_wr_size  (wgp_wr_size),
+        .wgp_wr_data  (wgp_wr_data),
+        .wgp_wr_ready (wgp_wr_ready),
+        .wgp_flush    (wgp_flush),
+        .dbg_pc       (dbg_pc),
+        .dbg_insn     (dbg_insn),
+        .dbg_retired  (dbg_retired),
+        .dbg_r3       (dbg_r3),
+        .dbg_r4       (dbg_r4),
+        .dbg_r5       (dbg_r5),
+        .dbg_halted   (dbg_halted)
+    );
+
+    // -------------------------------------------------------------------------
+    // Gekko 128-Byte Write-Gather Pipe -> GX Command Processor
+    // -------------------------------------------------------------------------
+    gekko_wgp u_wgp (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .cpu_wr_en     (wgp_wr_en),
+        .cpu_wr_size   (wgp_wr_size),
+        .cpu_wr_data   (wgp_wr_data),
+        .cpu_wr_ready  (wgp_wr_ready),
+        .wgp_flush     (wgp_flush | pi_fifo_reset_pulse),
+        .burst32_pulse (wgp_burst32),
+        .wgp_level     (wgp_level),
+        .cp_valid      (wgp_cp_valid),
+        .cp_byte       (wgp_cp_byte),
+        .cp_ready      (wgp_cp_ready)
+    );
+
+    // -------------------------------------------------------------------------
+    // CPU Address Decoder: MEM1 (0x00/0x80/0xC0) vs Flipper MMIO (0x0C/0xCC)
+    // -------------------------------------------------------------------------
+    wire is_mmio_space = (cpu_bus_addr[31:16] == 16'hCC00) || (cpu_bus_addr[31:16] == 16'h0C00);
+    wire [15:0] mmio_addr16 = cpu_bus_addr[15:0];
+
+    // 16-bit vs 32-bit MMIO Bridge FSM (cleanly splits 32-bit CPU accesses to 16-bit Flipper blocks)
+    typedef enum logic [1:0] {
+        MB_IDLE,
+        MB_HI16,
+        MB_LO16,
+        MB_DONE
+    } mmio_br_t;
+
+    mmio_br_t    mb_st;
+    logic        mmio_done_r;
+    logic [31:0] mmio_rdata_r;
+    logic [15:0] mmio_hi16_r;
+
+    // Identify 16-bit MMIO targets: CP (0x0xxx), PE (0x1xxx), VI (0x2xxx), MI (0x4xxx), DSP (0x5xxx)
+    wire mmio_is_16bit_blk = (mmio_addr16[15:12] == 4'h0) || (mmio_addr16[15:12] == 4'h1) ||
+                             (mmio_addr16[15:12] == 4'h2) || (mmio_addr16[15:12] == 4'h4) ||
+                             (mmio_addr16[15:12] == 4'h5);
+
+    logic        sub_req;
+    logic        sub_we;
+    logic [11:0] sub_off;
+    logic [15:0] sub_wdata16;
+    logic [31:0] sub_wdata32;
+
+    // Individual Block Select & Read Data
+    wire sel_cp  = sub_req && (mmio_addr16[15:12] == 4'h0);
+    wire sel_pe  = sub_req && (mmio_addr16[15:12] == 4'h1);
+    wire sel_vi  = sub_req && (mmio_addr16[15:12] == 4'h2);
+    wire sel_pi  = sub_req && (mmio_addr16[15:12] == 4'h3);
+    wire sel_mi  = sub_req && (mmio_addr16[15:12] == 4'h4);
+    wire sel_di  = sub_req && (mmio_addr16[15:10] == 6'b0110_00); // 0x6000..0x63FF
+    wire sel_si  = sub_req && (mmio_addr16[15:10] == 6'b0110_01); // 0x6400..0x67FF
+    wire sel_exi = sub_req && (mmio_addr16[15:10] == 6'b0110_10); // 0x6800..0x6BFF
+
+    logic [15:0] cp_rdata, pe_rdata, vi_rdata, mi_rdata;
+    logic [31:0] pi_rdata, di_rdata, si_rdata, exi_rdata;
+
+    logic [15:0] mux_rdata16;
+    logic [31:0] mux_rdata32;
+    always_comb begin
+        case (mmio_addr16[15:12])
+            4'h0:    mux_rdata16 = cp_rdata;
+            4'h1:    mux_rdata16 = pe_rdata;
+            4'h2:    mux_rdata16 = vi_rdata;
+            4'h4:    mux_rdata16 = mi_rdata;
+            default: mux_rdata16 = 16'd0;
+        endcase
+
+        if (mmio_addr16[15:12] == 4'h3)
+            mux_rdata32 = pi_rdata;
+        else if (mmio_addr16[15:10] == 6'b0110_00)
+            mux_rdata32 = di_rdata;
+        else if (mmio_addr16[15:10] == 6'b0110_01)
+            mux_rdata32 = si_rdata;
+        else if (mmio_addr16[15:10] == 6'b0110_10)
+            mux_rdata32 = exi_rdata;
+        else
+            mux_rdata32 = 32'd0;
+    end
+
+    // Drive sub-block requests cleanly (1 cycle for 32-bit/16-bit native; 2 cycles for 32-bit on 16-bit block)
+    always_comb begin
+        sub_req     = 1'b0;
+        sub_we      = cpu_bus_we;
+        sub_off     = mmio_addr16[11:0];
+        sub_wdata16 = cpu_bus_wdata[15:0];
+        sub_wdata32 = cpu_bus_wdata;
+
+        if (mb_st == MB_IDLE && cpu_bus_req && is_mmio_space && !mmio_done_r) begin
+            sub_req = 1'b1;
+            if (mmio_is_16bit_blk && cpu_bus_size == 3'd4) begin
+                sub_off     = {mmio_addr16[11:2], 2'b00};
+                sub_wdata16 = cpu_bus_wdata[31:16];
+            end else begin
+                sub_off     = mmio_addr16[11:0];
+                sub_wdata16 = cpu_bus_wdata[15:0];
+            end
+        end else if (mb_st == MB_LO16) begin
+            sub_req     = 1'b1;
+            sub_off     = {mmio_addr16[11:2], 2'b10};
+            sub_wdata16 = cpu_bus_wdata[15:0];
+        end
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            mb_st        <= MB_IDLE;
+            mmio_done_r  <= 1'b0;
+            mmio_rdata_r <= 32'd0;
+            mmio_hi16_r  <= 16'd0;
+        end else begin
+            mmio_done_r <= 1'b0;
+            case (mb_st)
+                MB_IDLE: begin
+                    if (cpu_bus_req && is_mmio_space && !mmio_done_r) begin
+                        if (mmio_is_16bit_blk && cpu_bus_size == 3'd4) begin
+                            mmio_hi16_r <= mux_rdata16;
+                            mb_st       <= MB_LO16;
+                        end else begin
+                            if (mmio_is_16bit_blk)
+                                mmio_rdata_r <= (cpu_bus_size == 3'd1)
+                                                ? {24'd0, mmio_addr16[0] ? mux_rdata16[7:0] : mux_rdata16[15:8]}
+                                                : {16'd0, mux_rdata16};
+                            else
+                                mmio_rdata_r <= mux_rdata32;
+                            mmio_done_r <= 1'b1;
+                            mb_st       <= MB_IDLE;
+                        end
+                    end
+                end
+
+                MB_LO16: begin
+                    mmio_rdata_r <= {mmio_hi16_r, mux_rdata16};
+                    mmio_done_r  <= 1'b1;
+                    mb_st        <= MB_IDLE;
+                end
+
+                default: mb_st <= MB_IDLE;
+            endcase
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Flipper MI + 64-bit AXI4 MEM1 Controller
+    // -------------------------------------------------------------------------
+    wire        mi_cpu_req  = cpu_bus_req && !is_mmio_space;
+    logic       mi_cpu_ready;
+    logic [31:0] mi_cpu_rdata;
+
+    logic        vi_dma_req, vi_dma_ready;
+    logic [24:0] vi_dma_addr;
+    logic [31:0] vi_dma_rdata;
+
+    logic        gx_dma_req, gx_dma_we, gx_dma_ready;
+    logic [24:0] gx_dma_addr;
+    logic [31:0] gx_dma_wdata, gx_dma_rdata;
+
+    assign cpu_bus_ready = is_mmio_space ? mmio_done_r  : mi_cpu_ready;
+    assign cpu_bus_rdata = is_mmio_space ? mmio_rdata_r : mi_cpu_rdata;
+
+    flipper_mi #(
+        .DDR_BASE_ADDR (DDR_BASE_ADDR)
+    ) u_mi (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .mmio_req      (sel_mi),
+        .mmio_we       (sub_we),
+        .mmio_off      (sub_off),
+        .mmio_wdata    (sub_wdata16),
+        .mmio_rdata    (mi_rdata),
+        .mi_irq        (irq_mi),
+        .vi_req        (vi_dma_req),
+        .vi_addr       (vi_dma_addr),
+        .vi_ready      (vi_dma_ready),
+        .vi_rdata      (vi_dma_rdata),
+        .gx_req        (gx_dma_req),
+        .gx_we         (gx_dma_we),
+        .gx_addr       (gx_dma_addr),
+        .gx_wdata      (gx_dma_wdata),
+        .gx_ready      (gx_dma_ready),
+        .gx_rdata      (gx_dma_rdata),
+        .cpu_req       (mi_cpu_req),
+        .cpu_we        (cpu_bus_we),
+        .cpu_size      (cpu_bus_size),
+        .cpu_addr      (cpu_bus_addr[24:0]),
+        .cpu_wdata     (cpu_bus_wdata),
+        .cpu_ready     (mi_cpu_ready),
+        .cpu_rdata     (mi_cpu_rdata),
+        .m_axi_awid    (m_axi_awid),
+        .m_axi_awaddr  (m_axi_awaddr),
+        .m_axi_awlen   (m_axi_awlen),
+        .m_axi_awsize  (m_axi_awsize),
+        .m_axi_awburst (m_axi_awburst),
+        .m_axi_awcache (m_axi_awcache),
+        .m_axi_awprot  (m_axi_awprot),
+        .m_axi_awvalid (m_axi_awvalid),
+        .m_axi_awready (m_axi_awready),
+        .m_axi_wdata   (m_axi_wdata),
+        .m_axi_wstrb   (m_axi_wstrb),
+        .m_axi_wlast   (m_axi_wlast),
+        .m_axi_wvalid  (m_axi_wvalid),
+        .m_axi_wready  (m_axi_wready),
+        .m_axi_bid     (m_axi_bid),
+        .m_axi_bresp   (m_axi_bresp),
+        .m_axi_bvalid  (m_axi_bvalid),
+        .m_axi_bready  (m_axi_bready),
+        .m_axi_arid    (m_axi_arid),
+        .m_axi_araddr  (m_axi_araddr),
+        .m_axi_arlen   (m_axi_arlen),
+        .m_axi_arsize  (m_axi_arsize),
+        .m_axi_arburst (m_axi_arburst),
+        .m_axi_arcache (m_axi_arcache),
+        .m_axi_arprot  (m_axi_arprot),
+        .m_axi_arvalid (m_axi_arvalid),
+        .m_axi_arready (m_axi_arready),
+        .m_axi_rid     (m_axi_rid),
+        .m_axi_rresp   (m_axi_rresp),
+        .m_axi_rdata   (m_axi_rdata),
+        .m_axi_rlast   (m_axi_rlast),
+        .m_axi_rvalid  (m_axi_rvalid),
+        .m_axi_rready  (m_axi_rready)
+    );
+
+    // -------------------------------------------------------------------------
+    // Flipper PI (Processor Interface)
+    // -------------------------------------------------------------------------
+    flipper_pi u_pi (
+        .clk                 (clk),
+        .rst_n               (rst_n),
+        .mmio_req            (sel_pi),
+        .mmio_we             (sub_we),
+        .mmio_off            (sub_off),
+        .mmio_wdata          (sub_wdata32),
+        .mmio_rdata          (pi_rdata),
+        .irq_di              (irq_di),
+        .irq_si              (irq_si),
+        .irq_exi             (irq_exi),
+        .irq_ai              (1'b0),
+        .irq_dsp             (1'b0),
+        .irq_mi              (irq_mi),
+        .irq_vi              (irq_vi),
+        .irq_pe_token        (irq_pe_token),
+        .irq_pe_finish       (irq_pe_finish),
+        .irq_cp              (irq_cp),
+        .wgp_burst32         (wgp_burst32),
+        .pi_fifo_reset_pulse (pi_fifo_reset_pulse),
+        .cpu_ext_irq         (cpu_ext_irq),
+        .pi_fifo_base_out    (pi_fifo_base_out),
+        .pi_fifo_end_out     (pi_fifo_end_out),
+        .pi_fifo_wptr_out    (pi_fifo_wptr_out)
+    );
+
+    // -------------------------------------------------------------------------
+    // Flipper VI (Video Interface: YUY2 XFB DMA -> BT.601 RGB888)
+    // -------------------------------------------------------------------------
+    logic vblank_pulse;
+
+    flipper_vi #(
+        .PIX_CLK_DIV (VI_PIX_DIV)
+    ) u_vi (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .mmio_req       (sel_vi),
+        .mmio_we        (sub_we),
+        .mmio_off       (sub_off),
+        .mmio_wdata     (sub_wdata16),
+        .mmio_rdata     (vi_rdata),
+        .dma_req        (vi_dma_req),
+        .dma_addr       (vi_dma_addr),
+        .dma_ready      (vi_dma_ready),
+        .dma_rdata      (vi_dma_rdata),
+        .vi_irq         (irq_vi),
+        .vblank_pulse   (vblank_pulse),
+        .vid_pix_ce     (vid_pix_ce),
+        .vid_r          (vid_r),
+        .vid_g          (vid_g),
+        .vid_b          (vid_b),
+        .vid_hsync      (vid_hsync),
+        .vid_vsync      (vid_vsync),
+        .vid_de         (vid_de),
+        .vid_x          (vid_x),
+        .vid_y          (vid_y),
+        .vid_frame_done (vid_frame_done)
+    );
+
+    // -------------------------------------------------------------------------
+    // Flipper EXI (External Interface: IPL/RTC/SRAM/UART)
+    // -------------------------------------------------------------------------
+    flipper_exi u_exi (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .mmio_req   (sel_exi),
+        .mmio_we    (sub_we),
+        .mmio_off   (sub_off),
+        .mmio_wdata (sub_wdata32),
+        .mmio_rdata (exi_rdata),
+        .exi_irq    (irq_exi),
+        .uart_valid (uart_valid),
+        .uart_char  (uart_char)
+    );
+
+    // -------------------------------------------------------------------------
+    // Flipper SI (Serial Interface: 4 GameCube Controller Ports)
+    // -------------------------------------------------------------------------
+    flipper_si u_si (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .mmio_req       (sel_si),
+        .mmio_we        (sub_we),
+        .mmio_off       (sub_off),
+        .mmio_wdata     (sub_wdata32),
+        .mmio_rdata     (si_rdata),
+        .pad0_connected (pad0_connected),
+        .pad0_buttons   (pad0_buttons),
+        .pad0_stick_x   (pad0_stick_x),
+        .pad0_stick_y   (pad0_stick_y),
+        .pad0_cstick_x  (pad0_cstick_x),
+        .pad0_cstick_y  (pad0_cstick_y),
+        .pad0_trig_l    (pad0_trig_l),
+        .pad0_trig_r    (pad0_trig_r),
+        .vblank_pulse   (vblank_pulse),
+        .si_irq         (irq_si)
+    );
+
+    // -------------------------------------------------------------------------
+    // Flipper DI (DVD Interface)
+    // -------------------------------------------------------------------------
+    flipper_di u_di (
+        .clk                 (clk),
+        .rst_n               (rst_n),
+        .mmio_req            (sel_di),
+        .mmio_we             (sub_we),
+        .mmio_off            (sub_off),
+        .mmio_wdata          (sub_wdata32),
+        .mmio_rdata          (di_rdata),
+        .di_irq              (irq_di),
+        .host_read_req       (di_host_read_req),
+        .host_disc_off_words (di_host_disc_off_words),
+        .host_mem_addr       (di_host_mem_addr),
+        .host_length         (di_host_length),
+        .host_read_done      (di_host_read_done)
+    );
+
+    // -------------------------------------------------------------------------
+    // Flipper GX Command Processor + PE + 56-URAM288 On-Chip EFB
+    // -------------------------------------------------------------------------
+    logic        tri_valid, tri_ready;
+    gx_tri_t     tri_pkt;
+    logic        bp_z_enable, bp_z_update, bp_color_update;
+    logic [2:0]  bp_z_func;
+    logic [1:0]  bp_cull_mode;
+    logic [9:0]  bp_scissor_x0, bp_scissor_y0, bp_scissor_x1, bp_scissor_y1;
+    logic        copy_start, copy_to_xfb, copy_clear, efb_busy;
+    logic [9:0]  copy_src_x, copy_src_y, copy_w, copy_h;
+    logic [24:0] copy_dst_addr;
+    logic [15:0] copy_stride;
+    logic [7:0]  clear_r, clear_g, clear_b;
+    logic [23:0] clear_z;
+
+    flipper_gx_cp u_gx_cp (
+        .clk             (clk),
+        .rst_n           (rst_n),
+        .cp_mmio_req     (sel_cp),
+        .cp_mmio_we      (sub_we),
+        .cp_mmio_off     (sub_off),
+        .cp_mmio_wdata   (sub_wdata16),
+        .cp_mmio_rdata   (cp_rdata),
+        .pe_mmio_req     (sel_pe),
+        .pe_mmio_we      (sub_we),
+        .pe_mmio_off     (sub_off),
+        .pe_mmio_wdata   (sub_wdata16),
+        .pe_mmio_rdata   (pe_rdata),
+        .fifo_valid      (wgp_cp_valid),
+        .fifo_byte       (wgp_cp_byte),
+        .fifo_ready      (wgp_cp_ready),
+        .tri_valid       (tri_valid),
+        .tri_ready       (tri_ready),
+        .tri_out         (tri_pkt),
+        .bp_z_enable     (bp_z_enable),
+        .bp_z_func       (bp_z_func),
+        .bp_z_update     (bp_z_update),
+        .bp_color_update (bp_color_update),
+        .bp_cull_mode    (bp_cull_mode),
+        .bp_scissor_x0   (bp_scissor_x0),
+        .bp_scissor_y0   (bp_scissor_y0),
+        .bp_scissor_x1   (bp_scissor_x1),
+        .bp_scissor_y1   (bp_scissor_y1),
+        .copy_start      (copy_start),
+        .copy_to_xfb     (copy_to_xfb),
+        .copy_clear      (copy_clear),
+        .copy_src_x      (copy_src_x),
+        .copy_src_y      (copy_src_y),
+        .copy_w          (copy_w),
+        .copy_h          (copy_h),
+        .copy_dst_addr   (copy_dst_addr),
+        .copy_stride     (copy_stride),
+        .clear_r         (clear_r),
+        .clear_g         (clear_g),
+        .clear_b         (clear_b),
+        .clear_z         (clear_z),
+        .efb_busy        (efb_busy),
+        .cp_irq          (irq_cp),
+        .pe_token_irq    (irq_pe_token),
+        .pe_finish_irq   (irq_pe_finish)
+    );
+
+    flipper_gx_efb u_gx_efb (
+        .clk             (clk),
+        .rst_n           (rst_n),
+        .tri_valid       (tri_valid),
+        .tri_ready       (tri_ready),
+        .tri_in          (tri_pkt),
+        .bp_z_enable     (bp_z_enable),
+        .bp_z_func       (bp_z_func),
+        .bp_z_update     (bp_z_update),
+        .bp_color_update (bp_color_update),
+        .bp_cull_mode    (bp_cull_mode),
+        .bp_scissor_x0   (bp_scissor_x0),
+        .bp_scissor_y0   (bp_scissor_y0),
+        .bp_scissor_x1   (bp_scissor_x1),
+        .bp_scissor_y1   (bp_scissor_y1),
+        .copy_start      (copy_start),
+        .copy_to_xfb     (copy_to_xfb),
+        .copy_clear      (copy_clear),
+        .copy_src_x      (copy_src_x),
+        .copy_src_y      (copy_src_y),
+        .copy_w          (copy_w),
+        .copy_h          (copy_h),
+        .copy_dst_addr   (copy_dst_addr),
+        .copy_stride     (copy_stride),
+        .clear_r         (clear_r),
+        .clear_g         (clear_g),
+        .clear_b         (clear_b),
+        .clear_z         (clear_z),
+        .efb_busy        (efb_busy),
+        .dma_req         (gx_dma_req),
+        .dma_we          (gx_dma_we),
+        .dma_addr        (gx_dma_addr),
+        .dma_wdata       (gx_dma_wdata),
+        .dma_ready       (gx_dma_ready)
+    );
+
+endmodule

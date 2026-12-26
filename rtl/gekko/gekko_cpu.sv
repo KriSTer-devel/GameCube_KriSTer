@@ -1,0 +1,1497 @@
+// gekko_cpu.sv — 100% PL IBM Gekko (PowerPC 750CXe) 32-bit RISC CPU Core
+// Full Big-Endian PPC32 Integer ISA + Hardware Mul/Div + SPRs/BATs/Exceptions +
+// 16 KB Locked Cache Scratchpad BRAM + IEEE-754 FPU/Paired-Singles + Write-Gather Pipe.
+`timescale 1ns / 1ps
+
+module gekko_cpu
+    import gc_types_pkg::*;
+#(
+    parameter logic [31:0] RESET_PC = 32'h8000_3100
+) (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        cpu_enable,
+
+    // External Interrupt from Flipper PI (MSR[EE] gated)
+    input  logic        ext_irq,
+
+    // Unified Big-Endian Memory / MMIO Bus Interface
+    output logic        bus_req,
+    output logic        bus_we,
+    output logic [2:0]  bus_size,     // 1, 2, or 4 bytes
+    output logic [31:0] bus_addr,     // Virtual/Physical address
+    output logic [31:0] bus_wdata,    // Right-aligned value (sz=1:[7:0], sz=2:[15:0], sz=4:[31:0])
+    input  logic        bus_ready,
+    input  logic [31:0] bus_rdata,
+
+    // Write-Gather Pipe Direct Fast-Path (0xCC00_8000 / WPAR)
+    output logic        wgp_wr_en,
+    output logic [2:0]  wgp_wr_size,
+    output logic [31:0] wgp_wr_data,
+    input  logic        wgp_wr_ready,
+    output logic        wgp_flush,
+
+    // Debug / Verification Telemetry
+    output logic [31:0] dbg_pc,
+    output logic [31:0] dbg_insn,
+    output logic        dbg_retired,
+    output logic [31:0] dbg_r3,
+    output logic [31:0] dbg_r4,
+    output logic [31:0] dbg_r5,
+    output logic        dbg_halted
+);
+
+    // -------------------------------------------------------------------------
+    // Architectural Registers
+    // -------------------------------------------------------------------------
+    logic [31:0] gpr [0:31];
+    logic [31:0] pc;
+    logic [31:0] cr;
+    logic [31:0] xer;   // [31]=SO, [30]=OV, [29]=CA
+    logic [31:0] lr;
+    logic [31:0] ctr;
+    logic [31:0] msr;
+    logic [63:0] tb;    // 64-bit Timebase (TBU/TBL)
+    logic [31:0] dec;   // 32-bit Decrementer
+    logic        dec_pending;
+    logic [31:0] srr0, srr1, dar, dsisr;
+    logic [31:0] sprg [0:3];
+    logic [31:0] hid0, hid1, hid2, wpar, l2cr;
+    logic [31:0] ibat_u [0:3], ibat_l [0:3];
+    logic [31:0] dbat_u [0:3], dbat_l [0:3];
+    logic [31:0] gqr [0:7];
+
+    // 16 KB Locked D-Cache Scratchpad (0xE000_0000..0xE000_3FFF -> 4 RAMB36E2)
+    (* ram_style = "block" *) logic [31:0] lcache_mem [0:4095];
+
+    assign dbg_pc = pc;
+    assign dbg_r3 = gpr[3];
+    assign dbg_r4 = gpr[4];
+    assign dbg_r5 = gpr[5];
+
+    // -------------------------------------------------------------------------
+    // FPU / Paired-Singles Execution Unit
+    // -------------------------------------------------------------------------
+    logic        fpu_req_valid;
+    logic [5:0]  fpu_req_opcd;
+    logic [9:0]  fpu_req_xo;
+    logic [4:0]  fpu_req_frd, fpu_req_fra, fpu_req_frb, fpu_req_frc;
+    logic        fpu_req_rc;
+    logic        fpr_wr_en;
+    logic [4:0]  fpr_wr_idx;
+    logic [63:0] fpr_wr_data;
+    logic [4:0]  fpr_rd_idx;
+    logic [63:0] fpr_rd_data;
+    logic        fpu_resp_valid;
+    logic        fpu_resp_cr_we;
+    logic [2:0]  fpu_resp_cr_field;
+    logic [3:0]  fpu_resp_cr_val;
+    logic [31:0] fpscr_val;
+
+    gekko_fpu_ps u_fpu_ps (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .req_valid     (fpu_req_valid),
+        .req_opcd      (fpu_req_opcd),
+        .req_xo        (fpu_req_xo),
+        .req_frd       (fpu_req_frd),
+        .req_fra       (fpu_req_fra),
+        .req_frb       (fpu_req_frb),
+        .req_frc       (fpu_req_frc),
+        .req_rc        (fpu_req_rc),
+        .fpr_wr_en     (fpr_wr_en),
+        .fpr_wr_idx    (fpr_wr_idx),
+        .fpr_wr_data   (fpr_wr_data),
+        .fpr_rd_idx    (fpr_rd_idx),
+        .fpr_rd_data   (fpr_rd_data),
+        .resp_valid    (fpu_resp_valid),
+        .resp_cr_we    (fpu_resp_cr_we),
+        .resp_cr_field (fpu_resp_cr_field),
+        .resp_cr_val   (fpu_resp_cr_val),
+        .fpscr_out     (fpscr_val)
+    );
+
+    // -------------------------------------------------------------------------
+    // Helper Functions (Rotate, Mask, CLZ, CR0, Byte Swap)
+    // -------------------------------------------------------------------------
+    function automatic logic [31:0] rotl32(input logic [31:0] v, input logic [4:0] sh);
+        if (sh == 5'd0)
+            rotl32 = v;
+        else
+            rotl32 = (v << sh) | (v >> (6'd32 - {1'b0, sh}));
+    endfunction
+
+    function automatic logic [31:0] ppc_mask(input logic [4:0] mb, input logic [4:0] me);
+        integer p;
+        logic [31:0] m;
+        begin
+            m = 32'd0;
+            for (p = 0; p < 32; p = p + 1) begin
+                if (mb <= me) begin
+                    if (p >= mb && p <= me) m[31 - p] = 1'b1;
+                end else begin
+                    if (p >= mb || p <= me) m[31 - p] = 1'b1;
+                end
+            end
+            ppc_mask = m;
+        end
+    endfunction
+
+    function automatic logic [31:0] cntlzw32(input logic [31:0] v);
+        integer i;
+        logic [31:0] c;
+        logic found;
+        begin
+            c = 32'd0;
+            found = 1'b0;
+            for (i = 31; i >= 0; i = i - 1) begin
+                if (!found) begin
+                    if (v[i]) found = 1'b1;
+                    else      c = c + 32'd1;
+                end
+            end
+            cntlzw32 = c;
+        end
+    endfunction
+
+    function automatic logic [3:0] calc_cr0(input logic [31:0] val, input logic so);
+        if (val == 32'd0)
+            calc_cr0 = {3'b001, so};
+        else if (val[31])
+            calc_cr0 = {3'b100, so};
+        else
+            calc_cr0 = {3'b010, so};
+    endfunction
+
+    function automatic logic [31:0] bswap32(input logic [31:0] v);
+        bswap32 = {v[7:0], v[15:8], v[23:16], v[31:24]};
+    endfunction
+
+    function automatic logic [15:0] bswap16(input logic [15:0] v);
+        bswap16 = {v[7:0], v[15:8]};
+    endfunction
+
+    // -------------------------------------------------------------------------
+    // CPU FSM States
+    // -------------------------------------------------------------------------
+    typedef enum logic [3:0] {
+        ST_FETCH_REQ,
+        ST_FETCH_WAIT,
+        ST_EXEC,
+        ST_MEM_WAIT,
+        ST_MEM_HI_WAIT,   // 2nd 32-bit word for lfd / stfd / psq
+        ST_MULTI_LOOP,    // lmw / stmw / dcbz loop
+        ST_DIV_EXEC,      // 32-cycle hardware divider
+        ST_FPU_WAIT,      // Wait for FPU/PS completion
+        ST_WGP_WAIT,      // Wait for WGP ready
+        ST_LCACHE_RD      // 1-cycle BRAM read for 16 KB Locked Cache
+    } cpu_state_t;
+
+    cpu_state_t  state;
+    logic [31:0] insn;
+
+    // Instruction Field Decode
+    wire [5:0]  opcd  = insn[31:26];
+    wire [4:0]  rD    = insn[25:21];
+    wire [4:0]  rS    = insn[25:21];
+    wire [4:0]  rA    = insn[20:16];
+    wire [4:0]  rB    = insn[15:11];
+    wire [4:0]  rC    = insn[10:6];
+    wire [4:0]  sh_f  = insn[15:11];
+    wire [4:0]  mb_f  = insn[10:6];
+    wire [4:0]  me_f  = insn[5:1];
+    wire        rc_f  = insn[0];
+    wire        oe_f  = insn[10];
+    wire [8:0]  xo9   = insn[9:1];
+    wire [9:0]  xo10  = insn[10:1];
+    wire [15:0] imm16 = insn[15:0];
+    wire [31:0] simm  = {{16{insn[15]}}, insn[15:0]};
+    wire [31:0] uimm  = {16'd0, insn[15:0]};
+    wire [2:0]  crfD  = insn[25:23];
+    wire [2:0]  crfS  = insn[20:18];
+    wire [9:0]  spr_n = {insn[15:11], insn[20:16]};
+
+    wire [31:0] val_ra0 = (rA == 5'd0) ? 32'd0 : gpr[rA];
+    wire [31:0] val_ra  = gpr[rA];
+    wire [31:0] val_rb  = gpr[rB];
+    wire [31:0] val_rs  = gpr[rS];
+
+    // Memory / Multi / Divider working registers
+    logic [31:0] mem_ea;
+    logic [2:0]  mem_sz;
+    logic        mem_is_load;
+    logic        mem_sign_ext;
+    logic        mem_bswap;
+    logic        mem_update;
+    logic        mem_is_fp;
+    logic        mem_is_fp64;
+    logic [4:0]  mem_reg;
+    logic [4:0]  mem_ra;
+    logic [31:0] mem_wval;
+    logic [31:0] mem_hi_word;
+
+    // Multi-word (lmw/stmw/dcbz) registers
+    logic        multi_is_load;
+    logic        multi_is_dcbz;
+    logic [4:0]  multi_reg;
+    logic [3:0]  multi_cnt;
+    logic [31:0] multi_ea;
+    logic        multi_wait;
+
+    // Hardware Divider Registers
+    logic        div_signed;
+    logic        div_rc;
+    logic        div_oe;
+    logic        div_neg_q;
+    logic [4:0]  div_rd;
+    logic [5:0]  div_step;
+    logic [31:0] div_dividend;
+    logic [31:0] div_divisor;
+    logic [31:0] div_rem;
+    logic [31:0] div_quot;
+    logic        div_zero;
+    logic        div_ovf;
+
+    // Locked Cache read working reg
+    logic [31:0] lc_rdata_reg;
+
+    // Interrupt detection (MSR[EE] = bit 15)
+    wire irq_take_ext = msr[15] && ext_irq;
+    wire irq_take_dec = msr[15] && dec_pending;
+
+    // Helper to check if EA hits 16 KB Locked Cache (0xE000_0000..0xE000_3FFF)
+    function automatic logic is_lcache_addr(input logic [31:0] a);
+        is_lcache_addr = (a[31:14] == 18'h38000);
+    endfunction
+
+    // Helper to check if EA hits Write-Gather Pipe (WPAR[31:5] == 0xCC00_8000..0xCC00_801F)
+    function automatic logic is_wgp_addr(input logic [31:0] a, input logic [31:0] wp);
+        is_wgp_addr = (a[31:5] == wp[31:5]);
+    endfunction
+
+    // -------------------------------------------------------------------------
+    // Main Sequential Execution Engine
+    // -------------------------------------------------------------------------
+    integer i;
+    logic [32:0] sum33;
+    logic [31:0] alu_res;
+    logic [63:0] mul_u64;
+    logic signed [63:0] mul_s64;
+    logic        ov_flag;
+    logic        bo_ctr_ok, bo_cr_ok, take_br;
+    logic [31:0] next_ctr;
+    logic [31:0] br_target;
+    logic [3:0]  cmp_bits;
+    logic [31:0] ea_calc;
+    logic [4:0]  sh_amt;
+    logic [31:0] rot_val, mask_val;
+    logic [31:0] spr_rval;
+    logic [31:0] load_word;
+    logic [31:0] load_val;
+    logic [31:0] new_cr;
+    logic [32:0] div_sub;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state       <= ST_FETCH_REQ;
+            pc          <= RESET_PC;
+            insn        <= 32'h6000_0000; // nop
+            for (i = 0; i < 32; i = i + 1) gpr[i] <= 32'd0;
+            cr          <= 32'd0;
+            xer         <= 32'd0;
+            lr          <= 32'd0;
+            ctr         <= 32'd0;
+            msr         <= 32'h0000_2030; // FP=1, IR=1, DR=1, EE=0
+            tb          <= 64'd0;
+            dec         <= 32'h7FFF_FFFF;
+            dec_pending <= 1'b0;
+            srr0        <= 32'd0;
+            srr1        <= 32'd0;
+            dar         <= 32'd0;
+            dsisr       <= 32'd0;
+            for (i = 0; i < 4; i = i + 1) begin
+                sprg[i]   <= 32'd0;
+                ibat_u[i] <= 32'd0; ibat_l[i] <= 32'd0;
+                dbat_u[i] <= 32'd0; dbat_l[i] <= 32'd0;
+            end
+            for (i = 0; i < 8; i = i + 1) gqr[i] <= 32'd0;
+            hid0        <= 32'h0011_C464;
+            hid1        <= 32'h8000_0000;
+            hid2        <= 32'h6000_0000; // PSE=1, WPE=1
+            wpar        <= 32'hCC00_8000;
+            l2cr        <= 32'd0;
+
+            bus_req     <= 1'b0;
+            bus_we      <= 1'b0;
+            bus_size    <= 3'd4;
+            bus_addr    <= 32'd0;
+            bus_wdata   <= 32'd0;
+
+            wgp_wr_en   <= 1'b0;
+            wgp_wr_size <= 3'd4;
+            wgp_wr_data <= 32'd0;
+            wgp_flush   <= 1'b0;
+
+            fpu_req_valid <= 1'b0;
+            fpu_req_opcd  <= 6'd0;
+            fpu_req_xo    <= 10'd0;
+            fpu_req_frd   <= 5'd0;
+            fpu_req_fra   <= 5'd0;
+            fpu_req_frb   <= 5'd0;
+            fpu_req_frc   <= 5'd0;
+            fpu_req_rc    <= 1'b0;
+            fpr_wr_en     <= 1'b0;
+            fpr_wr_idx    <= 5'd0;
+            fpr_wr_data   <= 64'd0;
+            fpr_rd_idx    <= 5'd0;
+
+            mem_ea        <= 32'd0;
+            mem_sz        <= 3'd4;
+            mem_is_load   <= 1'b0;
+            mem_sign_ext  <= 1'b0;
+            mem_bswap     <= 1'b0;
+            mem_update    <= 1'b0;
+            mem_is_fp     <= 1'b0;
+            mem_is_fp64   <= 1'b0;
+            mem_reg       <= 5'd0;
+            mem_ra        <= 5'd0;
+            mem_wval      <= 32'd0;
+            mem_hi_word   <= 32'd0;
+
+            multi_is_load <= 1'b0;
+            multi_is_dcbz <= 1'b0;
+            multi_reg     <= 5'd0;
+            multi_cnt     <= 4'd0;
+            multi_ea      <= 32'd0;
+            multi_wait    <= 1'b0;
+
+            div_signed    <= 1'b0;
+            div_rc        <= 1'b0;
+            div_oe        <= 1'b0;
+            div_neg_q     <= 1'b0;
+            div_rd        <= 5'd0;
+            div_step      <= 6'd0;
+            div_dividend  <= 32'd0;
+            div_divisor   <= 32'd0;
+            div_rem       <= 32'd0;
+            div_quot      <= 32'd0;
+            div_zero      <= 1'b0;
+            div_ovf       <= 1'b0;
+            lc_rdata_reg  <= 32'd0;
+
+            dbg_insn    <= 32'd0;
+            dbg_retired <= 1'b0;
+            dbg_halted  <= 1'b0;
+        end else begin
+            // Clear 1-cycle pulses
+            dbg_retired   <= 1'b0;
+            wgp_wr_en     <= 1'b0;
+            wgp_flush     <= 1'b0;
+            fpu_req_valid <= 1'b0;
+            fpr_wr_en     <= 1'b0;
+
+            // Free-running Timebase & Decrementer when enabled
+            if (cpu_enable) begin
+                tb <= tb + 64'd1;
+                if (dec == 32'd0) begin
+                    dec <= 32'hFFFF_FFFF;
+                    dec_pending <= 1'b1;
+                end else begin
+                    dec <= dec - 32'd1;
+                end
+            end
+
+            case (state)
+                // -------------------------------------------------------------
+                // FETCH
+                // -------------------------------------------------------------
+                ST_FETCH_REQ: begin
+                    if (cpu_enable && !dbg_halted) begin
+                        if (irq_take_ext) begin
+                            srr0 <= pc;
+                            srr1 <= msr & 32'h0000_FF73;
+                            msr  <= msr & ~32'h0000_8000; // Clear EE
+                            pc   <= msr[6] ? 32'hFFF0_0500 : 32'h8000_0500;
+                        end else if (irq_take_dec) begin
+                            dec_pending <= 1'b0;
+                            srr0 <= pc;
+                            srr1 <= msr & 32'h0000_FF73;
+                            msr  <= msr & ~32'h0000_8000;
+                            pc   <= msr[6] ? 32'hFFF0_0900 : 32'h8000_0900;
+                        end else begin
+                            bus_req  <= 1'b1;
+                            bus_we   <= 1'b0;
+                            bus_size <= 3'd4;
+                            bus_addr <= pc;
+                            state    <= ST_FETCH_WAIT;
+                        end
+                    end
+                end
+
+                ST_FETCH_WAIT: begin
+                    if (bus_ready) begin
+                        bus_req  <= 1'b0;
+                        insn     <= bus_rdata;
+                        dbg_insn <= bus_rdata;
+                        fpr_rd_idx <= bus_rdata[25:21]; // Pre-index FPR for stfs/stfd
+                        state    <= ST_EXEC;
+                    end
+                end
+
+                // -------------------------------------------------------------
+                // EXECUTE
+                // -------------------------------------------------------------
+                ST_EXEC: begin
+                    // Default: advance PC by 4 and return to FETCH
+                    pc          <= pc + 32'd4;
+                    dbg_retired <= 1'b1;
+                    state       <= ST_FETCH_REQ;
+
+                    case (opcd)
+                        // -----------------------------------------------------
+                        // op 3: twi (trap word immediate — used as sim halt if twi 31,0,0)
+                        // -----------------------------------------------------
+                        6'd3: begin
+                            if (insn == 32'h0FE0_0000) begin
+                                dbg_halted <= 1'b1;
+                                pc         <= pc;
+                            end
+                        end
+
+                        // -----------------------------------------------------
+                        // op 4: Gekko Paired-Singles (ps_*)
+                        // -----------------------------------------------------
+                        6'd4: begin
+                            fpu_req_valid <= 1'b1;
+                            fpu_req_opcd  <= 6'd4;
+                            fpu_req_xo    <= xo10;
+                            fpu_req_frd   <= rD;
+                            fpu_req_fra   <= rA;
+                            fpu_req_frb   <= rB;
+                            fpu_req_frc   <= rC;
+                            fpu_req_rc    <= rc_f;
+                            dbg_retired   <= 1'b0;
+                            state         <= ST_FPU_WAIT;
+                        end
+
+                        // -----------------------------------------------------
+                        // op 7: mulli
+                        // -----------------------------------------------------
+                        6'd7: begin
+                            mul_s64 = $signed({{32{val_ra[31]}}, val_ra}) * $signed({{32{simm[31]}}, simm});
+                            gpr[rD] <= mul_s64[31:0];
+                        end
+
+                        // -----------------------------------------------------
+                        // op 8: subfic (rD = simm - rA, CA = carry(~rA + simm + 1))
+                        // -----------------------------------------------------
+                        6'd8: begin
+                            sum33   = {1'b0, ~val_ra} + {1'b0, simm} + 33'd1;
+                            gpr[rD] <= sum33[31:0];
+                            xer[29] <= sum33[32];
+                        end
+
+                        // -----------------------------------------------------
+                        // op 10: cmpli
+                        // -----------------------------------------------------
+                        6'd10: begin
+                            if (val_ra < uimm)      cmp_bits = {3'b100, xer[31]};
+                            else if (val_ra > uimm) cmp_bits = {3'b010, xer[31]};
+                            else                    cmp_bits = {3'b001, xer[31]};
+                            cr[31 - 4*crfD -: 4] <= cmp_bits;
+                        end
+
+                        // -----------------------------------------------------
+                        // op 11: cmpi
+                        // -----------------------------------------------------
+                        6'd11: begin
+                            if ($signed(val_ra) < $signed(simm))      cmp_bits = {3'b100, xer[31]};
+                            else if ($signed(val_ra) > $signed(simm)) cmp_bits = {3'b010, xer[31]};
+                            else                                      cmp_bits = {3'b001, xer[31]};
+                            cr[31 - 4*crfD -: 4] <= cmp_bits;
+                        end
+
+                        // -----------------------------------------------------
+                        // op 12 / 13: addic / addic.
+                        // -----------------------------------------------------
+                        6'd12, 6'd13: begin
+                            sum33   = {1'b0, val_ra} + {1'b0, simm};
+                            gpr[rD] <= sum33[31:0];
+                            xer[29] <= sum33[32];
+                            if (opcd == 6'd13)
+                                cr[31:28] <= calc_cr0(sum33[31:0], xer[31]);
+                        end
+
+                        // -----------------------------------------------------
+                        // op 14: addi (li when rA==0)
+                        // -----------------------------------------------------
+                        6'd14: begin
+                            gpr[rD] <= val_ra0 + simm;
+                        end
+
+                        // -----------------------------------------------------
+                        // op 15: addis (lis when rA==0)
+                        // -----------------------------------------------------
+                        6'd15: begin
+                            gpr[rD] <= val_ra0 + {imm16, 16'd0};
+                        end
+
+                        // -----------------------------------------------------
+                        // op 16: bc / bca / bcl / bcla
+                        // -----------------------------------------------------
+                        6'd16: begin
+                            next_ctr  = rD[2] ? ctr : (ctr - 32'd1);
+                            if (!rD[2]) ctr <= next_ctr;
+                            bo_ctr_ok = rD[2] || ((next_ctr != 32'd0) ^ rD[1]);
+                            bo_cr_ok  = rD[4] || (cr[31 - rA] == rD[3]);
+                            take_br   = bo_ctr_ok && bo_cr_ok;
+                            if (insn[0]) lr <= pc + 32'd4;
+                            br_target = {{16{insn[15]}}, insn[15:2], 2'b00};
+                            if (take_br)
+                                pc <= insn[1] ? br_target : (pc + br_target);
+                        end
+
+                        // -----------------------------------------------------
+                        // op 17: sc (System Call -> vector 0x0C00)
+                        // -----------------------------------------------------
+                        6'd17: begin
+                            srr0 <= pc + 32'd4;
+                            srr1 <= msr & 32'h0000_FF73;
+                            msr  <= msr & ~32'h0000_8000;
+                            pc   <= msr[6] ? 32'hFFF0_0C00 : 32'h8000_0C00;
+                        end
+
+                        // -----------------------------------------------------
+                        // op 18: b / ba / bl / bla
+                        // -----------------------------------------------------
+                        6'd18: begin
+                            if (insn[0]) lr <= pc + 32'd4;
+                            br_target = {{6{insn[25]}}, insn[25:2], 2'b00};
+                            pc <= insn[1] ? br_target : (pc + br_target);
+                        end
+
+                        // -----------------------------------------------------
+                        // op 19: CR Logical, bclr, bcctr, rfi, isync
+                        // -----------------------------------------------------
+                        6'd19: begin
+                            case (xo10)
+                                10'd0: begin // mcrf
+                                    cr[31 - 4*crfD -: 4] <= cr[31 - 4*crfS -: 4];
+                                end
+                                10'd16: begin // bclr / bclrl
+                                    next_ctr  = rD[2] ? ctr : (ctr - 32'd1);
+                                    if (!rD[2]) ctr <= next_ctr;
+                                    bo_ctr_ok = rD[2] || ((next_ctr != 32'd0) ^ rD[1]);
+                                    bo_cr_ok  = rD[4] || (cr[31 - rA] == rD[3]);
+                                    if (insn[0]) lr <= pc + 32'd4;
+                                    if (bo_ctr_ok && bo_cr_ok)
+                                        pc <= {lr[31:2], 2'b00};
+                                end
+                                10'd33:  cr[31 - rD] <= ~(cr[31 - rA] | cr[31 - rB]);  // crnor
+                                10'd50: begin // rfi
+                                    msr <= (msr & ~32'h0000_FF73) | (srr1 & 32'h0000_FF73);
+                                    pc  <= {srr0[31:2], 2'b00};
+                                end
+                                10'd129: cr[31 - rD] <= cr[31 - rA] & ~cr[31 - rB];    // crandc
+                                10'd150: ;                                             // isync
+                                10'd193: cr[31 - rD] <= cr[31 - rA] ^ cr[31 - rB];     // crxor
+                                10'd225: cr[31 - rD] <= ~(cr[31 - rA] & cr[31 - rB]);  // crnand
+                                10'd257: cr[31 - rD] <= cr[31 - rA] & cr[31 - rB];     // crand
+                                10'd289: cr[31 - rD] <= ~(cr[31 - rA] ^ cr[31 - rB]);  // creqv
+                                10'd417: cr[31 - rD] <= cr[31 - rA] | ~cr[31 - rB];    // crorc
+                                10'd449: cr[31 - rD] <= cr[31 - rA] | cr[31 - rB];     // cror
+                                10'd528: begin // bcctr / bcctrl
+                                    bo_cr_ok = rD[4] || (cr[31 - rA] == rD[3]);
+                                    if (insn[0]) lr <= pc + 32'd4;
+                                    if (bo_cr_ok)
+                                        pc <= {ctr[31:2], 2'b00};
+                                end
+                                default: ;
+                            endcase
+                        end
+
+                        // -----------------------------------------------------
+                        // op 20: rlwimi / rlwimi.
+                        // -----------------------------------------------------
+                        6'd20: begin
+                            rot_val  = rotl32(val_rs, sh_f);
+                            mask_val = ppc_mask(mb_f, me_f);
+                            alu_res  = (rot_val & mask_val) | (val_ra & ~mask_val);
+                            gpr[rA] <= alu_res;
+                            if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                        end
+
+                        // -----------------------------------------------------
+                        // op 21: rlwinm / rlwinm.
+                        // -----------------------------------------------------
+                        6'd21: begin
+                            rot_val  = rotl32(val_rs, sh_f);
+                            mask_val = ppc_mask(mb_f, me_f);
+                            alu_res  = rot_val & mask_val;
+                            gpr[rA] <= alu_res;
+                            if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                        end
+
+                        // -----------------------------------------------------
+                        // op 23: rlwnm / rlwnm.
+                        // -----------------------------------------------------
+                        6'd23: begin
+                            rot_val  = rotl32(val_rs, val_rb[4:0]);
+                            mask_val = ppc_mask(mb_f, me_f);
+                            alu_res  = rot_val & mask_val;
+                            gpr[rA] <= alu_res;
+                            if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                        end
+
+                        // -----------------------------------------------------
+                        // op 24..29: Immediate Logic (ori, oris, xori, xoris, andi., andis.)
+                        // -----------------------------------------------------
+                        6'd24: gpr[rA] <= val_rs | uimm;
+                        6'd25: gpr[rA] <= val_rs | {imm16, 16'd0};
+                        6'd26: gpr[rA] <= val_rs ^ uimm;
+                        6'd27: gpr[rA] <= val_rs ^ {imm16, 16'd0};
+                        6'd28: begin
+                            alu_res  = val_rs & uimm;
+                            gpr[rA]  <= alu_res;
+                            cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                        end
+                        6'd29: begin
+                            alu_res  = val_rs & {imm16, 16'd0};
+                            gpr[rA]  <= alu_res;
+                            cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                        end
+
+                        // -----------------------------------------------------
+                        // op 31: Extended ALU / Compare / SPR / Indexed Mem
+                        // -----------------------------------------------------
+                        6'd31: begin
+                            case (xo10)
+                                10'd0: begin // cmp
+                                    if ($signed(val_ra) < $signed(val_rb))      cmp_bits = {3'b100, xer[31]};
+                                    else if ($signed(val_ra) > $signed(val_rb)) cmp_bits = {3'b010, xer[31]};
+                                    else                                        cmp_bits = {3'b001, xer[31]};
+                                    cr[31 - 4*crfD -: 4] <= cmp_bits;
+                                end
+                                10'd32: begin // cmpl
+                                    if (val_ra < val_rb)      cmp_bits = {3'b100, xer[31]};
+                                    else if (val_ra > val_rb) cmp_bits = {3'b010, xer[31]};
+                                    else                      cmp_bits = {3'b001, xer[31]};
+                                    cr[31 - 4*crfD -: 4] <= cmp_bits;
+                                end
+                                10'd19: begin // mfcr
+                                    gpr[rD] <= cr;
+                                end
+                                10'd83: begin // mfmsr
+                                    gpr[rD] <= msr;
+                                end
+                                10'd144: begin // mtcrf
+                                    new_cr = cr;
+                                    for (i = 0; i < 8; i = i + 1) begin
+                                        if (insn[19 - i])
+                                            new_cr[31 - 4*i -: 4] = val_rs[31 - 4*i -: 4];
+                                    end
+                                    cr <= new_cr;
+                                end
+                                10'd146: begin // mtmsr
+                                    msr <= val_rs;
+                                end
+                                10'd24: begin // slw
+                                    alu_res = val_rb[5] ? 32'd0 : (val_rs << val_rb[4:0]);
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd26: begin // cntlzw
+                                    alu_res = cntlzw32(val_rs);
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd28: begin // and
+                                    alu_res = val_rs & val_rb;
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd60: begin // andc
+                                    alu_res = val_rs & ~val_rb;
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd124: begin // nor
+                                    alu_res = ~(val_rs | val_rb);
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd284: begin // eqv
+                                    alu_res = ~(val_rs ^ val_rb);
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd316: begin // xor
+                                    alu_res = val_rs ^ val_rb;
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd412: begin // orc
+                                    alu_res = val_rs | ~val_rb;
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd444: begin // or
+                                    alu_res = val_rs | val_rb;
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd476: begin // nand
+                                    alu_res = ~(val_rs & val_rb);
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd512: begin // mcrxr
+                                    cr[31 - 4*crfD -: 4] <= xer[31:28];
+                                    xer[31:28]           <= 4'd0;
+                                end
+                                10'd536: begin // srw
+                                    alu_res = val_rb[5] ? 32'd0 : (val_rs >> val_rb[4:0]);
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd792: begin // sraw
+                                    if (val_rb[5]) begin
+                                        alu_res = {32{val_rs[31]}};
+                                        xer[29] <= val_rs[31];
+                                    end else begin
+                                        alu_res = $signed(val_rs) >>> val_rb[4:0];
+                                        xer[29] <= val_rs[31] && ((val_rs & ((32'd1 << val_rb[4:0]) - 32'd1)) != 32'd0);
+                                    end
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd824: begin // srawi
+                                    alu_res = $signed(val_rs) >>> sh_f;
+                                    xer[29] <= val_rs[31] && ((val_rs & ((32'd1 << sh_f) - 32'd1)) != 32'd0);
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd922: begin // extsh
+                                    alu_res = {{16{val_rs[15]}}, val_rs[15:0]};
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+                                10'd954: begin // extsb
+                                    alu_res = {{24{val_rs[7]}}, val_rs[7:0]};
+                                    gpr[rA] <= alu_res;
+                                    if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                                end
+
+                                // ---------------------------------------------
+                                // SPR Read / Write & Timebase
+                                // ---------------------------------------------
+                                10'd339, 10'd371: begin // mfspr / mftb
+                                    case (spr_n)
+                                        10'd1:   spr_rval = xer;
+                                        10'd8:   spr_rval = lr;
+                                        10'd9:   spr_rval = ctr;
+                                        10'd18:  spr_rval = dsisr;
+                                        10'd19:  spr_rval = dar;
+                                        10'd22:  spr_rval = dec;
+                                        10'd26:  spr_rval = srr0;
+                                        10'd27:  spr_rval = srr1;
+                                        10'd268: spr_rval = tb[31:0];
+                                        10'd269: spr_rval = tb[63:32];
+                                        10'd272: spr_rval = sprg[0];
+                                        10'd273: spr_rval = sprg[1];
+                                        10'd274: spr_rval = sprg[2];
+                                        10'd275: spr_rval = sprg[3];
+                                        10'd287: spr_rval = GEKKO_PVR_VALUE;
+                                        10'd528: spr_rval = ibat_u[0]; 10'd529: spr_rval = ibat_l[0];
+                                        10'd530: spr_rval = ibat_u[1]; 10'd531: spr_rval = ibat_l[1];
+                                        10'd532: spr_rval = ibat_u[2]; 10'd533: spr_rval = ibat_l[2];
+                                        10'd534: spr_rval = ibat_u[3]; 10'd535: spr_rval = ibat_l[3];
+                                        10'd536: spr_rval = dbat_u[0]; 10'd537: spr_rval = dbat_l[0];
+                                        10'd538: spr_rval = dbat_u[1]; 10'd539: spr_rval = dbat_l[1];
+                                        10'd540: spr_rval = dbat_u[2]; 10'd541: spr_rval = dbat_l[2];
+                                        10'd542: spr_rval = dbat_u[3]; 10'd543: spr_rval = dbat_l[3];
+                                        10'd912: spr_rval = gqr[0]; 10'd913: spr_rval = gqr[1];
+                                        10'd914: spr_rval = gqr[2]; 10'd915: spr_rval = gqr[3];
+                                        10'd916: spr_rval = gqr[4]; 10'd917: spr_rval = gqr[5];
+                                        10'd918: spr_rval = gqr[6]; 10'd919: spr_rval = gqr[7];
+                                        10'd920: spr_rval = hid2;
+                                        10'd921: spr_rval = wpar;
+                                        10'd1008: spr_rval = hid0;
+                                        10'd1009: spr_rval = hid1;
+                                        10'd1017: spr_rval = l2cr;
+                                        default:  spr_rval = 32'd0;
+                                    endcase
+                                    gpr[rD] <= spr_rval;
+                                end
+
+                                10'd467: begin // mtspr
+                                    case (spr_n)
+                                        10'd1:   xer      <= val_rs;
+                                        10'd8:   lr       <= val_rs;
+                                        10'd9:   ctr      <= val_rs;
+                                        10'd18:  dsisr    <= val_rs;
+                                        10'd19:  dar      <= val_rs;
+                                        10'd22:  begin dec <= val_rs; dec_pending <= 1'b0; end
+                                        10'd26:  srr0     <= val_rs;
+                                        10'd27:  srr1     <= val_rs;
+                                        10'd272: sprg[0]  <= val_rs;
+                                        10'd273: sprg[1]  <= val_rs;
+                                        10'd274: sprg[2]  <= val_rs;
+                                        10'd275: sprg[3]  <= val_rs;
+                                        10'd284: tb[31:0] <= val_rs;
+                                        10'd285: tb[63:32]<= val_rs;
+                                        10'd528: ibat_u[0]<= val_rs; 10'd529: ibat_l[0]<= val_rs;
+                                        10'd530: ibat_u[1]<= val_rs; 10'd531: ibat_l[1]<= val_rs;
+                                        10'd532: ibat_u[2]<= val_rs; 10'd533: ibat_l[2]<= val_rs;
+                                        10'd534: ibat_u[3]<= val_rs; 10'd535: ibat_l[3]<= val_rs;
+                                        10'd536: dbat_u[0]<= val_rs; 10'd537: dbat_l[0]<= val_rs;
+                                        10'd538: dbat_u[1]<= val_rs; 10'd539: dbat_l[1]<= val_rs;
+                                        10'd540: dbat_u[2]<= val_rs; 10'd541: dbat_l[2]<= val_rs;
+                                        10'd542: dbat_u[3]<= val_rs; 10'd543: dbat_l[3]<= val_rs;
+                                        10'd912: gqr[0]   <= val_rs; 10'd913: gqr[1]   <= val_rs;
+                                        10'd914: gqr[2]   <= val_rs; 10'd915: gqr[3]   <= val_rs;
+                                        10'd916: gqr[4]   <= val_rs; 10'd917: gqr[5]   <= val_rs;
+                                        10'd918: gqr[6]   <= val_rs; 10'd919: gqr[7]   <= val_rs;
+                                        10'd920: hid2     <= val_rs;
+                                        10'd921: begin wpar <= val_rs & 32'hFFFF_FFE0; wgp_flush <= 1'b1; end
+                                        10'd1008: hid0    <= val_rs;
+                                        10'd1017: l2cr    <= val_rs;
+                                        default: ;
+                                    endcase
+                                end
+
+                                // ---------------------------------------------
+                                // Cache / Sync / Barriers
+                                // ---------------------------------------------
+                                10'd54, 10'd86, 10'd246, 10'd278, 10'd470, 10'd598, 10'd854, 10'd982: ; // dcbst/dcbf/dcbtst/dcbt/dcbi/sync/eieio/icbi
+
+                                10'd1014: begin // dcbz (zero 32-byte aligned line)
+                                    ea_calc       = (val_ra0 + val_rb) & 32'hFFFF_FFE0;
+                                    multi_is_load <= 1'b0;
+                                    multi_is_dcbz <= 1'b1;
+                                    multi_cnt     <= 4'd8; // 8 x 4B = 32 bytes
+                                    multi_ea      <= ea_calc;
+                                    multi_wait    <= 1'b0;
+                                    dbg_retired   <= 1'b0;
+                                    state         <= ST_MULTI_LOOP;
+                                end
+
+                                // ---------------------------------------------
+                                // Indexed Loads & Stores (lwzx/lwzux/lbzx/lhzx/lhax/stwx/stbx/sthx/lwbrx/lhbrx/stwbrx/sthbrx)
+                                // ---------------------------------------------
+                                10'd23, 10'd55, 10'd87, 10'd119, 10'd279, 10'd311, 10'd343, 10'd375,
+                                10'd534, 10'd790: begin
+                                    ea_calc      = val_ra0 + val_rb;
+                                    mem_ea       <= ea_calc;
+                                    mem_is_load  <= 1'b1;
+                                    mem_is_fp    <= 1'b0;
+                                    mem_is_fp64  <= 1'b0;
+                                    mem_reg      <= rD;
+                                    mem_ra       <= rA;
+                                    mem_update   <= (xo10 == 10'd55 || xo10 == 10'd119 || xo10 == 10'd311 || xo10 == 10'd375);
+                                    mem_sign_ext <= (xo10 == 10'd343 || xo10 == 10'd375);
+                                    mem_bswap    <= (xo10 == 10'd534 || xo10 == 10'd790);
+                                    mem_sz       <= (xo10 == 10'd87  || xo10 == 10'd119) ? 3'd1 :
+                                                    (xo10 == 10'd279 || xo10 == 10'd311 || xo10 == 10'd343 || xo10 == 10'd375 || xo10 == 10'd790) ? 3'd2 : 3'd4;
+                                    dbg_retired  <= 1'b0;
+                                    if (is_lcache_addr(ea_calc)) begin
+                                        lc_rdata_reg <= lcache_mem[ea_calc[13:2]];
+                                        state        <= ST_LCACHE_RD;
+                                    end else begin
+                                        bus_req  <= 1'b1;
+                                        bus_we   <= 1'b0;
+                                        bus_size <= (xo10 == 10'd87  || xo10 == 10'd119) ? 3'd1 :
+                                                    (xo10 == 10'd279 || xo10 == 10'd311 || xo10 == 10'd343 || xo10 == 10'd375 || xo10 == 10'd790) ? 3'd2 : 3'd4;
+                                        bus_addr <= ea_calc;
+                                        state    <= ST_MEM_WAIT;
+                                    end
+                                end
+
+                                10'd151, 10'd183, 10'd215, 10'd247, 10'd407, 10'd439, 10'd662, 10'd918: begin
+                                    ea_calc     = val_ra0 + val_rb;
+                                    mem_ea      <= ea_calc;
+                                    mem_is_load <= 1'b0;
+                                    mem_is_fp   <= 1'b0;
+                                    mem_is_fp64 <= 1'b0;
+                                    mem_ra      <= rA;
+                                    mem_update  <= (xo10 == 10'd183 || xo10 == 10'd247 || xo10 == 10'd439);
+                                    mem_sz      <= (xo10 == 10'd215 || xo10 == 10'd247) ? 3'd1 :
+                                                   (xo10 == 10'd407 || xo10 == 10'd439 || xo10 == 10'd918) ? 3'd2 : 3'd4;
+                                    mem_wval    <= (xo10 == 10'd662) ? bswap32(val_rs) :
+                                                   (xo10 == 10'd918) ? {16'd0, bswap16(val_rs[15:0])} : val_rs;
+                                    dbg_retired <= 1'b0;
+                                    if (is_wgp_addr(ea_calc, wpar)) begin
+                                        state <= ST_WGP_WAIT;
+                                    end else if (is_lcache_addr(ea_calc)) begin
+                                        // Locked cache write
+                                        if (xo10 == 10'd215 || xo10 == 10'd247) begin
+                                            case (ea_calc[1:0])
+                                                2'd0: lcache_mem[ea_calc[13:2]][31:24] <= val_rs[7:0];
+                                                2'd1: lcache_mem[ea_calc[13:2]][23:16] <= val_rs[7:0];
+                                                2'd2: lcache_mem[ea_calc[13:2]][15:8]  <= val_rs[7:0];
+                                                2'd3: lcache_mem[ea_calc[13:2]][7:0]   <= val_rs[7:0];
+                                            endcase
+                                        end else if (xo10 == 10'd407 || xo10 == 10'd439 || xo10 == 10'd918) begin
+                                            if (ea_calc[1] == 1'b0)
+                                                lcache_mem[ea_calc[13:2]][31:16] <= (xo10 == 10'd918) ? bswap16(val_rs[15:0]) : val_rs[15:0];
+                                            else
+                                                lcache_mem[ea_calc[13:2]][15:0]  <= (xo10 == 10'd918) ? bswap16(val_rs[15:0]) : val_rs[15:0];
+                                        end else begin
+                                            lcache_mem[ea_calc[13:2]] <= (xo10 == 10'd662) ? bswap32(val_rs) : val_rs;
+                                        end
+                                        if (xo10 == 10'd183 || xo10 == 10'd247 || xo10 == 10'd439)
+                                            gpr[rA] <= ea_calc;
+                                        dbg_retired <= 1'b1;
+                                        state       <= ST_FETCH_REQ;
+                                    end else begin
+                                        bus_req   <= 1'b1;
+                                        bus_we    <= 1'b1;
+                                        bus_size  <= (xo10 == 10'd215 || xo10 == 10'd247) ? 3'd1 :
+                                                     (xo10 == 10'd407 || xo10 == 10'd439 || xo10 == 10'd918) ? 3'd2 : 3'd4;
+                                        bus_addr  <= ea_calc;
+                                        bus_wdata <= (xo10 == 10'd662) ? bswap32(val_rs) :
+                                                     (xo10 == 10'd918) ? {16'd0, bswap16(val_rs[15:0])} : val_rs;
+                                        state     <= ST_MEM_WAIT;
+                                    end
+                                end
+
+                                // ---------------------------------------------
+                                // XO-Form Arithmetic (9-bit XO in insn[9:1], OE=insn[10])
+                                // ---------------------------------------------
+                                default: begin
+                                    case (xo9)
+                                        9'd8: begin // subfc
+                                            sum33   = {1'b0, ~val_ra} + {1'b0, val_rb} + 33'd1;
+                                            ov_flag = ((~val_ra[31] == val_rb[31]) && (sum33[31] != val_rb[31]));
+                                            gpr[rD] <= sum33[31:0];
+                                            xer[29] <= sum33[32];
+                                            if (oe_f) begin xer[30] <= ov_flag; if (ov_flag) xer[31] <= 1'b1; end
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31] | (oe_f & ov_flag));
+                                        end
+                                        9'd10: begin // addc
+                                            sum33   = {1'b0, val_ra} + {1'b0, val_rb};
+                                            ov_flag = ((val_ra[31] == val_rb[31]) && (sum33[31] != val_ra[31]));
+                                            gpr[rD] <= sum33[31:0];
+                                            xer[29] <= sum33[32];
+                                            if (oe_f) begin xer[30] <= ov_flag; if (ov_flag) xer[31] <= 1'b1; end
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31] | (oe_f & ov_flag));
+                                        end
+                                        9'd11: begin // mulhwu
+                                            mul_u64 = {32'd0, val_ra} * {32'd0, val_rb};
+                                            gpr[rD] <= mul_u64[63:32];
+                                            if (rc_f) cr[31:28] <= calc_cr0(mul_u64[63:32], xer[31]);
+                                        end
+                                        9'd40: begin // subf (rB - rA)
+                                            sum33   = {1'b0, ~val_ra} + {1'b0, val_rb} + 33'd1;
+                                            ov_flag = ((~val_ra[31] == val_rb[31]) && (sum33[31] != val_rb[31]));
+                                            gpr[rD] <= sum33[31:0];
+                                            if (oe_f) begin xer[30] <= ov_flag; if (ov_flag) xer[31] <= 1'b1; end
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31] | (oe_f & ov_flag));
+                                        end
+                                        9'd75: begin // mulhw
+                                            mul_s64 = $signed({{32{val_ra[31]}}, val_ra}) * $signed({{32{val_rb[31]}}, val_rb});
+                                            gpr[rD] <= mul_s64[63:32];
+                                            if (rc_f) cr[31:28] <= calc_cr0(mul_s64[63:32], xer[31]);
+                                        end
+                                        9'd104: begin // neg
+                                            alu_res = (~val_ra) + 32'd1;
+                                            ov_flag = (val_ra == 32'h8000_0000);
+                                            gpr[rD] <= alu_res;
+                                            if (oe_f) begin xer[30] <= ov_flag; if (ov_flag) xer[31] <= 1'b1; end
+                                            if (rc_f) cr[31:28] <= calc_cr0(alu_res, xer[31] | (oe_f & ov_flag));
+                                        end
+                                        9'd136: begin // subfe
+                                            sum33   = {1'b0, ~val_ra} + {1'b0, val_rb} + {32'd0, xer[29]};
+                                            gpr[rD] <= sum33[31:0];
+                                            xer[29] <= sum33[32];
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31]);
+                                        end
+                                        9'd138: begin // adde
+                                            sum33   = {1'b0, val_ra} + {1'b0, val_rb} + {32'd0, xer[29]};
+                                            gpr[rD] <= sum33[31:0];
+                                            xer[29] <= sum33[32];
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31]);
+                                        end
+                                        9'd200: begin // subfze
+                                            sum33   = {1'b0, ~val_ra} + {32'd0, xer[29]};
+                                            gpr[rD] <= sum33[31:0];
+                                            xer[29] <= sum33[32];
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31]);
+                                        end
+                                        9'd202: begin // addze
+                                            sum33   = {1'b0, val_ra} + {32'd0, xer[29]};
+                                            gpr[rD] <= sum33[31:0];
+                                            xer[29] <= sum33[32];
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31]);
+                                        end
+                                        9'd232: begin // subfme
+                                            sum33   = {1'b0, ~val_ra} + 33'h0_FFFF_FFFF + {32'd0, xer[29]};
+                                            gpr[rD] <= sum33[31:0];
+                                            xer[29] <= sum33[32];
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31]);
+                                        end
+                                        9'd234: begin // addme
+                                            sum33   = {1'b0, val_ra} + 33'h0_FFFF_FFFF + {32'd0, xer[29]};
+                                            gpr[rD] <= sum33[31:0];
+                                            xer[29] <= sum33[32];
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31]);
+                                        end
+                                        9'd235: begin // mullw
+                                            mul_s64 = $signed({{32{val_ra[31]}}, val_ra}) * $signed({{32{val_rb[31]}}, val_rb});
+                                            gpr[rD] <= mul_s64[31:0];
+                                            ov_flag = (mul_s64[63:32] != {32{mul_s64[31]}});
+                                            if (oe_f) begin xer[30] <= ov_flag; if (ov_flag) xer[31] <= 1'b1; end
+                                            if (rc_f) cr[31:28] <= calc_cr0(mul_s64[31:0], xer[31] | (oe_f & ov_flag));
+                                        end
+                                        9'd266: begin // add
+                                            sum33   = {1'b0, val_ra} + {1'b0, val_rb};
+                                            ov_flag = ((val_ra[31] == val_rb[31]) && (sum33[31] != val_ra[31]));
+                                            gpr[rD] <= sum33[31:0];
+                                            if (oe_f) begin xer[30] <= ov_flag; if (ov_flag) xer[31] <= 1'b1; end
+                                            if (rc_f) cr[31:28] <= calc_cr0(sum33[31:0], xer[31] | (oe_f & ov_flag));
+                                        end
+                                        9'd459, 9'd491: begin // divwu (459) / divw (491)
+                                            div_signed <= (xo9 == 9'd491);
+                                            div_rc     <= rc_f;
+                                            div_oe     <= oe_f;
+                                            div_rd     <= rD;
+                                            div_step   <= 6'd32;
+                                            div_rem    <= 32'd0;
+                                            div_quot   <= 32'd0;
+                                            div_zero   <= (val_rb == 32'd0);
+                                            div_ovf    <= (xo9 == 9'd491) && (val_ra == 32'h8000_0000) && (val_rb == 32'hFFFF_FFFF);
+                                            if (xo9 == 9'd491) begin
+                                                div_neg_q    <= val_ra[31] ^ val_rb[31];
+                                                div_dividend <= val_ra[31] ? (~val_ra + 32'd1) : val_ra;
+                                                div_divisor  <= val_rb[31] ? (~val_rb + 32'd1) : val_rb;
+                                            end else begin
+                                                div_neg_q    <= 1'b0;
+                                                div_dividend <= val_ra;
+                                                div_divisor  <= val_rb;
+                                            end
+                                            dbg_retired <= 1'b0;
+                                            state       <= ST_DIV_EXEC;
+                                        end
+                                        default: ;
+                                    endcase
+                                end
+                            endcase
+                        end
+
+                        // -----------------------------------------------------
+                        // op 32..35, 40..43: D-Form Integer Loads (lwz/lwzu/lbz/lbzu/lhz/lhzu/lha/lhau)
+                        // -----------------------------------------------------
+                        6'd32, 6'd33, 6'd34, 6'd35, 6'd40, 6'd41, 6'd42, 6'd43: begin
+                            ea_calc      = val_ra0 + simm;
+                            mem_ea       <= ea_calc;
+                            mem_is_load  <= 1'b1;
+                            mem_is_fp    <= 1'b0;
+                            mem_is_fp64  <= 1'b0;
+                            mem_reg      <= rD;
+                            mem_ra       <= rA;
+                            mem_update   <= opcd[0]; // 33, 35, 41, 43
+                            mem_sign_ext <= (opcd == 6'd42 || opcd == 6'd43);
+                            mem_bswap    <= 1'b0;
+                            mem_sz       <= (opcd == 6'd34 || opcd == 6'd35) ? 3'd1 :
+                                            (opcd >= 6'd40)                  ? 3'd2 : 3'd4;
+                            dbg_retired  <= 1'b0;
+                            if (is_lcache_addr(ea_calc)) begin
+                                lc_rdata_reg <= lcache_mem[ea_calc[13:2]];
+                                state        <= ST_LCACHE_RD;
+                            end else begin
+                                bus_req  <= 1'b1;
+                                bus_we   <= 1'b0;
+                                bus_size <= (opcd == 6'd34 || opcd == 6'd35) ? 3'd1 :
+                                            (opcd >= 6'd40)                  ? 3'd2 : 3'd4;
+                                bus_addr <= ea_calc;
+                                state    <= ST_MEM_WAIT;
+                            end
+                        end
+
+                        // -----------------------------------------------------
+                        // op 36..39, 44..45: D-Form Integer Stores (stw/stwu/stb/stbu/sth/sthu)
+                        // -----------------------------------------------------
+                        6'd36, 6'd37, 6'd38, 6'd39, 6'd44, 6'd45: begin
+                            ea_calc     = val_ra0 + simm;
+                            mem_ea      <= ea_calc;
+                            mem_is_load <= 1'b0;
+                            mem_is_fp   <= 1'b0;
+                            mem_is_fp64 <= 1'b0;
+                            mem_ra      <= rA;
+                            mem_update  <= opcd[0]; // 37, 39, 45
+                            mem_sz      <= (opcd == 6'd38 || opcd == 6'd39) ? 3'd1 :
+                                           (opcd == 6'd44 || opcd == 6'd45) ? 3'd2 : 3'd4;
+                            mem_wval    <= val_rs;
+                            dbg_retired <= 1'b0;
+                            if (is_wgp_addr(ea_calc, wpar)) begin
+                                state <= ST_WGP_WAIT;
+                            end else if (is_lcache_addr(ea_calc)) begin
+                                if (opcd == 6'd38 || opcd == 6'd39) begin
+                                    case (ea_calc[1:0])
+                                        2'd0: lcache_mem[ea_calc[13:2]][31:24] <= val_rs[7:0];
+                                        2'd1: lcache_mem[ea_calc[13:2]][23:16] <= val_rs[7:0];
+                                        2'd2: lcache_mem[ea_calc[13:2]][15:8]  <= val_rs[7:0];
+                                        2'd3: lcache_mem[ea_calc[13:2]][7:0]   <= val_rs[7:0];
+                                    endcase
+                                end else if (opcd == 6'd44 || opcd == 6'd45) begin
+                                    if (ea_calc[1] == 1'b0)
+                                        lcache_mem[ea_calc[13:2]][31:16] <= val_rs[15:0];
+                                    else
+                                        lcache_mem[ea_calc[13:2]][15:0]  <= val_rs[15:0];
+                                end else begin
+                                    lcache_mem[ea_calc[13:2]] <= val_rs;
+                                end
+                                if (opcd[0]) gpr[rA] <= ea_calc;
+                                dbg_retired <= 1'b1;
+                                state       <= ST_FETCH_REQ;
+                            end else begin
+                                bus_req   <= 1'b1;
+                                bus_we    <= 1'b1;
+                                bus_size  <= (opcd == 6'd38 || opcd == 6'd39) ? 3'd1 :
+                                             (opcd == 6'd44 || opcd == 6'd45) ? 3'd2 : 3'd4;
+                                bus_addr  <= ea_calc;
+                                bus_wdata <= val_rs;
+                                state     <= ST_MEM_WAIT;
+                            end
+                        end
+
+                        // -----------------------------------------------------
+                        // op 46 / 47: lmw / stmw
+                        // -----------------------------------------------------
+                        6'd46, 6'd47: begin
+                            multi_is_load <= (opcd == 6'd46);
+                            multi_is_dcbz <= 1'b0;
+                            multi_reg     <= rD;
+                            multi_ea      <= val_ra0 + simm;
+                            multi_wait    <= 1'b0;
+                            dbg_retired   <= 1'b0;
+                            state         <= ST_MULTI_LOOP;
+                        end
+
+                        // -----------------------------------------------------
+                        // op 48..55: Floating-Point Loads/Stores (lfs/lfsu/lfd/lfdu/stfs/stfsu/stfd/stfdu)
+                        // -----------------------------------------------------
+                        6'd48, 6'd49, 6'd50, 6'd51: begin
+                            ea_calc     = val_ra0 + simm;
+                            mem_ea      <= ea_calc;
+                            mem_is_load <= 1'b1;
+                            mem_is_fp   <= 1'b1;
+                            mem_is_fp64 <= (opcd == 6'd50 || opcd == 6'd51);
+                            mem_reg     <= rD;
+                            mem_ra      <= rA;
+                            mem_update  <= opcd[0];
+                            mem_sz      <= 3'd4;
+                            bus_req     <= 1'b1;
+                            bus_we      <= 1'b0;
+                            bus_size    <= 3'd4;
+                            bus_addr    <= ea_calc;
+                            dbg_retired <= 1'b0;
+                            state       <= ST_MEM_WAIT;
+                        end
+
+                        6'd52, 6'd53, 6'd54, 6'd55: begin
+                            ea_calc     = val_ra0 + simm;
+                            mem_ea      <= ea_calc;
+                            mem_is_load <= 1'b0;
+                            mem_is_fp   <= 1'b1;
+                            mem_is_fp64 <= (opcd == 6'd54 || opcd == 6'd55);
+                            mem_reg     <= rS;
+                            mem_ra      <= rA;
+                            mem_update  <= opcd[0];
+                            mem_sz      <= 3'd4;
+                            mem_wval    <= fpr_rd_data[63:32];
+                            mem_hi_word <= fpr_rd_data[31:0]; // 2nd word for stfd
+                            dbg_retired <= 1'b0;
+                            if (is_wgp_addr(ea_calc, wpar)) begin
+                                state <= ST_WGP_WAIT;
+                            end else begin
+                                bus_req   <= 1'b1;
+                                bus_we    <= 1'b1;
+                                bus_size  <= 3'd4;
+                                bus_addr  <= ea_calc;
+                                bus_wdata <= fpr_rd_data[63:32];
+                                state     <= ST_MEM_WAIT;
+                            end
+                        end
+
+                        // -----------------------------------------------------
+                        // op 56 / 57: psq_l / psq_lu (12-bit signed disp, F32 mode)
+                        // -----------------------------------------------------
+                        6'd56, 6'd57: begin
+                            ea_calc     = val_ra0 + {{20{insn[11]}}, insn[11:0]};
+                            mem_ea      <= ea_calc;
+                            mem_is_load <= 1'b1;
+                            mem_is_fp   <= 1'b1;
+                            mem_is_fp64 <= !insn[15]; // W=0 -> load 2 floats (ps0, ps1), W=1 -> load 1 float
+                            mem_reg     <= rD;
+                            mem_ra      <= rA;
+                            mem_update  <= opcd[0];
+                            mem_sz      <= 3'd4;
+                            bus_req     <= 1'b1;
+                            bus_we      <= 1'b0;
+                            bus_size    <= 3'd4;
+                            bus_addr    <= ea_calc;
+                            dbg_retired <= 1'b0;
+                            state       <= ST_MEM_WAIT;
+                        end
+
+                        // -----------------------------------------------------
+                        // op 60 / 61: psq_st / psq_stu (12-bit signed disp, F32 mode)
+                        // -----------------------------------------------------
+                        6'd60, 6'd61: begin
+                            ea_calc     = val_ra0 + {{20{insn[11]}}, insn[11:0]};
+                            mem_ea      <= ea_calc;
+                            mem_is_load <= 1'b0;
+                            mem_is_fp   <= 1'b1;
+                            mem_is_fp64 <= !insn[15]; // W=0 -> store 2 floats
+                            mem_reg     <= rS;
+                            mem_ra      <= rA;
+                            mem_update  <= opcd[0];
+                            mem_sz      <= 3'd4;
+                            mem_wval    <= fpr_rd_data[63:32];
+                            mem_hi_word <= fpr_rd_data[31:0];
+                            dbg_retired <= 1'b0;
+                            if (is_wgp_addr(ea_calc, wpar)) begin
+                                state <= ST_WGP_WAIT;
+                            end else begin
+                                bus_req   <= 1'b1;
+                                bus_we    <= 1'b1;
+                                bus_size  <= 3'd4;
+                                bus_addr  <= ea_calc;
+                                bus_wdata <= fpr_rd_data[63:32];
+                                state     <= ST_MEM_WAIT;
+                            end
+                        end
+
+                        // -----------------------------------------------------
+                        // op 59 / 63: IEEE-754 Single / Misc FPU
+                        // -----------------------------------------------------
+                        6'd59, 6'd63: begin
+                            fpu_req_valid <= 1'b1;
+                            fpu_req_opcd  <= opcd;
+                            fpu_req_xo    <= xo10;
+                            fpu_req_frd   <= rD;
+                            fpu_req_fra   <= rA;
+                            fpu_req_frb   <= rB;
+                            fpu_req_frc   <= rC;
+                            fpu_req_rc    <= rc_f;
+                            dbg_retired   <= 1'b0;
+                            state         <= ST_FPU_WAIT;
+                        end
+
+                        default: ; // NOP / unimplemented hint
+                    endcase
+                end
+
+                // -------------------------------------------------------------
+                // LOCKED CACHE 1-CYCLE READ COMPLETION
+                // -------------------------------------------------------------
+                ST_LCACHE_RD: begin
+                    case (mem_sz)
+                        3'd1: begin
+                            case (mem_ea[1:0])
+                                2'd0: load_val = {24'd0, lc_rdata_reg[31:24]};
+                                2'd1: load_val = {24'd0, lc_rdata_reg[23:16]};
+                                2'd2: load_val = {24'd0, lc_rdata_reg[15:8]};
+                                2'd3: load_val = {24'd0, lc_rdata_reg[7:0]};
+                            endcase
+                        end
+                        3'd2: begin
+                            load_word = mem_ea[1] ? {16'd0, lc_rdata_reg[15:0]} : {16'd0, lc_rdata_reg[31:16]};
+                            if (mem_bswap)
+                                load_val = {16'd0, bswap16(load_word[15:0])};
+                            else if (mem_sign_ext)
+                                load_val = {{16{load_word[15]}}, load_word[15:0]};
+                            else
+                                load_val = load_word;
+                        end
+                        default: begin
+                            load_val = mem_bswap ? bswap32(lc_rdata_reg) : lc_rdata_reg;
+                        end
+                    endcase
+                    gpr[mem_reg] <= load_val;
+                    if (mem_update) gpr[mem_ra] <= mem_ea;
+                    dbg_retired <= 1'b1;
+                    state       <= ST_FETCH_REQ;
+                end
+
+                // -------------------------------------------------------------
+                // WRITE-GATHER PIPE WRITE HANDSHAKE
+                // -------------------------------------------------------------
+                ST_WGP_WAIT: begin
+                    if (wgp_wr_ready) begin
+                        wgp_wr_en   <= 1'b1;
+                        wgp_wr_size <= mem_sz;
+                        wgp_wr_data <= mem_wval;
+                        if (mem_is_fp && mem_is_fp64) begin
+                            // Push 2nd 32-bit float to WGP on next cycle
+                            mem_is_fp64 <= 1'b0;
+                            mem_wval    <= mem_hi_word;
+                        end else begin
+                            if (mem_update) gpr[mem_ra] <= mem_ea;
+                            dbg_retired <= 1'b1;
+                            state       <= ST_FETCH_REQ;
+                        end
+                    end
+                end
+
+                // -------------------------------------------------------------
+                // BUS MEMORY LOAD / STORE WAIT
+                // -------------------------------------------------------------
+                ST_MEM_WAIT: begin
+                    if (bus_ready) begin
+                        bus_req <= 1'b0;
+                        if (mem_is_load) begin
+                            if (mem_is_fp) begin
+                                if (mem_is_fp64) begin
+                                    mem_hi_word <= bus_rdata;
+                                    bus_req     <= 1'b1;
+                                    bus_we      <= 1'b0;
+                                    bus_size    <= 3'd4;
+                                    bus_addr    <= mem_ea + 32'd4;
+                                    state       <= ST_MEM_HI_WAIT;
+                                end else begin
+                                    // lfs / psq_l(W=1): replicate single float into ps0 & ps1 (psq W=1 puts 1.0f in ps1)
+                                    fpr_wr_en   <= 1'b1;
+                                    fpr_wr_idx  <= mem_reg;
+                                    fpr_wr_data <= (opcd == 6'd56 || opcd == 6'd57)
+                                                   ? {bus_rdata, 32'h3F80_0000}
+                                                   : {bus_rdata, bus_rdata};
+                                    if (mem_update) gpr[mem_ra] <= mem_ea;
+                                    dbg_retired <= 1'b1;
+                                    state       <= ST_FETCH_REQ;
+                                end
+                            end else begin
+                                case (mem_sz)
+                                    3'd1: load_val = {24'd0, bus_rdata[7:0]};
+                                    3'd2: begin
+                                        if (mem_bswap)
+                                            load_val = {16'd0, bswap16(bus_rdata[15:0])};
+                                        else if (mem_sign_ext)
+                                            load_val = {{16{bus_rdata[15]}}, bus_rdata[15:0]};
+                                        else
+                                            load_val = {16'd0, bus_rdata[15:0]};
+                                    end
+                                    default: load_val = mem_bswap ? bswap32(bus_rdata) : bus_rdata;
+                                endcase
+                                gpr[mem_reg] <= load_val;
+                                if (mem_update) gpr[mem_ra] <= mem_ea;
+                                dbg_retired <= 1'b1;
+                                state       <= ST_FETCH_REQ;
+                            end
+                        end else begin
+                            // Store complete
+                            if (mem_is_fp && mem_is_fp64) begin
+                                bus_req   <= 1'b1;
+                                bus_we    <= 1'b1;
+                                bus_size  <= 3'd4;
+                                bus_addr  <= mem_ea + 32'd4;
+                                bus_wdata <= mem_hi_word;
+                                state     <= ST_MEM_HI_WAIT;
+                            end else begin
+                                if (mem_update) gpr[mem_ra] <= mem_ea;
+                                dbg_retired <= 1'b1;
+                                state       <= ST_FETCH_REQ;
+                            end
+                        end
+                    end
+                end
+
+                ST_MEM_HI_WAIT: begin
+                    if (bus_ready) begin
+                        bus_req <= 1'b0;
+                        if (mem_is_load) begin
+                            fpr_wr_en   <= 1'b1;
+                            fpr_wr_idx  <= mem_reg;
+                            fpr_wr_data <= {mem_hi_word, bus_rdata};
+                        end
+                        if (mem_update) gpr[mem_ra] <= mem_ea;
+                        dbg_retired <= 1'b1;
+                        state       <= ST_FETCH_REQ;
+                    end
+                end
+
+                // -------------------------------------------------------------
+                // MULTI-WORD LOOP (lmw / stmw / dcbz)
+                // -------------------------------------------------------------
+                ST_MULTI_LOOP: begin
+                    if (!multi_wait) begin
+                        bus_req   <= 1'b1;
+                        bus_we    <= !multi_is_load;
+                        bus_size  <= 3'd4;
+                        bus_addr  <= multi_ea;
+                        bus_wdata <= multi_is_dcbz ? 32'd0 : gpr[multi_reg];
+                        multi_wait <= 1'b1;
+                    end else if (bus_ready) begin
+                        bus_req    <= 1'b0;
+                        multi_wait <= 1'b0;
+                        if (multi_is_dcbz) begin
+                            if (multi_cnt == 4'd1) begin
+                                dbg_retired <= 1'b1;
+                                state       <= ST_FETCH_REQ;
+                            end else begin
+                                multi_cnt <= multi_cnt - 4'd1;
+                                multi_ea  <= multi_ea + 32'd4;
+                            end
+                        end else begin
+                            if (multi_is_load) gpr[multi_reg] <= bus_rdata;
+                            if (multi_reg == 5'd31) begin
+                                dbg_retired <= 1'b1;
+                                state       <= ST_FETCH_REQ;
+                            end else begin
+                                multi_reg <= multi_reg + 5'd1;
+                                multi_ea  <= multi_ea + 32'd4;
+                            end
+                        end
+                    end
+                end
+
+                // -------------------------------------------------------------
+                // 32-CYCLE HARDWARE DIVIDER (divw / divwu)
+                // -------------------------------------------------------------
+                ST_DIV_EXEC: begin
+                    if (div_zero || div_ovf) begin
+                        gpr[div_rd] <= 32'd0;
+                        if (div_oe) begin xer[30] <= 1'b1; xer[31] <= 1'b1; end
+                        if (div_rc) cr[31:28] <= calc_cr0(32'd0, xer[31] | div_oe);
+                        dbg_retired <= 1'b1;
+                        state       <= ST_FETCH_REQ;
+                    end else if (div_step > 6'd0) begin
+                        div_sub = {div_rem, div_dividend[31]} - {1'b0, div_divisor};
+                        if (!div_sub[32]) begin
+                            div_rem  <= div_sub[31:0];
+                            div_quot <= {div_quot[30:0], 1'b1};
+                        end else begin
+                            div_rem  <= {div_rem[30:0], div_dividend[31]};
+                            div_quot <= {div_quot[30:0], 1'b0};
+                        end
+                        div_dividend <= {div_dividend[30:0], 1'b0};
+                        div_step     <= div_step - 6'd1;
+                    end else begin
+                        alu_res = (div_signed && div_neg_q) ? (~div_quot + 32'd1) : div_quot;
+                        gpr[div_rd] <= alu_res;
+                        if (div_oe) xer[30] <= 1'b0;
+                        if (div_rc) cr[31:28] <= calc_cr0(alu_res, xer[31]);
+                        dbg_retired <= 1'b1;
+                        state       <= ST_FETCH_REQ;
+                    end
+                end
+
+                // -------------------------------------------------------------
+                // FPU / PAIRED-SINGLES COMPLETION WAIT
+                // -------------------------------------------------------------
+                ST_FPU_WAIT: begin
+                    if (fpu_resp_valid) begin
+                        if (fpu_resp_cr_we)
+                            cr[31 - 4*fpu_resp_cr_field -: 4] <= fpu_resp_cr_val;
+                        dbg_retired <= 1'b1;
+                        state       <= ST_FETCH_REQ;
+                    end
+                end
+
+                default: state <= ST_FETCH_REQ;
+            endcase
+        end
+    end
+
+endmodule

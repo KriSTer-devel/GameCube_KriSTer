@@ -1,0 +1,33 @@
+# Build outputs & simulation scratch (kept under /data/misterplex/kv260-cores/builds-gc/)
+build/
+obj_dir/
+*.vcd
+*.fst
+*.log
+*.jou
+*.str
+*.pb
+*.dcp
+*.bit
+*.bit.bin
+*.bin
+*.xsa
+*.png
+*.ppm
+
+# Commercial images, BIOS, ROMs — NEVER commit
+*.iso
+*.gcm
+*.dol
+*.elf
+*.ciso
+*.rvz
+*.gcz
+*ipl*
+*bios*
+*.raw
+
+# Python / Editor
+__pycache__/
+*.pyc
+.DS_Store
