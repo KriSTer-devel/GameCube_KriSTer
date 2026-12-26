@@ -78,6 +78,11 @@
 
 #define V_BLEND_PHYS               0xFD4AA000UL
 #define AV_BUF_PHYS                0xFD4AB000UL
+#define AUD_MIXER_PHYS             0xFD4AC000UL
+#define AUD_MIXER_VOLUME           (0x000 / 4)
+#define AUD_MIXER_VOLUME_NO_SCALE  0x20002000U
+#define AUD_MIXER_META_DATA        (0x004 / 4)
+#define AUD_SOFT_RESET             (0xC00 / 4)
 #define V_BLEND_SET_GLOBAL_ALPHA   (0x00C / 4)
 #define V_BLEND_OUTPUT_VID_FMT     (0x014 / 4)
 #define V_BLEND_LAYER0_CTRL        (0x018 / 4)
@@ -111,6 +116,7 @@
 #define REG_UART_FIFO      (0x48 / 4) /* [8]=valid, [7:0]=char */
 #define REG_VI_DIM         (0x50 / 4) /* [31:16]=W, [15:0]=H */
 #define REG_VI_CRC         (0x54 / 4)
+#define REG_DBG_AUDIO      (0x58 / 4) /* [31:16]=peak_abs_pcm, [15:0]=sample_cnt */
 
 static volatile int g_run = 1;
 static void on_sig(int s) { (void)s; g_run = 0; }
@@ -342,6 +348,8 @@ typedef struct {
     volatile uint32_t *dptx;
     volatile uint32_t *blend;
     volatile uint32_t *avbuf;
+    volatile uint32_t *aud;
+    uint32_t aud_vol, aud_meta, aud_srst;
     uint32_t dp_aud_ctrl, dp_aud_ch, dp_m_aud, dp_n_aud, dp_aud_info[8];
     uint32_t av_output, av_clk_src, av_live_cfg, av_live_sf[3];
     uint32_t bl_alpha, bl_out_fmt, bl_l0_ctrl, bl_l1_ctrl;
@@ -353,7 +361,11 @@ static int dp_enable_live_video(int memfd, dp_live_state_t *s) {
     s->dptx  = map_page(memfd, DP_TX_PHYS);
     s->blend = map_page(memfd, V_BLEND_PHYS);
     s->avbuf = map_page(memfd, AV_BUF_PHYS);
-    if (!s->dptx || !s->blend || !s->avbuf) return -1;
+    s->aud   = map_page(memfd, AUD_MIXER_PHYS);
+    if (!s->dptx || !s->blend || !s->avbuf || !s->aud) return -1;
+    s->aud_vol  = s->aud[AUD_MIXER_VOLUME];
+    s->aud_meta = s->aud[AUD_MIXER_META_DATA];
+    s->aud_srst = s->aud[AUD_SOFT_RESET];
 
     s->dp_aud_ctrl = s->dptx[DP_TX_AUDIO_CONTROL];
     s->dp_aud_ch   = s->dptx[DP_TX_AUDIO_CHANNELS];
@@ -395,6 +407,10 @@ static int dp_enable_live_video(int memfd, dp_live_state_t *s) {
     s->dptx[DP_TX_AUDIO_INFO_DATA0 + 0] = 0x481B8400u;
     s->dptx[DP_TX_AUDIO_INFO_DATA0 + 1] = 0x00000001u;
     for (int i = 2; i < 8; i++) s->dptx[DP_TX_AUDIO_INFO_DATA0 + i] = 0x0u;
+    /* Unmute ZynqMP DisplayPort Audio Mixer (0xFD4AC000): release soft reset & set 1.0x gain */
+    s->aud[AUD_SOFT_RESET]        = s->aud_srst & ~0x1u;
+    s->aud[AUD_MIXER_META_DATA]   = 0x0u; /* pass through PL IEC 60958 channel status */
+    s->aud[AUD_MIXER_VOLUME]      = AUD_MIXER_VOLUME_NO_SCALE;
     s->dptx[DP_TX_AUDIO_CONTROL]  = 0x1u; /* Enable DP TX Audio */
 
     s->blend[V_BLEND_OUTPUT_VID_FMT]   = 0x0u;
@@ -414,9 +430,9 @@ static int dp_enable_live_video(int memfd, dp_live_state_t *s) {
     usleep(1000);
     s->avbuf[AV_BUF_SRST_REG] = 0x0u;
     s->active = true;
-    printf("[ag_gc_host] DisplayPort switched to PL Live Video + Live Audio (AV_OUT=0x%08X CLK=0x%X AUD_CTRL=0x%X M=%u N=%u BW=0x%02X)\n",
+    printf("[ag_gc_host] DisplayPort switched to PL Live Video + Live Audio (AV_OUT=0x%08X CLK=0x%X AUD_CTRL=0x%X AUD_VOL=0x%08X M=%u N=%u BW=0x%02X)\n",
            s->avbuf[AV_BUF_OUTPUT], s->avbuf[AV_BUF_CLK_SRC], s->dptx[DP_TX_AUDIO_CONTROL],
-           m_aud, n_aud, link_bw);
+           s->aud[AUD_MIXER_VOLUME], m_aud, n_aud, link_bw);
     return 0;
 }
 
@@ -446,11 +462,15 @@ static void dp_restore_fb(dp_live_state_t *s) {
     s->dptx[DP_TX_N_AUD]          = s->dp_n_aud;
     for (int i = 0; i < 8; i++) s->dptx[DP_TX_AUDIO_INFO_DATA0 + i] = s->dp_aud_info[i];
     s->dptx[DP_TX_AUDIO_CONTROL]  = s->dp_aud_ctrl;
+    s->aud[AUD_MIXER_VOLUME]      = s->aud_vol;
+    s->aud[AUD_MIXER_META_DATA]   = s->aud_meta;
+    s->aud[AUD_SOFT_RESET]        = s->aud_srst;
     usleep(1000);
     s->avbuf[AV_BUF_SRST_REG] = 0x0u;
     munmap((void *)s->dptx,  0x1000);
     munmap((void *)s->blend, 0x1000);
     munmap((void *)s->avbuf, 0x1000);
+    munmap((void *)s->aud,   0x1000);
     s->active = false;
     printf("[ag_gc_host] DisplayPort cleanly restored to Linux fb0.\n");
 }
@@ -900,9 +920,11 @@ int main(int argc, char **argv) {
             prev_frames_raw = cur_fr;
             double fps = (elapsed > 0.01) ? ((double)frames_total / elapsed) : 0.0;
             uint32_t dim = mmio[REG_VI_DIM];
-            printf("[ag_gc_host] t=%.1fs PC=0x%08X insns=%u DSP_PC=0x%04X VI=%ux%u frames=%llu (%.2f fps) crc=0x%08X DI_rds=%llu (hit=%llu/%llu) AXI_ERR=%u\n",
+            uint32_t aud_dbg = mmio[REG_DBG_AUDIO];
+            printf("[ag_gc_host] t=%.1fs PC=0x%08X insns=%u DSP_PC=0x%04X VI=%ux%u frames=%llu (%.2f fps) crc=0x%08X AUD=%u/%u DI_rds=%llu (hit=%llu/%llu) AXI_ERR=%u\n",
                    elapsed, mmio[REG_DBG_PC], mmio[REG_DBG_INSNS], mmio[REG_DBG_DSP_PC] & 0xFFFFU,
                    dim >> 16, dim & 0xFFFFU, (unsigned long long)frames_total, fps, mmio[REG_VI_CRC],
+                   aud_dbg & 0xFFFFU, aud_dbg >> 16,
                    (unsigned long long)di_reads, (unsigned long long)g_iso_hits,
                    (unsigned long long)(g_iso_hits + g_iso_misses), (st >> 1) & 1U);
             fflush(stdout);

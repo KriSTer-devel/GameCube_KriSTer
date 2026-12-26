@@ -520,13 +520,13 @@ module kv260_gc_dp_scaler #(
             dp_aud_tid    <= 1'b0;
             dp_aud_tdata  <= 32'd0;
         end else begin
-            if (!aud_started && a_new) begin
+            if (!aud_started) begin
                 aud_started   <= 1'b1;
                 dp_aud_tvalid <= 1'b1;
                 dp_aud_tid    <= 1'b0;
                 dp_aud_tdata  <= iec_subframe(PRE_B, a_l, 1'b0);
                 aud_chan      <= 1'b0;
-            end else if (aud_started && dp_aud_tready) begin
+            end else if (dp_aud_tready) begin
                 if (!aud_chan) begin
                     aud_chan     <= 1'b1;
                     dp_aud_tid   <= 1'b1;

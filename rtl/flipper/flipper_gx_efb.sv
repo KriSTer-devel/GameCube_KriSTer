@@ -788,10 +788,13 @@ module flipper_gx_efb
                     vq0 <= q0_t; vq1 <= q1_t; vq2 <= q2_t;
                     tri_is_persp <= (q0_t != q1_t) || (q0_t != q2_t);
 
+                    // GameCube GX screen space (+X right, +Y down, vp_ht < 0):
+                    //   a2_tmp > 0 => CW (Front-facing) -> cull on GX_CULL_FRONT (2'd1)
+                    //   a2_tmp < 0 => CCW (Back-facing) -> cull on GX_CULL_BACK  (2'd2)
                     if (a2_tmp == 32'sd0 ||
                         (bp_cull_mode == 2'd3) ||
-                        (bp_cull_mode == 2'd1 && a2_tmp < 32'sd0) ||
-                        (bp_cull_mode == 2'd2 && a2_tmp > 32'sd0)) begin
+                        (bp_cull_mode == 2'd1 && a2_tmp > 32'sd0) ||
+                        (bp_cull_mode == 2'd2 && a2_tmp < 32'sd0)) begin
                         st <= ST_IDLE;
                     end else begin
                         bx0 = vx0; if (vx1 < bx0) bx0 = vx1; if (vx2 < bx0) bx0 = vx2;

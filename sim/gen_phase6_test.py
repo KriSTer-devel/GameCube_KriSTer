@@ -41,12 +41,12 @@ def build_phase6_test(out_dir):
     # ---- 1. Configure 256-byte Linked GP FIFO with UNALIGNED END = base + 256 - 4 (0x000800FC)! ----
     # PI FIFO: BASE=0x00080000, END=0x000800FC, WPTR=0x00080000
     a.load32(3, 0x00080000); a.stw(3, 0x0C, 23)
-    a.load32(3, 0x000800FC); a.stw(3, 0x10, 23)
+    a.load32(3, 0x000801FC); a.stw(3, 0x10, 23)
     a.load32(3, 0x00080000); a.stw(3, 0x14, 23)
     # CP FIFO: disable read/link first, set BASE/END(unaligned!)/WPTR/RPTR, then enable GP_LINK_EN | GP_READ_EN (0x11)
     a.li(3, 0x0000); a.sth(3, 0x02, 21)
     a.li(3, 0x0000); a.sth(3, 0x20, 21); a.li(3, 0x0008); a.sth(3, 0x22, 21) # BASE = 0x00080000
-    a.li(3, 0x00FC); a.sth(3, 0x24, 21); a.li(3, 0x0008); a.sth(3, 0x26, 21) # END  = 0x000800FC (UNALIGNED!)
+    a.li(3, 0x01FC); a.sth(3, 0x24, 21); a.li(3, 0x0008); a.sth(3, 0x26, 21) # END  = 0x000800FC (UNALIGNED!)
     a.li(3, 0x0000); a.sth(3, 0x34, 21); a.li(3, 0x0008); a.sth(3, 0x36, 21) # WPTR = 0x00080000
     a.li(3, 0x0000); a.sth(3, 0x38, 21); a.li(3, 0x0008); a.sth(3, 0x3A, 21) # RPTR = 0x00080000
     a.li(3, 0x0011); a.sth(3, 0x02, 21) # GP_LINK_EN=1, GP_READ_EN=1
@@ -76,6 +76,7 @@ def build_phase6_test(out_dir):
     gx_xf(0x1009, [1]) # 1 color channel
     gx_xf(0x103F, [1]) # 1 texgen
     gx_xf(0x100E, [0x00000401]) # COLOR0 = vertex color
+    gx_xf(0x1010, [0x00000001]) # ALPHA0 = vertex alpha
     gx_xf(0x1040, [0x00000280]) # TEXCOORD0 src=TEX0
     gx_cp(0x30, 0x3CF3CF00)
     gx_xf(0x1018, [0x3CF3CF00])
@@ -129,6 +130,33 @@ def build_phase6_test(out_dir):
         wgp_u32(f32(px)); wgp_u32(f32(py)); wgp_u32(f32(0.0))
         wgp_u32(0xFFFFFFFF)
         wgp_u16(tu); wgp_u16(tv)
+
+    # ---- 2c. Phase 8 GX_CULL_BACK / GX_CULL_FRONT winding test ----
+    # Note: MV translates (px,py) -> screen (133+px, 188+py). Use solid RASC (TEV stage 0: C=RASC, A=RASA).
+    gx_bp(0x28, 0x000038) # TREF0: tex_en=0, ras_chan=0 (COLOR0A0)
+    gx_bp(0xC0, 0x08AFFF); gx_bp(0xC1, 0x085FF0) # Stage 0: C=RASC (0xA), A=RASA (0x5)
+    # GX_CULL_BACK (GENMODE[15:14] = 2 -> 0x008011):
+    #   CW screen tri at (300..400, -140..-40) -> screen (433..533, 48..148) BLUE -> MUST RENDER!
+    #   CCW screen tri at (300..400, 120..220) -> screen (433..533, 308..408) RED  -> MUST BE CULLED!
+    gx_bp(0x00, 0x008011) # 1 TEV stage, CULL_BACK (2)
+    wgp_u8(0x90); wgp_u16(6) # GX_TRIANGLES, VAT0, 6 verts (2 tris)
+    for (px, py, col) in [
+        (300.0, -140.0, 0x0000FFFF), (400.0, -140.0, 0x0000FFFF), (300.0, -40.0, 0x0000FFFF), # CW BLUE (front)
+        (300.0,  120.0, 0xFF0000FF), (300.0,  220.0, 0xFF0000FF), (400.0, 120.0, 0xFF0000FF), # CCW RED (back)
+    ]:
+        wgp_u32(f32(px)); wgp_u32(f32(py)); wgp_u32(f32(0.0))
+        wgp_u32(col)
+        wgp_u16(0); wgp_u16(0)
+    # GX_CULL_FRONT (GENMODE[15:14] = 1 -> 0x004011):
+    #   CW screen tri at (-100..0, 120..220) -> screen (33..133, 308..408) RED -> MUST BE CULLED!
+    gx_bp(0x00, 0x004011) # 1 TEV stage, CULL_FRONT (1)
+    wgp_u8(0x90); wgp_u16(3)
+    for (px, py, col) in [
+        (-100.0, 120.0, 0xFF0000FF), (0.0, 120.0, 0xFF0000FF), (-100.0, 220.0, 0xFF0000FF), # CW RED (front -> culled!)
+    ]:
+        wgp_u32(f32(px)); wgp_u32(f32(py)); wgp_u32(f32(0.0))
+        wgp_u32(col)
+        wgp_u16(0); wgp_u16(0)
 
     # Copy EFB -> XFB at 0x00100000 (0x00100000 >> 5 = 0x8000), 640x480, stride=40 (1280B), clear=1
     gx_bp(0x49, 0x000000) # src (0,0)

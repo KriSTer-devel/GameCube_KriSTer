@@ -377,6 +377,11 @@ module kv260_gamecube_bd_top (
 
     wire [15:0] stat_vi_frames, stat_vi_w, stat_vi_h;
     wire [31:0] stat_vi_crc;
+    reg  [15:0] aud_sample_cnt;
+    reg  [15:0] aud_peak_abs;
+    wire [15:0] aud_abs_l = audio_l[15] ? (-audio_l) : audio_l;
+    wire [15:0] aud_abs_r = audio_r[15] ? (-audio_r) : audio_r;
+    wire [15:0] aud_abs_m = (aud_abs_l > aud_abs_r) ? aud_abs_l : aud_abs_r;
 
     // Strict hardware DDR4 aperture clamp inside 0x4000_0000..0x43FF_FFFF (64 MB reserved PL DDR4!)
     assign m_axi_mem_awaddr = 32'h4000_0000 | (gc_axi_awaddr & 32'h03FF_FFFF);
@@ -422,6 +427,8 @@ module kv260_gamecube_bd_top (
             font_load_data_r   <= 32'd0;
             axi_err_sticky     <= 1'b0;
             gc_insns_cnt       <= 32'd0;
+            aud_sample_cnt     <= 16'd0;
+            aud_peak_abs       <= 16'd0;
             uart_wr_ptr        <= 6'd0;
             uart_rd_ptr        <= 6'd0;
         end else begin
@@ -431,6 +438,10 @@ module kv260_gamecube_bd_top (
             font_load_we_r      <= 1'b0;
 
             if (dbg_retired) gc_insns_cnt <= gc_insns_cnt + 32'd1;
+            if (audio_valid) begin
+                aud_sample_cnt <= aud_sample_cnt + 16'd1;
+                if (aud_abs_m > aud_peak_abs) aud_peak_abs <= aud_abs_m;
+            end
             if ((m_axi_mem_bvalid && m_axi_mem_bresp != 2'b00) ||
                 (m_axi_mem_rvalid && m_axi_mem_rresp != 2'b00) ||
                 (m_axi_gx_bvalid  && m_axi_gx_bresp  != 2'b00) ||
@@ -525,6 +536,10 @@ module kv260_gamecube_bd_top (
                     end
                     6'h14: s_axi_rdata <= {stat_vi_w, stat_vi_h};
                     6'h15: s_axi_rdata <= stat_vi_crc;
+                    6'h16: begin // 0x58 REG_DBG_AUDIO (read clears peak!)
+                        s_axi_rdata  <= {aud_peak_abs, aud_sample_cnt};
+                        aud_peak_abs <= 16'd0;
+                    end
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
