@@ -79,6 +79,8 @@ module flipper_vi #(
                                  (hsw_std >= 8'd70 && bfbl_base != 25'd0));
     wire        vi_240p_dbl   =  vi_nin && !vi_clk54 && (hsw_std != 8'd0) &&
                                  (vi_acv != 10'd0 && vi_acv <= 10'd264);
+    logic [9:0] h_cnt; // 0..799
+    logic [9:0] v_cnt; // 0..524
     wire [9:0]  next_y        = v_cnt + 10'd1;
     wire [9:0]  next_row_idx  = (vi_480i_weave || vi_240p_dbl) ? {1'b0, next_y[9:1]} : next_y;
     wire [24:0] next_row_base = (vi_480i_weave && next_y[0] && (bfbl_base != 25'd0)) ? bfbl_base : xfb_base;
@@ -90,8 +92,6 @@ module flipper_vi #(
 
     // Beam Counters
     logic [$clog2(PIX_CLK_DIV)-1:0] pix_div_cnt;
-    logic [9:0] h_cnt; // 0..799
-    logic [9:0] v_cnt; // 0..524
     wire        pix_ce = (pix_div_cnt == '0);
 
     // 1-based VCT & HCT exposed via MMIO 0x2C / 0x2E

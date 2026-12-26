@@ -75,6 +75,12 @@ module gekko_l2_cache (
     input  logic        snoop_inval_en,
     input  logic [24:0] snoop_inval_addr,
 
+    // Host DI ISO DMA Range Cache Invalidation (flushes L1D$ immediately + L2$ range)
+    input  logic        di_inval_req,
+    input  logic [24:0] di_inval_addr,
+    input  logic [24:0] di_inval_len,
+    output logic        di_inval_done,
+
     // Downstream Flipper MI CPU Port (plus 64-bit cache fill data)
     output logic        mi_req,
     output logic        mi_we,
@@ -191,6 +197,7 @@ module gekko_l2_cache (
     typedef enum logic [2:0] {
         L2_IDLE,
         L2_INVAL_32B,
+        L2_DI_INVAL,
         L2_L1_RD,
         L2_RD_W1,
         L2_RD_W2,
@@ -213,6 +220,11 @@ module gekko_l2_cache (
     logic [12:0] pend_inval32_base; // PA[17:5]
     logic [1:0]  inval32_sub;
 
+    // Pending Host DI DMA range invalidation (1 slot/cycle across 8B L2 lines, max 32,768 = full L2)
+    logic        di_inv_pend;
+    logic [14:0] di_inv_idx;
+    logic [15:0] di_inv_rem;
+
     // 4-entry FIFO for 8-byte MI DMA write snoops (zero dropped snoops!)
     logic [14:0] snoop_fifo [0:3];
     logic [1:0]  snoop_wptr, snoop_rptr;
@@ -221,7 +233,7 @@ module gekko_l2_cache (
     wire         snoop_full  = (snoop_cnt == 3'd4);
 
     wire snoop_push = snoop_inval_en && !snoop_full;
-    wire snoop_pop  = (st == L2_IDLE) && !cpu_inval_en && !pend_inval32 && !snoop_empty;
+    wire snoop_pop  = (st == L2_IDLE) && !cpu_inval_en && !pend_inval32 && !di_inv_pend && !snoop_empty;
 
     integer si;
     logic [71:0] pw_tmp;
@@ -292,14 +304,19 @@ module gekko_l2_cache (
             pend_inval32      <= 1'b0;
             pend_inval32_base <= 13'd0;
             inval32_sub       <= 2'd0;
+            di_inv_pend       <= 1'b0;
+            di_inv_idx        <= 15'd0;
+            di_inv_rem        <= 16'd0;
+            di_inval_done     <= 1'b0;
             snoop_wptr        <= 2'd0;
             snoop_rptr        <= 2'd0;
             snoop_cnt         <= 3'd0;
             for (si = 0; si < 4; si = si + 1) snoop_fifo[si] <= 15'd0;
         end else begin
-            cpu_ready <= 1'b0;
-            u_en      <= 1'b0;
-            u_we      <= 9'd0;
+            cpu_ready     <= 1'b0;
+            di_inval_done <= 1'b0;
+            u_en          <= 1'b0;
+            u_we          <= 9'd0;
 
             // Complete background 1-entry posted write cleanly!
             if (wr_posted && mi_ready) begin
@@ -307,12 +324,25 @@ module gekko_l2_cache (
                 wr_posted <= 1'b0;
             end
 
-            // Instant 1-cycle surgical L1 invalidation on MI DMA snoop or 32B CPU cache op!
-            if (snoop_inval_en) begin
-                l1_valid[snoop_inval_addr[11:3]] <= 1'b0;
-            end
-            if (cpu_inval_en) begin
-                l1_valid[{cpu_inval_addr[11:5], 2'd0} +: 4] <= 4'b0000;
+            // Instant 1-cycle L1 invalidation on Host DI DMA, MI DMA snoop, or 32B CPU cache op!
+            if (di_inval_req) begin
+                logic [24:0] di_slots_w;
+                l1_valid <= 512'd0;
+                if (st == L2_MI_WAIT) req_fill_r <= 1'b0;
+                if (st == L2_L1_RD || st == L2_RD_W1 || st == L2_RD_W2 || st == L2_RD_CHK)
+                    req_snoop_hit_r <= 1'b1;
+                di_slots_w  = (di_inval_len + {22'd0, di_inval_addr[2:0]} + 25'd7) >> 3;
+                di_inv_idx  <= di_inval_addr[17:3];
+                di_inv_rem  <= (di_slots_w == 25'd0) ? 16'd1 :
+                               (di_slots_w >= 25'd32768) ? 16'd32768 : di_slots_w[15:0];
+                di_inv_pend <= 1'b1;
+            end else begin
+                if (snoop_inval_en) begin
+                    l1_valid[snoop_inval_addr[11:3]] <= 1'b0;
+                end
+                if (cpu_inval_en) begin
+                    l1_valid[{cpu_inval_addr[11:5], 2'd0} +: 4] <= 4'b0000;
+                end
             end
 
             // Always capture 8-byte MI DMA snoop into L2 FIFO (never dropped!)
@@ -369,6 +399,20 @@ module gekko_l2_cache (
                         pend_inval32 <= 1'b0;
                         inval32_sub  <= 2'd1;
                         st           <= L2_INVAL_32B;
+                    end else if (di_inv_pend) begin
+                        u_en    <= 1'b1;
+                        u_we    <= 9'b1_0000_0000;
+                        u_idx   <= di_inv_idx;
+                        u_wdata <= 72'd0;
+                        if (di_inv_rem <= 16'd1) begin
+                            di_inv_pend   <= 1'b0;
+                            di_inval_done <= 1'b1;
+                            st            <= L2_IDLE;
+                        end else begin
+                            di_inv_idx <= di_inv_idx + 15'd1;
+                            di_inv_rem <= di_inv_rem - 16'd1;
+                            st         <= L2_DI_INVAL;
+                        end
                     end else if (!snoop_empty) begin
                         u_en    <= 1'b1;
                         u_we    <= 9'b1_0000_0000;
@@ -442,6 +486,21 @@ module gekko_l2_cache (
                         st        <= L2_IDLE;
                     end else begin
                         st <= L2_IDLE;
+                    end
+                end
+
+                L2_DI_INVAL: begin
+                    u_en    <= 1'b1;
+                    u_we    <= 9'b1_0000_0000;
+                    u_idx   <= di_inv_idx;
+                    u_wdata <= 72'd0;
+                    if (di_inv_rem <= 16'd1) begin
+                        di_inv_pend   <= 1'b0;
+                        di_inval_done <= 1'b1;
+                        st            <= L2_IDLE;
+                    end else begin
+                        di_inv_idx <= di_inv_idx + 15'd1;
+                        di_inv_rem <= di_inv_rem - 16'd1;
                     end
                 end
 

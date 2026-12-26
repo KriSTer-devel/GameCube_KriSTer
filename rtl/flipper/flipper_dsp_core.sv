@@ -90,6 +90,7 @@ module flipper_dsp_core (
     output logic [31:0] dbg_insns
 );
 
+    logic        dma_active;
     assign dsp_dma_busy = dma_active;
     // =========================================================================
     // 1. On-Chip BRAMs (5 RAMB36E2 total: IRAM 4K, IROM 4K, DRAM 4K, DROM 2K)
@@ -172,7 +173,6 @@ module flipper_dsp_core (
     logic        exc_raw_wr_pend;  // Exception 4 (0x0008) pending
 
     // DMA Engine State
-    logic        dma_active;
     logic        dma_dir_to_mem;
     logic        dma_is_iram;
     logic [15:0] dma_words_rem;

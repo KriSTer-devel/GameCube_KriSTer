@@ -220,7 +220,7 @@ module kv260_gamecube_bd_top (
     reg [11:0] rom_load_addr_r;
     reg [15:0] rom_load_data_r;
     reg        font_load_we_r;
-    reg [10:0] font_load_addr_r;
+    reg [11:0] font_load_addr_r;
     reg [31:0] font_load_data_r;
     reg        axi_err_sticky;
     reg [31:0] gc_insns_cnt;
@@ -285,7 +285,7 @@ module kv260_gamecube_bd_top (
             rom_load_addr_r    <= 12'd0;
             rom_load_data_r    <= 16'd0;
             font_load_we_r     <= 1'b0;
-            font_load_addr_r   <= 11'd0;
+            font_load_addr_r   <= 12'd0;
             font_load_data_r   <= 32'd0;
             axi_err_sticky     <= 1'b0;
             gc_insns_cnt       <= 32'd0;
@@ -345,7 +345,7 @@ module kv260_gamecube_bd_top (
                     6'h11: begin                             // 0x44 REG_ROM_LOAD_DATA (auto-inc!)
                         if (rom_addr_r[15:14] == 2'd2) begin
                             font_load_we_r   <= 1'b1;
-                            font_load_addr_r <= rom_addr_r[10:0];
+                            font_load_addr_r <= rom_addr_r[11:0];
                             font_load_data_r <= w_data_lat;
                         end else begin
                             rom_load_we_r      <= 1'b1;

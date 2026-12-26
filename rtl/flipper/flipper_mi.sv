@@ -11,7 +11,8 @@
 
 module flipper_mi #(
     parameter logic [31:0] DDR_BASE_ADDR  = 32'h4000_0000,
-    parameter logic [31:0] ARAM_BASE_ADDR = 32'h4200_0000
+    parameter logic [31:0] ARAM_BASE_ADDR  = 32'h4200_0000,
+    parameter logic [31:0] MCARD_BASE_ADDR = 32'h4300_0000
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -207,10 +208,14 @@ module flipper_mi #(
     endfunction
 
     function automatic logic [31:0] to_axi_addr26(input logic [25:0] pa);
-        if (pa[25])
-            to_axi_addr26 = ARAM_BASE_ADDR + {8'd0, pa[23:3], 3'b000};
-        else
+        if (pa[25]) begin
+            if (pa[24])
+                to_axi_addr26 = MCARD_BASE_ADDR + {11'd0, pa[20:3], 3'b000}; // 2 MB EXI Slot A MemCard @ 0x4300_0000
+            else
+                to_axi_addr26 = ARAM_BASE_ADDR  + {8'd0,  pa[23:3], 3'b000}; // 16 MB ARAM @ 0x4200_0000
+        end else begin
             to_axi_addr26 = to_axi_addr(pa[24:0]);
+        end
     endfunction
 
     // Generalized 128-bit big-endian byte-lane packer (handles ANY offset 0..7 + size 1/2/4!)

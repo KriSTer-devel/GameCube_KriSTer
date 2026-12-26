@@ -420,33 +420,58 @@ module gekko_fpu_ps (
                             fst   <= FS_CTIW;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd40) begin // fneg
                             fpr_ps0[req_frd] <= {~fpr_ps0[req_frb][63], fpr_ps0[req_frb][62:0]};
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd72) begin // fmr
                             fpr_ps0[req_frd] <= fpr_ps0[req_frb];
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd136) begin // fnabs
                             fpr_ps0[req_frd] <= {1'b1, fpr_ps0[req_frb][62:0]};
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd264) begin // fabs
                             fpr_ps0[req_frd] <= {1'b0, fpr_ps0[req_frb][62:0]};
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd583) begin // mffs
                             fpr_ps0[req_frd] <= {32'hFFF8_0000, fpscr};
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd711) begin // mtfsf
                             for (k = 0; k < 8; k = k + 1) begin
                                 if (req_fm[7 - k])
                                     fpscr[31 - 4*k -: 4] <= fpr_ps0[req_frb][31 - 4*k -: 4];
                             end
+                            if (req_rc) begin
+                                resp_cr_we    <= 1'b1;
+                                resp_cr_field <= 3'd1;
+                                resp_cr_val   <= req_fm[7] ? fpr_ps0[req_frb][31:28] : fpscr[31:28];
+                            end
                             resp_valid <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd38) begin // mtfsb1
                             fpscr[31 - req_frd] <= 1'b1;
+                            if (req_rc) begin
+                                resp_cr_we    <= 1'b1;
+                                resp_cr_field <= 3'd1;
+                                resp_cr_val   <= fpscr[31:28] | ((req_frd < 5'd4) ? (4'b1000 >> req_frd[1:0]) : 4'b0000);
+                            end
                             resp_valid          <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd70) begin // mtfsb0
                             fpscr[31 - req_frd] <= 1'b0;
+                            if (req_rc) begin
+                                resp_cr_we    <= 1'b1;
+                                resp_cr_field <= 3'd1;
+                                resp_cr_val   <= fpscr[31:28] & ~((req_frd < 5'd4) ? (4'b1000 >> req_frd[1:0]) : 4'b0000);
+                            end
                             resp_valid          <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd134) begin // mtfsfi
                             fpscr[31 - 4*req_frd[4:2] -: 4] <= req_imm;
+                            if (req_rc) begin
+                                resp_cr_we    <= 1'b1;
+                                resp_cr_field <= 3'd1;
+                                resp_cr_val   <= (req_frd[4:2] == 3'd0) ? req_imm : fpscr[31:28];
+                            end
                             resp_valid <= 1'b1;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd64) begin // mcrfs
                             resp_cr_we    <= 1'b1;
@@ -470,36 +495,44 @@ module gekko_fpu_ps (
                         end else if (req_opcd == 6'd4 && req_xo == 10'd40) begin // ps_neg
                             fpr_ps0[req_frd] <= {~fpr_ps0[req_frb][63], fpr_ps0[req_frb][62:0]};
                             fpr_ps1[req_frd] <= {~fpr_ps1[req_frb][31], fpr_ps1[req_frb][30:0]};
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd72) begin // ps_mr
                             fpr_ps0[req_frd] <= fpr_ps0[req_frb];
                             fpr_ps1[req_frd] <= fpr_ps1[req_frb];
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd136) begin // ps_nabs
                             fpr_ps0[req_frd] <= {1'b1, fpr_ps0[req_frb][62:0]};
                             fpr_ps1[req_frd] <= {1'b1, fpr_ps1[req_frb][30:0]};
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd264) begin // ps_abs
                             fpr_ps0[req_frd] <= {1'b0, fpr_ps0[req_frb][62:0]};
                             fpr_ps1[req_frd] <= {1'b0, fpr_ps1[req_frb][30:0]};
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd528) begin // ps_merge00
                             res_fp32 = fp64_to_fp32(fpr_ps0[req_frb]);
                             fpr_ps0[req_frd] <= fpr_ps0[req_fra];
                             fpr_ps1[req_frd] <= res_fp32;
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd560) begin // ps_merge01
                             fpr_ps0[req_frd] <= fpr_ps0[req_fra];
                             fpr_ps1[req_frd] <= fpr_ps1[req_frb];
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd592) begin // ps_merge10
                             res_fp32 = fp64_to_fp32(fpr_ps0[req_frb]);
                             fpr_ps0[req_frd] <= fp32_to_fp64(fpr_ps1[req_fra]);
                             fpr_ps1[req_frd] <= res_fp32;
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd624) begin // ps_merge11
                             fpr_ps0[req_frd] <= fp32_to_fp64(fpr_ps1[req_fra]);
                             fpr_ps1[req_frd] <= fpr_ps1[req_frb];
+                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
                         end else begin
                             // Multi-cycle arithmetic: enter pipelined FP64/FP32 engine

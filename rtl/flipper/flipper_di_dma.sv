@@ -33,7 +33,13 @@ module flipper_di_dma (
     output logic [31:0] host_disc_off_words, // Disc byte offset >> 2
     output logic [31:0] host_mem_addr,       // Target MEM1 physical address
     output logic [31:0] host_length,
-    input  logic        host_read_done
+    input  logic        host_read_done,
+
+    // Cache Coherency Invalidation Handshake (L1I$, L1D$, L2$) on Host DI ISO DMA Completion
+    output logic        cache_inval_req,
+    output logic [24:0] cache_inval_addr,
+    output logic [24:0] cache_inval_len,
+    input  logic        cache_inval_done
 );
 
     logic [31:0] disr;
@@ -49,6 +55,8 @@ module flipper_di_dma (
     logic        inq_active;
     logic [2:0]  inq_word_idx; // 0..7 -> 32 bytes
     logic        is_read_id;
+    logic        di_inval_wait;
+    logic [31:0] di_inval_len_lat;
 
     assign di_irq = (disr[6] & disr[5]) | (disr[4] & disr[3]) | (disr[2] & disr[1]) | (dicvr[2] & dicvr[1]);
 
@@ -85,17 +93,31 @@ module flipper_di_dma (
             is_read_id    <= 1'b0;
             inq_active    <= 1'b0;
             inq_word_idx  <= 3'd0;
-            dma_req       <= 1'b0;
-            dma_we        <= 1'b0;
-            dma_addr      <= 25'd0;
-            dma_wdata     <= 32'd0;
+            dma_req          <= 1'b0;
+            dma_we           <= 1'b0;
+            dma_addr         <= 25'd0;
+            dma_wdata        <= 32'd0;
+            cache_inval_req  <= 1'b0;
+            cache_inval_addr <= 25'd0;
+            cache_inval_len  <= 25'd0;
+            di_inval_wait    <= 1'b0;
+            di_inval_len_lat <= 32'd0;
         end else begin
-            // Complete host ISO read DMA
+            cache_inval_req <= 1'b0;
+
+            // Host ISO read DMA landed in DDR4 -> invalidate L1I$/L1D$/L2$ before asserting TCINT!
             if (host_read_req && host_read_done) begin
-                host_read_req <= 1'b0;
-                is_read_id    <= 1'b0;
+                host_read_req    <= 1'b0;
+                is_read_id       <= 1'b0;
+                cache_inval_req  <= 1'b1;
+                cache_inval_addr <= dimar[24:0];
+                cache_inval_len  <= host_length[24:0];
+                di_inval_len_lat <= host_length;
+                di_inval_wait    <= 1'b1;
+            end else if (di_inval_wait && cache_inval_done) begin
+                di_inval_wait <= 1'b0;
                 dicr[0]       <= 1'b0;
-                dimar         <= dimar + host_length;
+                dimar         <= dimar + di_inval_len_lat;
                 dilength      <= 32'd0;
                 disr[4]       <= 1'b1; // TCINT
             end

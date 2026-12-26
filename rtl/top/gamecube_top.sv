@@ -12,11 +12,13 @@ module gamecube_top
 #(
     parameter logic [31:0] RESET_PC      = 32'h8000_3100,
     parameter logic [31:0] DDR_BASE_ADDR  = 32'h4000_0000,
-    parameter logic [31:0] ARAM_BASE_ADDR = 32'h4200_0000,
-    parameter int          VI_PIX_DIV     = 3,    // 81 MHz / 3 = 27.000 MHz exact 480p pixel clock
-    parameter int          AI_DIV_48KHZ   = 1687, // 81 MHz / 1688 = 47.986 kHz (844 TB ticks @ 40.5 MHz)
-    parameter int          AI_DIV_32KHZ   = 2531, // 81 MHz / 2532 = 31.991 kHz (1266 TB ticks @ 40.5 MHz)
-    parameter int          TB_CLK_DIV     = 2     // 81 MHz / 2 = 40.500 MHz exact DOL-001 Timebase
+    parameter logic [31:0] ARAM_BASE_ADDR  = 32'h4200_0000,
+    parameter logic [31:0] MCARD_BASE_ADDR = 32'h4300_0000,
+    parameter int          VI_PIX_DIV      = 3,          // 81 MHz / 3 = 27.000 MHz exact 480p pixel clock
+    parameter int          AI_DIV_48KHZ    = 1687,       // 81 MHz / 1688 = 47.986 kHz (844 TB ticks @ 40.5 MHz)
+    parameter int          AI_DIV_32KHZ    = 2531,       // 81 MHz / 2532 = 31.991 kHz (1266 TB ticks @ 40.5 MHz)
+    parameter int          TB_CLK_DIV      = 2,          // 81 MHz / 2 = 40.500 MHz exact DOL-001 Timebase
+    parameter int          RTC_CLK_DIV     = 81_000_000  // Exact 1.000000 Hz at 81.000 MHz
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -106,7 +108,7 @@ module gamecube_top
     input  logic [11:0] rom_load_addr,
     input  logic [15:0] rom_load_data,
     input  logic        font_load_we,
-    input  logic [10:0] font_load_addr,
+    input  logic [11:0] font_load_addr,
     input  logic [31:0] font_load_data,
 
     // DSP Debug Telemetry
@@ -147,6 +149,13 @@ module gamecube_top
     // -------------------------------------------------------------------------
     // IBM Gekko PPC750CXe CPU
     // -------------------------------------------------------------------------
+    logic        l2_snoop_inval;
+    logic [24:0] l2_snoop_addr;
+    logic        l2_wr_posted;
+    logic        wgp_not_empty;
+    logic        di_cache_inval_req, di_cache_inval_done;
+    logic [24:0] di_cache_inval_addr, di_cache_inval_len;
+
     gekko_cpu #(
         .RESET_PC   (RESET_PC),
         .TB_CLK_DIV (TB_CLK_DIV)
@@ -165,6 +174,7 @@ module gamecube_top
         .cache_inval_addr (cpu_inval_addr),
         .dma_snoop_en     (l2_snoop_inval),
         .dma_snoop_addr   (l2_snoop_addr),
+        .cache_inval_all  (di_cache_inval_req),
         .bus_wdata        (cpu_bus_wdata),
         .bus_ready    (cpu_bus_ready),
         .bus_rdata    (cpu_bus_rdata),
@@ -172,6 +182,7 @@ module gamecube_top
         .wgp_wr_size  (wgp_wr_size),
         .wgp_wr_data  (wgp_wr_data),
         .wgp_wr_ready (wgp_wr_ready && !l2_wr_posted),
+        .wgp_not_empty(wgp_not_empty),
         .wgp_flush    (wgp_flush),
         .dbg_pc       (dbg_pc),
         .dbg_insn     (dbg_insn),
@@ -185,6 +196,10 @@ module gamecube_top
     // -------------------------------------------------------------------------
     // Gekko 128-Byte Write-Gather Pipe -> GX Command Processor
     // -------------------------------------------------------------------------
+    logic        wgp_dma_req, wgp_dma_we, wgp_dma_ready;
+    logic [24:0] wgp_dma_addr;
+    logic [31:0] wgp_dma_wdata;
+
     gekko_wgp u_wgp (
         .clk           (clk),
         .rst_n         (rst_n),
@@ -193,8 +208,16 @@ module gamecube_top
         .cpu_wr_data   (wgp_wr_data),
         .cpu_wr_ready  (wgp_wr_ready),
         .wgp_flush     (wgp_flush | pi_fifo_reset_pulse),
+        .pi_fifo_en    (pi_fifo_end_out != 32'd0),
+        .pi_fifo_wptr  (pi_fifo_wptr_out[24:0]),
+        .dma_req       (wgp_dma_req),
+        .dma_we        (wgp_dma_we),
+        .dma_addr      (wgp_dma_addr),
+        .dma_wdata     (wgp_dma_wdata),
+        .dma_ready     (wgp_dma_ready),
         .burst32_pulse (wgp_burst32),
         .wgp_level     (wgp_level),
+        .wgp_not_empty (wgp_not_empty),
         .cp_valid      (wgp_cp_valid),
         .cp_byte       (wgp_cp_byte),
         .cp_ready      (wgp_cp_ready)
@@ -203,7 +226,6 @@ module gamecube_top
     // -------------------------------------------------------------------------
     // CPU Address Decoder: MEM1 (0x00/0x80/0xC0) vs Flipper MMIO (0x0C/0xCC)
     // -------------------------------------------------------------------------
-    logic        l2_wr_posted;
     wire is_mmio_space = (cpu_bus_addr[31:16] == 16'hCC00) || (cpu_bus_addr[31:16] == 16'h0C00);
     wire is_efb_space  = (cpu_bus_addr[31:24] == 8'hC8)    || (cpu_bus_addr[31:24] == 8'h08);
     wire is_err_space  = (cpu_bus_addr[31:28] == 4'hD);
@@ -356,8 +378,6 @@ module gamecube_top
     logic [24:0] mi_cpu_addr;
     logic [31:0] mi_cpu_wdata, mi_cpu_rdata;
     logic [63:0] mi_cpu_rdata64;
-    logic        l2_snoop_inval;
-    logic [24:0] l2_snoop_addr;
 
     logic        vi_dma_req, vi_dma_ready;
     logic [24:0] vi_dma_addr;
@@ -406,13 +426,13 @@ module gamecube_top
     assign tex_dma_rdata = gx_rd_rdata;
     assign cp_rd_rdata   = gx_rd_rdata;
 
-    // 3-Way System DMA Arbiter -> flipper_mi Master 3 (Priority: DSP/ARAM > EXI > DI)
+    // 4-Way System DMA Arbiter -> flipper_mi Master 3 (Priority: DSP/ARAM > WGP > EXI/MemCard > DI)
     logic        dsp_dma_req, dsp_dma_we, dsp_dma_ready;
     logic [25:0] dsp_dma_addr;
     logic [31:0] dsp_dma_wdata, dsp_dma_rdata;
 
     logic        exi_dma_req, exi_dma_we, exi_dma_ready;
-    logic [24:0] exi_dma_addr;
+    logic [25:0] exi_dma_addr;
     logic [31:0] exi_dma_wdata, exi_dma_rdata;
 
     logic        di_dma_req, di_dma_we, di_dma_ready;
@@ -422,36 +442,42 @@ module gamecube_top
     logic        sys_dma_req, sys_dma_we, sys_dma_ready;
     logic [25:0] sys_dma_addr;
     logic [31:0] sys_dma_wdata, sys_dma_rdata;
-    logic [1:0]  sys_dma_owner; // 0=idle, 1=DSP, 2=EXI, 3=DI
+    logic [2:0]  sys_dma_owner; // 0=idle, 1=DSP, 2=WGP, 3=EXI, 4=DI
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            sys_dma_owner <= 2'd0;
-        end else if (sys_dma_owner == 2'd0) begin
-            if (dsp_dma_req)      sys_dma_owner <= 2'd1;
-            else if (exi_dma_req) sys_dma_owner <= 2'd2;
-            else if (di_dma_req)  sys_dma_owner <= 2'd3;
+            sys_dma_owner <= 3'd0;
+        end else if (sys_dma_owner == 3'd0) begin
+            if (dsp_dma_req)      sys_dma_owner <= 3'd1;
+            else if (wgp_dma_req) sys_dma_owner <= 3'd2;
+            else if (exi_dma_req) sys_dma_owner <= 3'd3;
+            else if (di_dma_req)  sys_dma_owner <= 3'd4;
         end else if (sys_dma_ready) begin
-            sys_dma_owner <= 2'd0;
+            sys_dma_owner <= 3'd0;
         end
     end
 
-    assign sys_dma_req   = (sys_dma_owner == 2'd1) ? dsp_dma_req   :
-                           (sys_dma_owner == 2'd2) ? exi_dma_req   :
-                           (sys_dma_owner == 2'd3) ? di_dma_req    : 1'b0;
-    assign sys_dma_we    = (sys_dma_owner == 2'd1) ? dsp_dma_we    :
-                           (sys_dma_owner == 2'd2) ? exi_dma_we    :
-                           (sys_dma_owner == 2'd3) ? di_dma_we     : 1'b0;
-    assign sys_dma_addr  = (sys_dma_owner == 2'd1) ? dsp_dma_addr  :
-                           (sys_dma_owner == 2'd2) ? {1'b0, exi_dma_addr} :
-                           (sys_dma_owner == 2'd3) ? {1'b0, di_dma_addr}  : 26'd0;
-    assign sys_dma_wdata = (sys_dma_owner == 2'd1) ? dsp_dma_wdata :
-                           (sys_dma_owner == 2'd2) ? exi_dma_wdata :
-                           (sys_dma_owner == 2'd3) ? di_dma_wdata  : 32'd0;
+    assign sys_dma_req   = (sys_dma_owner == 3'd1) ? dsp_dma_req   :
+                           (sys_dma_owner == 3'd2) ? wgp_dma_req   :
+                           (sys_dma_owner == 3'd3) ? exi_dma_req   :
+                           (sys_dma_owner == 3'd4) ? di_dma_req    : 1'b0;
+    assign sys_dma_we    = (sys_dma_owner == 3'd1) ? dsp_dma_we    :
+                           (sys_dma_owner == 3'd2) ? wgp_dma_we    :
+                           (sys_dma_owner == 3'd3) ? exi_dma_we    :
+                           (sys_dma_owner == 3'd4) ? di_dma_we     : 1'b0;
+    assign sys_dma_addr  = (sys_dma_owner == 3'd1) ? dsp_dma_addr          :
+                           (sys_dma_owner == 3'd2) ? {1'b0, wgp_dma_addr}  :
+                           (sys_dma_owner == 3'd3) ? exi_dma_addr          :
+                           (sys_dma_owner == 3'd4) ? {1'b0, di_dma_addr}   : 26'd0;
+    assign sys_dma_wdata = (sys_dma_owner == 3'd1) ? dsp_dma_wdata :
+                           (sys_dma_owner == 3'd2) ? wgp_dma_wdata :
+                           (sys_dma_owner == 3'd3) ? exi_dma_wdata :
+                           (sys_dma_owner == 3'd4) ? di_dma_wdata  : 32'd0;
 
-    assign dsp_dma_ready = (sys_dma_owner == 2'd1) && sys_dma_ready;
-    assign exi_dma_ready = (sys_dma_owner == 2'd2) && sys_dma_ready;
-    assign di_dma_ready  = (sys_dma_owner == 2'd3) && sys_dma_ready;
+    assign dsp_dma_ready = (sys_dma_owner == 3'd1) && sys_dma_ready;
+    assign wgp_dma_ready = (sys_dma_owner == 3'd2) && sys_dma_ready;
+    assign exi_dma_ready = (sys_dma_owner == 3'd3) && sys_dma_ready;
+    assign di_dma_ready  = (sys_dma_owner == 3'd4) && sys_dma_ready;
     assign dsp_dma_rdata = sys_dma_rdata;
     assign exi_dma_rdata = sys_dma_rdata;
 
@@ -479,6 +505,10 @@ module gamecube_top
         .cpu_inval_addr   (cpu_inval_addr),
         .snoop_inval_en   (l2_snoop_inval),
         .snoop_inval_addr (l2_snoop_addr),
+        .di_inval_req     (di_cache_inval_req),
+        .di_inval_addr    (di_cache_inval_addr),
+        .di_inval_len     (di_cache_inval_len),
+        .di_inval_done    (di_cache_inval_done),
         .mi_req     (mi_cpu_req),
         .mi_we      (mi_cpu_we),
         .mi_size    (mi_cpu_size),
@@ -490,8 +520,9 @@ module gamecube_top
     );
 
     flipper_mi #(
-        .DDR_BASE_ADDR  (DDR_BASE_ADDR),
-        .ARAM_BASE_ADDR (ARAM_BASE_ADDR)
+        .DDR_BASE_ADDR   (DDR_BASE_ADDR),
+        .ARAM_BASE_ADDR  (ARAM_BASE_ADDR),
+        .MCARD_BASE_ADDR (MCARD_BASE_ADDR)
     ) u_mi (
         .clk            (clk),
         .rst_n          (rst_n),
@@ -633,7 +664,9 @@ module gamecube_top
     // -------------------------------------------------------------------------
     // Flipper EXI (External Interface: IPL/RTC/SRAM/UART)
     // -------------------------------------------------------------------------
-    flipper_exi_dma u_exi (
+    flipper_exi_dma #(
+        .RTC_CLK_DIV (RTC_CLK_DIV)
+    ) u_exi (
         .clk            (clk),
         .rst_n          (rst_n),
         .mmio_req       (sel_exi),
@@ -699,7 +732,11 @@ module gamecube_top
         .host_disc_off_words (di_host_disc_off_words),
         .host_mem_addr       (di_host_mem_addr),
         .host_length         (di_host_length),
-        .host_read_done      (di_host_read_done)
+        .host_read_done      (di_host_read_done),
+        .cache_inval_req     (di_cache_inval_req),
+        .cache_inval_addr    (di_cache_inval_addr),
+        .cache_inval_len     (di_cache_inval_len),
+        .cache_inval_done    (di_cache_inval_done)
     );
 
     // -------------------------------------------------------------------------
@@ -812,6 +849,7 @@ module gamecube_top
         .fifo_valid      (wgp_cp_valid),
         .fifo_byte       (wgp_cp_byte),
         .fifo_ready      (wgp_cp_ready),
+        .wgp_burst32     (wgp_burst32),
         .mem_rd_req      (cp_rd_req),
         .mem_rd_addr     (cp_rd_addr),
         .mem_rd_ready    (cp_rd_ready),

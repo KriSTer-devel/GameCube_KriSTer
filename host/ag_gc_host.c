@@ -28,13 +28,31 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <linux/joystick.h>
+#include <linux/input-event-codes.h>
 
 #define GC_MMIO_BASE       0x80000000UL
 #define GC_MMIO_SIZE       0x4000UL
 #define GC_DDR_BASE        0x40000000UL
-#define GC_DDR_SIZE        0x04000000UL  /* 64 MB: 24 MB MEM1 + 16 MB ARAM + 24 MB scratch */
+#define GC_DDR_SIZE        0x04000000UL  /* 64 MB: 24 MB MEM1 + 16 MB ARAM + 2 MB MemCard + scratch */
 #define GC_MEM1_SIZE       0x01800000UL  /* 24 MB */
+#define GC_MCARD_OFF       0x03000000UL  /* 0x4300_0000: 2 MB EXI Slot A Memory Card (251 blocks) */
+#define GC_MCARD_SIZE      0x00200000UL  /* 2 MB */
+
+/* Standard Nintendo GameCube PADStatus button bitmask (matches flipper_si.sv Mode 3) */
+#define GC_BTN_LEFT        (1U << 0)
+#define GC_BTN_RIGHT       (1U << 1)
+#define GC_BTN_DOWN        (1U << 2)
+#define GC_BTN_UP          (1U << 3)
+#define GC_BTN_Z           (1U << 4)
+#define GC_BTN_R           (1U << 5)
+#define GC_BTN_L           (1U << 6)
+#define GC_BTN_A           (1U << 8)
+#define GC_BTN_B           (1U << 9)
+#define GC_BTN_X           (1U << 10)
+#define GC_BTN_Y           (1U << 11)
+#define GC_BTN_START       (1U << 12)
 #define GC_MAGIC           0x47433236U   /* "GC26" */
 
 /* ZynqMP PS Clocks, AXI Width (AFIFM), and DisplayPort Live Video/Audio registers */
@@ -230,7 +248,11 @@ static void dp_restore_fb(dp_live_state_t *s) {
 /* Verify 0x40000000..0x43FFFFFF does not overlap Linux System RAM */
 static int check_iomem_safe(void) {
     FILE *f = fopen("/proc/iomem", "r");
-    if (!f) return 0;
+    if (!f) {
+        fprintf(stderr, "FATAL: cannot open /proc/iomem (%s); failing closed to protect Linux RAM!\n",
+                strerror(errno));
+        return -1;
+    }
     char line[256];
     int overlap = 0;
     while (fgets(line, sizeof(line), f)) {
@@ -393,6 +415,7 @@ int main(int argc, char **argv) {
     const char *dsp_rom    = NULL;
     const char *dsp_coef   = NULL;
     const char *font_path  = NULL;
+    const char *mcard_path = NULL;
     int selftest = 0;
     int run_secs = 0;
     int use_dp   = 1;
@@ -404,11 +427,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--dsp-rom") && i + 1 < argc) dsp_rom = argv[++i];
         else if (!strcmp(argv[i], "--dsp-coef") && i + 1 < argc) dsp_coef = argv[++i];
         else if (!strcmp(argv[i], "--font") && i + 1 < argc) font_path = argv[++i];
+        else if (!strcmp(argv[i], "--memcard") && i + 1 < argc) mcard_path = argv[++i];
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) run_secs = atoi(argv[++i]);
         else if (!media_path) media_path = argv[i];
     }
     if (!media_path) {
-        fprintf(stderr, "Usage: %s [--selftest] [--no-dp] [--dsp-rom f] [--dsp-coef f] [--font f] [--seconds N] [--media] <game.iso|app.dol>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--selftest] [--no-dp] [--dsp-rom f] [--dsp-coef f] [--font f] [--memcard slotA.raw] [--seconds N] [--media] <game.iso|app.dol>\n", argv[0]);
         return 1;
     }
 
@@ -459,6 +483,21 @@ int main(int argc, char **argv) {
     load_bram_file(mmio, 1, dsp_coef,  2);
     load_bram_file(mmio, 2, font_path, 4);
 
+    /* Stage 2 MB EXI Slot A Memory Card at 0x4300_0000 (blank 0xFF or loaded from --memcard) */
+    memset(ddr + GC_MCARD_OFF, 0xFF, GC_MCARD_SIZE);
+    if (mcard_path) {
+        int mc_fd = open(mcard_path, O_RDONLY);
+        if (mc_fd >= 0) {
+            ssize_t got = pread(mc_fd, ddr + GC_MCARD_OFF, GC_MCARD_SIZE, 0);
+            close(mc_fd);
+            printf("[ag_gc_host] Loaded %zd bytes into Slot A MemCard (0x43000000) from %s\n",
+                   got > 0 ? got : 0, mcard_path);
+        } else {
+            printf("[ag_gc_host] New blank 2 MB Slot A MemCard initialized (will save to %s on exit)\n",
+                   mcard_path);
+        }
+    }
+
     gc_boot_info_t info;
     if (stage_media_into_mem1(media_fd, media_path, ddr, &info) != 0) return 4;
     mmio[REG_BOOT_PC] = info.entry_pc;
@@ -476,7 +515,17 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     int js_fd = open("/dev/input/js0", O_RDONLY | O_NONBLOCK);
-    uint32_t pad_btns = 0;
+    uint16_t btn_map[KEY_MAX - BTN_MISC + 1];
+    uint8_t  ax_map[ABS_CNT];
+    bool     have_btn_map = false, have_ax_map = false;
+    memset(btn_map, 0, sizeof(btn_map));
+    memset(ax_map, 0, sizeof(ax_map));
+    if (js_fd >= 0) {
+        if (ioctl(js_fd, JSIOCGBTNMAP, btn_map) >= 0) have_btn_map = true;
+        if (ioctl(js_fd, JSIOCGAXMAP,  ax_map)  >= 0) have_ax_map  = true;
+    }
+    uint32_t pad_btns_raw = 0;
+    uint32_t pad_hat_btns = 0;
     uint8_t  sx = 128, sy = 128, cx = 128, cy = 128, lt = 0, rt = 0;
     uint64_t di_reads = 0;
     int ticks = 0;
@@ -507,24 +556,105 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
 
-        /* 3. Forward USB HID gamepad (if connected) to PL flipper_si */
+        /* 3. Forward USB HID gamepad (if connected) to PL flipper_si with authentic GC layout */
         if (js_fd >= 0) {
             struct js_event ev;
             while (read(js_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 uint8_t t = ev.type & ~JS_EVENT_INIT;
-                if (t == JS_EVENT_BUTTON && ev.number < 12) {
-                    if (ev.value) pad_btns |=  (1U << ev.number);
-                    else          pad_btns &= ~(1U << ev.number);
+                if (t == JS_EVENT_BUTTON) {
+                    uint32_t gc_bit = 0;
+                    if (have_btn_map) {
+                        switch (btn_map[ev.number]) {
+                            case BTN_SOUTH:      gc_bit = GC_BTN_A;     break;
+                            case BTN_EAST:       gc_bit = GC_BTN_B;     break;
+                            case BTN_WEST:       gc_bit = GC_BTN_X;     break;
+                            case BTN_NORTH:      gc_bit = GC_BTN_Y;     break;
+                            case BTN_TR:         gc_bit = GC_BTN_Z;     break;
+                            case BTN_TL:
+                            case BTN_TL2:        gc_bit = GC_BTN_L;     break;
+                            case BTN_TR2:        gc_bit = GC_BTN_R;     break;
+                            case BTN_START:      gc_bit = GC_BTN_START; break;
+                            case BTN_DPAD_LEFT:  gc_bit = GC_BTN_LEFT;  break;
+                            case BTN_DPAD_RIGHT: gc_bit = GC_BTN_RIGHT; break;
+                            case BTN_DPAD_DOWN:  gc_bit = GC_BTN_DOWN;  break;
+                            case BTN_DPAD_UP:    gc_bit = GC_BTN_UP;    break;
+                            default: break;
+                        }
+                    } else {
+                        /* XInput / standard Linux js0 fallback */
+                        switch (ev.number) {
+                            case 0: gc_bit = GC_BTN_A;     break;
+                            case 1: gc_bit = GC_BTN_B;     break;
+                            case 2: gc_bit = GC_BTN_X;     break;
+                            case 3: gc_bit = GC_BTN_Y;     break;
+                            case 4: gc_bit = GC_BTN_L;     break;
+                            case 5: gc_bit = GC_BTN_Z;     break;
+                            case 6: gc_bit = GC_BTN_R;     break;
+                            case 7: gc_bit = GC_BTN_START; break;
+                            default: break;
+                        }
+                    }
+                    if (gc_bit) {
+                        if (ev.value) pad_btns_raw |=  gc_bit;
+                        else          pad_btns_raw &= ~gc_bit;
+                    }
                 } else if (t == JS_EVENT_AXIS) {
-                    uint8_t v8 = (uint8_t)((ev.value + 32768) >> 8);
-                    if (ev.number == 0) sx = v8;
-                    else if (ev.number == 1) sy = (uint8_t)(255 - v8);
-                    else if (ev.number == 2) cx = v8;
-                    else if (ev.number == 3) cy = (uint8_t)(255 - v8);
+                    uint8_t v8 = (uint8_t)(((int32_t)ev.value + 32768) >> 8);
+                    uint8_t code = (have_ax_map && ev.number < ABS_CNT) ? ax_map[ev.number] : 0xFFU;
+                    if (have_ax_map) {
+                        switch (code) {
+                            case ABS_X:     sx = v8; break;
+                            case ABS_Y:     sy = (uint8_t)(255 - v8); break;
+                            case ABS_RX:    cx = v8; break;
+                            case ABS_RY:    cy = (uint8_t)(255 - v8); break;
+                            case ABS_Z:
+                            case ABS_BRAKE: lt = v8; break;
+                            case ABS_RZ:
+                            case ABS_GAS:   rt = v8; break;
+                            case ABS_HAT0X:
+                                pad_hat_btns &= ~(GC_BTN_LEFT | GC_BTN_RIGHT);
+                                if (ev.value < -16000)      pad_hat_btns |= GC_BTN_LEFT;
+                                else if (ev.value > 16000)  pad_hat_btns |= GC_BTN_RIGHT;
+                                break;
+                            case ABS_HAT0Y:
+                                pad_hat_btns &= ~(GC_BTN_UP | GC_BTN_DOWN);
+                                if (ev.value < -16000)      pad_hat_btns |= GC_BTN_UP;
+                                else if (ev.value > 16000)  pad_hat_btns |= GC_BTN_DOWN;
+                                break;
+                            default: break;
+                        }
+                    } else {
+                        /* XInput fallback: 0=LX, 1=LY, 2=LT, 3=RX, 4=RY, 5=RT, 6=HatX, 7=HatY */
+                        switch (ev.number) {
+                            case 0: sx = v8; break;
+                            case 1: sy = (uint8_t)(255 - v8); break;
+                            case 2: lt = v8; break;
+                            case 3: cx = v8; break;
+                            case 4: cy = (uint8_t)(255 - v8); break;
+                            case 5: rt = v8; break;
+                            case 6:
+                                pad_hat_btns &= ~(GC_BTN_LEFT | GC_BTN_RIGHT);
+                                if (ev.value < -16000)      pad_hat_btns |= GC_BTN_LEFT;
+                                else if (ev.value > 16000)  pad_hat_btns |= GC_BTN_RIGHT;
+                                break;
+                            case 7:
+                                pad_hat_btns &= ~(GC_BTN_UP | GC_BTN_DOWN);
+                                if (ev.value < -16000)      pad_hat_btns |= GC_BTN_UP;
+                                else if (ev.value > 16000)  pad_hat_btns |= GC_BTN_DOWN;
+                                break;
+                            default: break;
+                        }
+                    }
                 }
             }
+            /* Authentic dual-stage GC L/R triggers: analog >= 200 also asserts digital click */
+            uint32_t pad_btns = pad_btns_raw | pad_hat_btns;
+            uint8_t  lt_out   = (pad_btns_raw & GC_BTN_L) ? 255U : lt;
+            uint8_t  rt_out   = (pad_btns_raw & GC_BTN_R) ? 255U : rt;
+            if (lt_out >= 200U) pad_btns |= GC_BTN_L;
+            if (rt_out >= 200U) pad_btns |= GC_BTN_R;
             mmio[REG_PAD0_LO] = ((pad_btns & 0xFFFFU) << 16) | ((uint32_t)sx << 8) | sy;
-            mmio[REG_PAD0_HI] = ((uint32_t)cx << 24) | ((uint32_t)cy << 16) | ((uint32_t)lt << 8) | rt;
+            mmio[REG_PAD0_HI] = ((uint32_t)cx << 24) | ((uint32_t)cy << 16) | ((uint32_t)lt_out << 8) | rt_out;
         }
 
         usleep(500);
@@ -539,9 +669,21 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Clean shutdown: hold PL core in reset and restore Linux fb0 on DisplayPort */
+    /* Clean shutdown: hold PL core in reset, flush Slot A MemCard, and restore Linux fb0 */
     mmio[REG_CTRL] = 0;
     __sync_synchronize();
+    if (mcard_path) {
+        int mc_fd = open(mcard_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mc_fd >= 0) {
+            ssize_t wr = pwrite(mc_fd, ddr + GC_MCARD_OFF, GC_MCARD_SIZE, 0);
+            fsync(mc_fd);
+            close(mc_fd);
+            printf("[ag_gc_host] Saved %zd bytes from Slot A MemCard -> %s\n",
+                   wr > 0 ? wr : 0, mcard_path);
+        } else {
+            perror("save memcard");
+        }
+    }
     if (dp_state.active) dp_restore_fb(&dp_state);
 
     if (js_fd >= 0) close(js_fd);

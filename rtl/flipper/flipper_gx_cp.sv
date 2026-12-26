@@ -33,6 +33,7 @@ module flipper_gx_cp
     input  logic        fifo_valid,
     input  logic [7:0]  fifo_byte,
     output logic        fifo_ready,
+    input  logic        wgp_burst32,
 
     // MEM1 Read Master (for Display Lists, Indexed Vertex Arrays, LOAD_INDX, Ring FIFO)
     output logic        mem_rd_req,
@@ -272,7 +273,7 @@ module flipper_gx_cp
     wire [24:0] cp_wptr_full = {cp_fifo_wptr_hi[8:0], cp_fifo_wptr_lo};
     wire [24:0] cp_base_full = {cp_fifo_base_hi[8:0], cp_fifo_base_lo};
     wire [24:0] cp_end_full  = {cp_fifo_end_hi[8:0],  cp_fifo_end_lo};
-    wire        ring_has_data = cp_cr[0] && !cp_cr[4] && (cp_rptr_full != cp_wptr_full);
+    wire        ring_has_data = cp_cr[0] && (cp_rptr_full != cp_wptr_full);
 
     logic [31:0] ring_buf;
     logic [2:0]  ring_buf_cnt;
@@ -335,6 +336,7 @@ module flipper_gx_cp
 
     // Only accept WGP byte when not in DL/Ring mode and parser is actively consuming stream
     // Ensure state-changing commands (BP/XF/CP/INDX) never overtake an in-flight triangle in XF/EFB!
+    logic        tri_vreg;
     wire hold_state_cmd = (pst == P_OP) && strm_valid && !strm_byte[7] &&
                           (strm_byte != GXC_NOP) && (strm_byte != GXC_CALL_DL) &&
                           (xf_busy || efb_busy || tri_vreg);
@@ -388,7 +390,6 @@ module flipper_gx_cp
     // Primitive assembly vertex ring (transformed screen vertices!)
     gx_vtx_out_t v_first, v_prev2, v_prev1;
     gx_tri_t     tri_reg;
-    logic        tri_vreg;
     logic        quad_second_pend;
     gx_tri_t     quad_second_tri;
 
@@ -685,6 +686,19 @@ module flipper_gx_cp
                 end
             end
 
+            // Linked Mode (CP_CR[4]=GP_LINK_EN): advance CP_FIFO_WP by 32B on each WGP MEM1 burst
+            if (cp_cr[4] && wgp_burst32 && (cp_end_full != 25'd0)) begin
+                if (cp_wptr_full == cp_end_full) begin
+                    cp_fifo_wptr_lo <= cp_fifo_base_lo;
+                    cp_fifo_wptr_hi <= cp_fifo_base_hi;
+                end else begin
+                    logic [24:0] next_wptr;
+                    next_wptr = cp_wptr_full + 25'd32;
+                    cp_fifo_wptr_lo <= next_wptr[15:0];
+                    cp_fifo_wptr_hi <= {7'd0, next_wptr[24:16]};
+                end
+            end
+
             // MMIO Writes (CP + PE)
             if (cp_mmio_req && cp_mmio_we) begin
                 case (cp_mmio_off[7:0])
@@ -756,7 +770,7 @@ module flipper_gx_cp
                             ring_buf     <= mem_rd_rdata;
                             ring_buf_cnt <= 3'd4;
                             next_rptr    = cp_rptr_full + 25'd4;
-                            if (next_rptr > cp_end_full) next_rptr = cp_base_full;
+                            if (next_rptr >= (cp_end_full + 25'd32)) next_rptr = cp_base_full;
                             cp_fifo_rptr_lo <= next_rptr[15:0];
                             cp_fifo_rptr_hi <= {7'd0, next_rptr[24:16]};
                             pst             <= pst_ret;

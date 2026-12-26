@@ -21,8 +21,10 @@
 
 static constexpr uint32_t DDR_MEM1_BASE = 0x40000000u;
 static constexpr uint32_t MEM1_SIZE     = 24u * 1024u * 1024u; // 24 MB GameCube MEM1
-static constexpr uint32_t DDR_ARAM_BASE = 0x42000000u;
-static constexpr uint32_t ARAM_SIZE     = 16u * 1024u * 1024u; // 16 MB GameCube ARAM
+static constexpr uint32_t DDR_ARAM_BASE  = 0x42000000u;
+static constexpr uint32_t ARAM_SIZE      = 16u * 1024u * 1024u; // 16 MB GameCube ARAM
+static constexpr uint32_t DDR_MCARD_BASE = 0x43000000u;
+static constexpr uint32_t MCARD_SIZE     = 2u * 1024u * 1024u;  // 2 MB EXI Slot A MemCard
 
 // -----------------------------------------------------------------------------
 // Byte-Invariant 64-bit AXI4 Slave Model for 24 MB MEM1 (HP0) + 16 MB ARAM (HP1)
@@ -30,6 +32,7 @@ static constexpr uint32_t ARAM_SIZE     = 16u * 1024u * 1024u; // 16 MB GameCube
 struct Axi4Mem1Model {
     std::vector<uint8_t> mem;
     std::vector<uint8_t> aram;
+    std::vector<uint8_t> mcard;
     bool     ar_pending = false;
     uint32_t ar_addr    = 0;
     bool     aw_pending = false;
@@ -41,7 +44,7 @@ struct Axi4Mem1Model {
     uint64_t reads      = 0;
     uint64_t writes     = 0;
 
-    Axi4Mem1Model() : mem(MEM1_SIZE, 0), aram(ARAM_SIZE, 0) {}
+    Axi4Mem1Model() : mem(MEM1_SIZE, 0), aram(ARAM_SIZE, 0), mcard(MCARD_SIZE, 0xFF) {}
 
     bool load_bin(const std::string& path, uint32_t offset = 0) {
         std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -76,6 +79,12 @@ struct Axi4Mem1Model {
     uint64_t read64(uint32_t axi_addr) {
         reads++;
         uint64_t v = 0;
+        if (axi_addr >= DDR_MCARD_BASE && axi_addr < DDR_MCARD_BASE + MCARD_SIZE) {
+            uint32_t off = (axi_addr - DDR_MCARD_BASE) & ~7u;
+            for (int i = 0; i < 8; ++i)
+                if (off + i < MCARD_SIZE) v |= (uint64_t)mcard[off + i] << (i * 8);
+            return v;
+        }
         if (axi_addr >= DDR_ARAM_BASE && axi_addr < DDR_ARAM_BASE + ARAM_SIZE) {
             uint32_t off = (axi_addr - DDR_ARAM_BASE) & ~7u;
             for (int i = 0; i < 8; ++i)
