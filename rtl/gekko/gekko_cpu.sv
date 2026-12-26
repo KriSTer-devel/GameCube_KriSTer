@@ -594,6 +594,18 @@ module gekko_cpu
             xo9  == 9'd200  || xo9  == 9'd202  || xo9  == 9'd232  || xo9  == 9'd234  ||
             xo9  == 9'd235  || xo9  == 9'd266));
 
+    // Floating-Point & Paired-Singles instruction decode for MSR[FP] (bit 13) -> 0x0800 FP Unavailable Exception
+    wire is_fp_insn =
+        (opcd == 6'd4 && xo10 != 10'd1014) || // ps_* / psq_lx / psq_stx / psq_lux / psq_stux (exclude dcbz_l)
+        (opcd == 6'd31 && (
+            xo10 == 10'd535 || xo10 == 10'd567 || xo10 == 10'd599 || xo10 == 10'd631 ||
+            xo10 == 10'd663 || xo10 == 10'd695 || xo10 == 10'd727 || xo10 == 10'd759 ||
+            xo10 == 10'd983)) ||              // lfsx/lfsux/lfdx/lfdux/stfsx/stfsux/stfdx/stfdux/stfiwx
+        (opcd == 6'd48 || opcd == 6'd49 || opcd == 6'd50 || opcd == 6'd51 ||
+         opcd == 6'd52 || opcd == 6'd53 || opcd == 6'd54 || opcd == 6'd55 ||
+         opcd == 6'd56 || opcd == 6'd57 || opcd == 6'd59 || opcd == 6'd60 ||
+         opcd == 6'd61 || opcd == 6'd63);
+
     always_comb begin
         ic_en    = 1'b0;
         ic_we    = 1'b0;
@@ -721,7 +733,7 @@ module gekko_cpu
                     end
                     // Indexed FP Stores: stfsx/stfsux/stfdx/stfdux/stfiwx
                     10'd663, 10'd695, 10'd727, 10'd759, 10'd983: begin
-                        if (is_lcache_addr(lc_ea_x)) begin
+                        if (msr[13] && is_lcache_addr(lc_ea_x)) begin
                             lc_en    = 1'b1;
                             lc_we    = 4'b1111;
                             lc_addr  = lc_ea_x[13:2];
@@ -763,7 +775,7 @@ module gekko_cpu
                 end
             end else if (opcd == 6'd52 || opcd == 6'd53 || opcd == 6'd54 || opcd == 6'd55) begin
                 // D-Form FP Stores: stfs/stfsu/stfd/stfdu
-                if (is_lcache_addr(lc_ea_d)) begin
+                if (msr[13] && is_lcache_addr(lc_ea_d)) begin
                     lc_en    = 1'b1;
                     lc_we    = 4'b1111;
                     lc_addr  = lc_ea_d[13:2];
@@ -1161,7 +1173,15 @@ module gekko_cpu
                         state       <= ST_FETCH_REQ;
                     end
 
-                    case (opcd)
+                    if (is_fp_insn && !msr[13]) begin
+                        // Floating-Point Unavailable Exception (0x0800) — Dolphin OS lazy FPU context switching
+                        srr0        <= pc;
+                        srr1        <= msr & 32'h0000_FF73;
+                        msr         <= msr & 32'h0004_0040;
+                        pc          <= msr[6] ? 32'hFFF0_0800 : 32'h0000_0800;
+                        dbg_retired <= 1'b0;
+                        state       <= ST_FETCH_REQ;
+                    end else case (opcd)
                         // -----------------------------------------------------
                         // op 3: twi (trap word immediate — used as sim halt if twi 31,0,0)
                         // -----------------------------------------------------
