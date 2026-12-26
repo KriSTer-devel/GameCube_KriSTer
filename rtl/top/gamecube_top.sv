@@ -830,12 +830,17 @@ module gamecube_top
     logic [9:0]  copy_src_x, copy_src_y, copy_w, copy_h;
     logic [24:0] copy_dst_addr;
     logic [15:0] copy_stride;
-    logic [7:0]  clear_r, clear_g, clear_b;
+    logic        clip_req_valid, clip_resp_valid;
+    gx_vtx_out_t clip_v_in, clip_v_out, clip_v_res;
+
+    logic [7:0]  clear_a, clear_r, clear_g, clear_b;
     logic [23:0] clear_z;
 
     logic        tev_pix_valid, tev_out_valid, tev_out_alpha_pass;
-    logic [7:0]  tev_ras_r, tev_ras_g, tev_ras_b, tev_ras_a;
-    logic signed [15:0] tev_u_texel, tev_v_texel;
+    logic [7:0]  tev_ras_r,  tev_ras_g,  tev_ras_b,  tev_ras_a;
+    logic [7:0]  tev_ras1_r, tev_ras1_g, tev_ras1_b, tev_ras1_a;
+    logic [7:0][15:0] tev_u_texel, tev_v_texel;
+    logic [23:0] tev_pix_z;
     logic [7:0]  tev_out_r, tev_out_g, tev_out_b, tev_out_a;
     logic [23:0] tev_out_ztex;
 
@@ -843,7 +848,7 @@ module gamecube_top
     logic [2:0]  tex_req_map;
     logic signed [15:0] tex_req_u, tex_req_v;
     logic [7:0]  tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a;
-    logic [10:0] map0_width, map0_height;
+    logic [7:0][10:0] map_width, map_height;
 
     flipper_gx_cp u_gx_cp (
         .clk             (clk),
@@ -877,6 +882,11 @@ module gamecube_top
         .vtx_out         (vtx_out_pkt),
         .xf_busy         (xf_busy),
         .xf_vp_loaded    (xf_vp_loaded),
+        .clip_req_valid  (clip_req_valid),
+        .clip_v_in       (clip_v_in),
+        .clip_v_out      (clip_v_out),
+        .clip_resp_valid (clip_resp_valid),
+        .clip_v_res      (clip_v_res),
         .bp_we           (bp_we),
         .bp_reg          (bp_reg),
         .bp_val          (bp_val),
@@ -901,6 +911,7 @@ module gamecube_top
         .copy_h          (copy_h),
         .copy_dst_addr   (copy_dst_addr),
         .copy_stride     (copy_stride),
+        .clear_a         (clear_a),
         .clear_r         (clear_r),
         .clear_g         (clear_g),
         .clear_b         (clear_b),
@@ -920,14 +931,19 @@ module gamecube_top
         .bp_we         (bp_we),
         .bp_reg        (bp_reg),
         .bp_val        (bp_val),
-        .map0_width    (map0_width),
-        .map0_height   (map0_height),
+        .map_width     (map_width),
+        .map_height    (map_height),
         .vtx_in_valid  (vtx_in_valid),
         .vtx_in_ready  (vtx_in_ready),
         .vtx_in        (vtx_in_pkt),
         .vtx_out_valid (vtx_out_valid),
         .vtx_out_ready (vtx_out_ready),
         .vtx_out       (vtx_out_pkt),
+        .clip_req_valid  (clip_req_valid),
+        .clip_v_in       (clip_v_in),
+        .clip_v_out      (clip_v_out),
+        .clip_resp_valid (clip_resp_valid),
+        .clip_v_res      (clip_v_res),
         .xf_busy          (xf_busy),
         .xf_vp_loaded_out (xf_vp_loaded)
     );
@@ -948,8 +964,8 @@ module gamecube_top
         .resp_b      (tex_resp_b),
         .resp_a      (tex_resp_a),
         .tex_busy    (tex_busy),
-        .map0_width  (map0_width),
-        .map0_height (map0_height),
+        .map_width   (map_width),
+        .map_height  (map_height),
         .dma_req     (tex_dma_req),
         .dma_addr    (tex_dma_addr),
         .dma_ready   (tex_dma_ready),
@@ -967,8 +983,13 @@ module gamecube_top
         .ras_g          (tev_ras_g),
         .ras_b          (tev_ras_b),
         .ras_a          (tev_ras_a),
+        .ras1_r         (tev_ras1_r),
+        .ras1_g         (tev_ras1_g),
+        .ras1_b         (tev_ras1_b),
+        .ras1_a         (tev_ras1_a),
         .pix_u_texel    (tev_u_texel),
         .pix_v_texel    (tev_v_texel),
+        .pix_z          (tev_pix_z),
         .out_valid      (tev_out_valid),
         .out_alpha_pass (tev_out_alpha_pass),
         .out_r          (tev_out_r),
@@ -1001,8 +1022,13 @@ module gamecube_top
         .tev_ras_g          (tev_ras_g),
         .tev_ras_b          (tev_ras_b),
         .tev_ras_a          (tev_ras_a),
+        .tev_ras1_r         (tev_ras1_r),
+        .tev_ras1_g         (tev_ras1_g),
+        .tev_ras1_b         (tev_ras1_b),
+        .tev_ras1_a         (tev_ras1_a),
         .tev_u_texel        (tev_u_texel),
         .tev_v_texel        (tev_v_texel),
+        .tev_pix_z          (tev_pix_z),
         .tev_out_valid      (tev_out_valid),
         .tev_out_alpha_pass (tev_out_alpha_pass),
         .tev_out_r          (tev_out_r),
@@ -1028,6 +1054,7 @@ module gamecube_top
         .copy_h             (copy_h),
         .copy_dst_addr      (copy_dst_addr),
         .copy_stride        (copy_stride),
+        .clear_a            (clear_a),
         .clear_r            (clear_r),
         .clear_g            (clear_g),
         .clear_b            (clear_b),

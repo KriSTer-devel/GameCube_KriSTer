@@ -56,6 +56,13 @@ module flipper_gx_cp
     input  logic        xf_busy,
     input  logic        xf_vp_loaded,
 
+    // Near-Plane Edge Clipping Port <-> flipper_gx_xf
+    output logic        clip_req_valid,
+    output gx_vtx_out_t clip_v_in,
+    output gx_vtx_out_t clip_v_out,
+    input  logic        clip_resp_valid,
+    input  gx_vtx_out_t clip_v_res,
+
     // BP Register Write Broadcast -> flipper_gx_xf, flipper_gx_tex, flipper_gx_tev, flipper_gx_efb
     output logic        bp_we,
     output logic [7:0]  bp_reg,
@@ -86,6 +93,7 @@ module flipper_gx_cp
     output logic [9:0]  copy_h,
     output logic [24:0] copy_dst_addr,
     output logic [15:0] copy_stride,
+    output logic [7:0]  clear_a,
     output logic [7:0]  clear_r,
     output logic [7:0]  clear_g,
     output logic [7:0]  clear_b,
@@ -161,6 +169,7 @@ module flipper_gx_cp
     assign copy_h          = r_copy_size[19:10] + 10'd1;
     assign copy_dst_addr   = {r_copy_dst[19:0], 5'b00000};
     assign copy_stride     = {1'b0, r_copy_stride[9:0], 5'b00000};
+    assign clear_a         = r_clear_ar[15:8];
     assign clear_r         = r_clear_ar[7:0];
     assign clear_g         = r_clear_gb[15:8];
     assign clear_b         = r_clear_gb[7:0];
@@ -305,6 +314,9 @@ module flipper_gx_cp
         P_VTX_IDX_FETCH,    // Read indexed attribute bytes from MEM1 array
         P_VTX_SEND_XF,      // Send decoded vertex to flipper_gx_xf
         P_VTX_WAIT_XF,      // Wait for transformed screen vertex from flipper_gx_xf
+        P_CLIP_EVAL,        // Near-plane frustum clip test (cz + cw >= 0)
+        P_CLIP_W0,          // Wait for 1st clipped edge vertex from XF
+        P_CLIP_W1,          // Wait for 2nd clipped edge vertex from XF
         P_TRI_EMIT,
         // Stream refill states (DL or Ring FIFO word fetch from MEM1)
         P_DL_REFILL,
@@ -392,6 +404,10 @@ module flipper_gx_cp
     gx_tri_t     tri_reg;
     logic        quad_second_pend;
     gx_tri_t     quad_second_tri;
+    gx_vtx_out_t cl_a, cl_b, cl_c, cl_e0;
+    logic        cl_two_in;
+    gx_vtx_out_t q2_a, q2_b, q2_c;
+    logic        q2_pend;
 
     assign tri_valid = tri_vreg;
     assign tri_out   = tri_reg;
@@ -580,9 +596,18 @@ module flipper_gx_cp
     function automatic gx_tri_t make_tri(input gx_vtx_out_t a, input gx_vtx_out_t b, input gx_vtx_out_t c);
         gx_tri_t t;
         begin
-            t.x0 = a.x; t.y0 = a.y; t.z0 = a.z; t.r0 = a.r; t.g0 = a.g; t.b0 = a.b; t.a0 = a.a; t.u0 = a.u; t.v0 = a.v;
-            t.x1 = b.x; t.y1 = b.y; t.z1 = b.z; t.r1 = b.r; t.g1 = b.g; t.b1 = b.b; t.a1 = b.a; t.u1 = b.u; t.v1 = b.v;
-            t.x2 = c.x; t.y2 = c.y; t.z2 = c.z; t.r2 = c.r; t.g2 = c.g; t.b2 = c.b; t.a2 = c.a; t.u2 = c.u; t.v2 = c.v;
+            t.x0 = a.x; t.y0 = a.y; t.z0 = a.z; t.inv_w0 = a.inv_w;
+            t.r0 = a.r; t.g0 = a.g; t.b0 = a.b; t.a0 = a.a;
+            t.r0_1 = a.r1; t.g0_1 = a.g1; t.b0_1 = a.b1; t.a0_1 = a.a1;
+            t.u0 = a.u; t.v0 = a.v;
+            t.x1 = b.x; t.y1 = b.y; t.z1 = b.z; t.inv_w1 = b.inv_w;
+            t.r1 = b.r; t.g1 = b.g; t.b1 = b.b; t.a1 = b.a;
+            t.r1_1 = b.r1; t.g1_1 = b.g1; t.b1_1 = b.b1; t.a1_1 = b.a1;
+            t.u1 = b.u; t.v1 = b.v;
+            t.x2 = c.x; t.y2 = c.y; t.z2 = c.z; t.inv_w2 = c.inv_w;
+            t.r2 = c.r; t.g2 = c.g; t.b2 = c.b; t.a2 = c.a;
+            t.r2_1 = c.r1; t.g2_1 = c.g1; t.b2_1 = c.b1; t.a2_1 = c.a1;
+            t.u2 = c.u; t.v2 = c.v;
             make_tri = t;
         end
     endfunction
@@ -607,8 +632,8 @@ module flipper_gx_cp
             pe_zconf <= 16'd0; pe_aconf <= 16'd0; pe_dalpha <= 16'd0;
             pe_amode <= 16'd0; pe_aconf2 <= 16'd0; pe_icr <= 16'd0; pe_token <= 16'd0;
 
-            cp_matidx_a    <= 32'h0000_0F00; // pos=0, tex0=60 (GX_IDENTITY)
-            cp_matidx_b    <= 32'd0;
+            cp_matidx_a    <= 32'h3CF3_CF00; // pos=0, tex0..3=60 (GX_IDENTITY)
+            cp_matidx_b    <= 32'h00F3_CF3C; // tex4..7=60 (GX_IDENTITY)
             vcd_lo         <= 32'd0;
             vcd_hi         <= 32'd0;
             vcd_programmed <= 1'b0;
@@ -637,6 +662,7 @@ module flipper_gx_cp
             xf_we        <= 1'b0; xf_addr     <= 16'd0; xf_wdata  <= 32'd0;
             bp_we        <= 1'b0; bp_reg      <= 8'd0;  bp_val    <= 24'd0;
             vtx_in_valid <= 1'b0; vtx_in      <= '0;    vtx_out_ready <= 1'b0;
+            clip_req_valid <= 1'b0; clip_v_in <= '0;    clip_v_out    <= '0;
             mem_rd_req   <= 1'b0; mem_rd_addr <= 25'd0;
 
             dl_active    <= 1'b0; dl_addr <= 25'd0; dl_rem <= 32'd0; dl_buf <= 32'd0; dl_buf_cnt <= 3'd0;
@@ -658,12 +684,15 @@ module flipper_gx_cp
             v_first <= '0; v_prev2 <= '0; v_prev1 <= '0;
             tri_reg <= '0; tri_vreg <= 1'b0;
             quad_second_pend <= 1'b0; quad_second_tri <= '0;
+            cl_a <= '0; cl_b <= '0; cl_c <= '0; cl_e0 <= '0; cl_two_in <= 1'b0;
+            q2_a <= '0; q2_b <= '0; q2_c <= '0; q2_pend <= 1'b0;
         end else begin
             copy_start    <= 1'b0;
             xf_we         <= 1'b0;
             bp_we         <= 1'b0;
-            vtx_in_valid  <= 1'b0;
-            vtx_out_ready <= 1'b0;
+            vtx_in_valid   <= 1'b0;
+            vtx_out_ready  <= 1'b0;
+            clip_req_valid <= 1'b0;
 
             if (tri_vreg && tri_ready)
                 tri_vreg <= 1'b0;
@@ -864,6 +893,7 @@ module flipper_gx_cp
                                 xf_addr     <= cur_xf_addr;
                                 xf_wdata    <= {accum32[23:0], strm_byte};
                                 if (cur_xf_addr == 16'h1018) cp_matidx_a <= {accum32[23:0], strm_byte};
+                                if (cur_xf_addr == 16'h1019) cp_matidx_b <= {accum32[23:0], strm_byte};
                                 cur_xf_addr <= cur_xf_addr + 16'd1;
                                 bcnt        <= 4'd0;
                                 if (cur_xf_words <= 16'd1)
@@ -1046,14 +1076,25 @@ module flipper_gx_cp
                                     cur_vin.nrm_x         <= 32'd0;
                                     cur_vin.nrm_y         <= 32'd0;
                                     cur_vin.nrm_z         <= 32'h3F80_0000;
-                                    cur_vin.tex_u         <= 32'd0;
-                                    cur_vin.tex_v         <= 32'd0;
+                                    cur_vin.tex_u         <= '0;
+                                    cur_vin.tex_v         <= '0;
                                     cur_vin.r             <= 8'hFF;
                                     cur_vin.g             <= 8'hFF;
                                     cur_vin.b             <= 8'hFF;
                                     cur_vin.a             <= 8'hFF;
+                                    cur_vin.r1            <= 8'hFF;
+                                    cur_vin.g1            <= 8'hFF;
+                                    cur_vin.b1            <= 8'hFF;
+                                    cur_vin.a1            <= 8'hFF;
                                     cur_vin.pos_mtx       <= cp_matidx_a[5:0];
-                                    cur_vin.tex_mtx       <= cp_matidx_a[11:6];
+                                    cur_vin.tex_mtx[0]    <= cp_matidx_a[11:6];
+                                    cur_vin.tex_mtx[1]    <= cp_matidx_a[17:12];
+                                    cur_vin.tex_mtx[2]    <= cp_matidx_a[23:18];
+                                    cur_vin.tex_mtx[3]    <= cp_matidx_a[29:24];
+                                    cur_vin.tex_mtx[4]    <= cp_matidx_b[5:0];
+                                    cur_vin.tex_mtx[5]    <= cp_matidx_b[11:6];
+                                    cur_vin.tex_mtx[6]    <= cp_matidx_b[17:12];
+                                    cur_vin.tex_mtx[7]    <= cp_matidx_b[23:18];
                                     cur_vin.is_raw_screen <= 1'b0;
                                     attr_id               <= 5'd0;
                                     pst                   <= P_VTX_NEXT_ATTR;
@@ -1078,8 +1119,12 @@ module flipper_gx_cp
                                 cur_vin.g             <= lv[15:8];
                                 cur_vin.b             <= lv[7:0];
                                 cur_vin.a             <= 8'hFF;
-                                cur_vin.tex_u         <= 32'd0;
-                                cur_vin.tex_v         <= 32'd0;
+                                cur_vin.r1            <= 8'hFF;
+                                cur_vin.g1            <= 8'hFF;
+                                cur_vin.b1            <= 8'hFF;
+                                cur_vin.a1            <= 8'hFF;
+                                cur_vin.tex_u         <= '0;
+                                cur_vin.tex_v         <= '0;
                                 cur_vin.is_raw_screen <= 1'b1;
                                 pst                   <= P_VTX_SEND_XF;
                             end else begin
@@ -1114,8 +1159,15 @@ module flipper_gx_cp
                                     // Direct bytes ready -> left-align to bit 95!
                                     abuf_aligned = raw_in << ((4'd12 - attr_nbytes) * 8);
                                     case (attr_id)
-                                        5'd0: cur_vin.pos_mtx <= abuf_aligned[93:88];
-                                        5'd1: cur_vin.tex_mtx <= abuf_aligned[93:88];
+                                        5'd0: cur_vin.pos_mtx    <= abuf_aligned[93:88];
+                                        5'd1: cur_vin.tex_mtx[0] <= abuf_aligned[93:88];
+                                        5'd2: cur_vin.tex_mtx[1] <= abuf_aligned[93:88];
+                                        5'd3: cur_vin.tex_mtx[2] <= abuf_aligned[93:88];
+                                        5'd4: cur_vin.tex_mtx[3] <= abuf_aligned[93:88];
+                                        5'd5: cur_vin.tex_mtx[4] <= abuf_aligned[93:88];
+                                        5'd6: cur_vin.tex_mtx[5] <= abuf_aligned[93:88];
+                                        5'd7: cur_vin.tex_mtx[6] <= abuf_aligned[93:88];
+                                        5'd8: cur_vin.tex_mtx[7] <= abuf_aligned[93:88];
                                         5'd9: begin // POS
                                             if (!xf_vp_loaded && cur_va[3:1] == 3'd3) begin
                                                 // Screen-space direct bypass (when XF Viewport not loaded yet)
@@ -1140,18 +1192,50 @@ module flipper_gx_cp
                                             cur_vin.r <= dec_c0[31:24]; cur_vin.g <= dec_c0[23:16];
                                             cur_vin.b <= dec_c0[15:8];  cur_vin.a <= dec_c0[7:0];
                                         end
-                                        5'd13: begin // TEX0
-                                            cur_vin.tex_u <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], cur_va[29:25]);
-                                            cur_vin.tex_v <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], cur_va[29:25]) : 32'd0;
+                                        5'd12: begin // CLR1
+                                            dec_c0 = decode_color_bytes(cur_va[20:18], abuf_aligned[95:64]);
+                                            cur_vin.r1 <= dec_c0[31:24]; cur_vin.g1 <= dec_c0[23:16];
+                                            cur_vin.b1 <= dec_c0[15:8];  cur_vin.a1 <= dec_c0[7:0];
                                         end
-                                        default: ; // Skip CLR1 / TEX1..7 / T1..T7MIDX cleanly!
+                                        5'd13: begin // TEX0
+                                            cur_vin.tex_u[0] <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], cur_va[29:25]);
+                                            cur_vin.tex_v[0] <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], cur_va[29:25]) : 32'd0;
+                                        end
+                                        5'd14: begin // TEX1
+                                            cur_vin.tex_u[1] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[3:1], cur_vb[8:4]);
+                                            cur_vin.tex_v[1] <= cur_vb[0] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[3:1], cur_vb[8:4]) : 32'd0;
+                                        end
+                                        5'd15: begin // TEX2
+                                            cur_vin.tex_u[2] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[12:10], cur_vb[17:13]);
+                                            cur_vin.tex_v[2] <= cur_vb[9] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[12:10], cur_vb[17:13]) : 32'd0;
+                                        end
+                                        5'd16: begin // TEX3
+                                            cur_vin.tex_u[3] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[21:19], cur_vb[26:22]);
+                                            cur_vin.tex_v[3] <= cur_vb[18] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[21:19], cur_vb[26:22]) : 32'd0;
+                                        end
+                                        5'd17: begin // TEX4
+                                            cur_vin.tex_u[4] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[30:28], cur_vc[4:0]);
+                                            cur_vin.tex_v[4] <= cur_vb[27] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[30:28], cur_vc[4:0]) : 32'd0;
+                                        end
+                                        5'd18: begin // TEX5
+                                            cur_vin.tex_u[5] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[8:6], cur_vc[13:9]);
+                                            cur_vin.tex_v[5] <= cur_vc[5] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[8:6], cur_vc[13:9]) : 32'd0;
+                                        end
+                                        5'd19: begin // TEX6
+                                            cur_vin.tex_u[6] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[17:15], cur_vc[22:18]);
+                                            cur_vin.tex_v[6] <= cur_vc[14] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[17:15], cur_vc[22:18]) : 32'd0;
+                                        end
+                                        5'd20: begin // TEX7
+                                            cur_vin.tex_u[7] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[26:24], cur_vc[31:27]);
+                                            cur_vin.tex_v[7] <= cur_vc[23] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[26:24], cur_vc[31:27]) : 32'd0;
+                                        end
+                                        default: ;
                                     endcase
                                     attr_id <= attr_id + 5'd1;
                                     pst     <= P_VTX_NEXT_ATTR;
                                 end else begin
                                     // INDEX8 or INDEX16 -> fetch from MEM1 array!
-                                    // Skip MEM1 fetch for attributes we don't store (CLR1, TEX1..7)
-                                    if (attr_id == 5'd9 || attr_id == 5'd10 || attr_id == 5'd11 || attr_id == 5'd13) begin
+                                    if (attr_id >= 5'd9 && attr_id <= 5'd20) begin
                                         logic [15:0] v_idx;
                                         logic [24:0] a_byte_addr;
                                         v_idx        = (attr_mode == 2'd2) ? {8'd0, raw_in[7:0]} : raw_in[15:0];
@@ -1217,9 +1301,42 @@ module flipper_gx_cp
                                         cur_vin.r <= dec_c0[31:24]; cur_vin.g <= dec_c0[23:16];
                                         cur_vin.b <= dec_c0[15:8];  cur_vin.a <= dec_c0[7:0];
                                     end
+                                    5'd12: begin
+                                        dec_c0 = decode_color_bytes(cur_va[20:18], abuf_aligned[95:64]);
+                                        cur_vin.r1 <= dec_c0[31:24]; cur_vin.g1 <= dec_c0[23:16];
+                                        cur_vin.b1 <= dec_c0[15:8];  cur_vin.a1 <= dec_c0[7:0];
+                                    end
                                     5'd13: begin
-                                        cur_vin.tex_u <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], cur_va[29:25]);
-                                        cur_vin.tex_v <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], cur_va[29:25]) : 32'd0;
+                                        cur_vin.tex_u[0] <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], cur_va[29:25]);
+                                        cur_vin.tex_v[0] <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], cur_va[29:25]) : 32'd0;
+                                    end
+                                    5'd14: begin
+                                        cur_vin.tex_u[1] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[3:1], cur_vb[8:4]);
+                                        cur_vin.tex_v[1] <= cur_vb[0] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[3:1], cur_vb[8:4]) : 32'd0;
+                                    end
+                                    5'd15: begin
+                                        cur_vin.tex_u[2] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[12:10], cur_vb[17:13]);
+                                        cur_vin.tex_v[2] <= cur_vb[9] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[12:10], cur_vb[17:13]) : 32'd0;
+                                    end
+                                    5'd16: begin
+                                        cur_vin.tex_u[3] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[21:19], cur_vb[26:22]);
+                                        cur_vin.tex_v[3] <= cur_vb[18] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[21:19], cur_vb[26:22]) : 32'd0;
+                                    end
+                                    5'd17: begin
+                                        cur_vin.tex_u[4] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[30:28], cur_vc[4:0]);
+                                        cur_vin.tex_v[4] <= cur_vb[27] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[30:28], cur_vc[4:0]) : 32'd0;
+                                    end
+                                    5'd18: begin
+                                        cur_vin.tex_u[5] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[8:6], cur_vc[13:9]);
+                                        cur_vin.tex_v[5] <= cur_vc[5] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[8:6], cur_vc[13:9]) : 32'd0;
+                                    end
+                                    5'd19: begin
+                                        cur_vin.tex_u[6] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[17:15], cur_vc[22:18]);
+                                        cur_vin.tex_v[6] <= cur_vc[14] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[17:15], cur_vc[22:18]) : 32'd0;
+                                    end
+                                    5'd20: begin
+                                        cur_vin.tex_u[7] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[26:24], cur_vc[31:27]);
+                                        cur_vin.tex_v[7] <= cur_vc[23] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[26:24], cur_vc[31:27]) : 32'd0;
                                     end
                                     default: ;
                                 endcase
@@ -1244,39 +1361,53 @@ module flipper_gx_cp
                         end
                     end
 
-                    // ---- Receive Transformed Vertex & Assemble Primitives ----
+                    // ---- Receive Transformed Vertex, Assemble Primitives & Near-Plane Clip ----
                     P_VTX_WAIT_XF: begin
                         if (vtx_out_valid && !tri_vreg) begin
                             vtx_out_ready <= 1'b1;
+                            pst           <= P_TRI_EMIT;
                             case (prim_type)
                                 GX_PRIM_TRIS: begin
                                     if (prim_vidx % 3 == 0)      v_prev2 <= vtx_out;
                                     else if (prim_vidx % 3 == 1) v_prev1 <= vtx_out;
-                                    else begin
+                                    else if (v_prev2.clip_in && v_prev1.clip_in && vtx_out.clip_in) begin
                                         tri_reg  <= make_tri(v_prev2, v_prev1, vtx_out);
                                         tri_vreg <= 1'b1;
+                                    end else if (v_prev2.clip_in || v_prev1.clip_in || vtx_out.clip_in) begin
+                                        cl_a <= v_prev2; cl_b <= v_prev1; cl_c <= vtx_out;
+                                        pst  <= P_CLIP_EVAL;
                                     end
                                 end
                                 GX_PRIM_TRISTRIP: begin
                                     if (prim_vidx == 16'd0)      v_prev2 <= vtx_out;
                                     else if (prim_vidx == 16'd1) v_prev1 <= vtx_out;
                                     else begin
-                                        if (prim_vidx[0] == 1'b0)
-                                            tri_reg <= make_tri(v_prev2, v_prev1, vtx_out);
-                                        else
-                                            tri_reg <= make_tri(v_prev1, v_prev2, vtx_out);
-                                        tri_vreg <= 1'b1;
-                                        v_prev2  <= v_prev1;
-                                        v_prev1  <= vtx_out;
+                                        if (v_prev2.clip_in && v_prev1.clip_in && vtx_out.clip_in) begin
+                                            tri_reg  <= (prim_vidx[0] == 1'b0) ? make_tri(v_prev2, v_prev1, vtx_out)
+                                                                               : make_tri(v_prev1, v_prev2, vtx_out);
+                                            tri_vreg <= 1'b1;
+                                        end else if (v_prev2.clip_in || v_prev1.clip_in || vtx_out.clip_in) begin
+                                            cl_a <= (prim_vidx[0] == 1'b0) ? v_prev2 : v_prev1;
+                                            cl_b <= (prim_vidx[0] == 1'b0) ? v_prev1 : v_prev2;
+                                            cl_c <= vtx_out;
+                                            pst  <= P_CLIP_EVAL;
+                                        end
+                                        v_prev2 <= v_prev1;
+                                        v_prev1 <= vtx_out;
                                     end
                                 end
                                 GX_PRIM_TRIFAN: begin
                                     if (prim_vidx == 16'd0)      v_first <= vtx_out;
                                     else if (prim_vidx == 16'd1) v_prev1 <= vtx_out;
                                     else begin
-                                        tri_reg  <= make_tri(v_first, v_prev1, vtx_out);
-                                        tri_vreg <= 1'b1;
-                                        v_prev1  <= vtx_out;
+                                        if (v_first.clip_in && v_prev1.clip_in && vtx_out.clip_in) begin
+                                            tri_reg  <= make_tri(v_first, v_prev1, vtx_out);
+                                            tri_vreg <= 1'b1;
+                                        end else if (v_first.clip_in || v_prev1.clip_in || vtx_out.clip_in) begin
+                                            cl_a <= v_first; cl_b <= v_prev1; cl_c <= vtx_out;
+                                            pst  <= P_CLIP_EVAL;
+                                        end
+                                        v_prev1 <= vtx_out;
                                     end
                                 end
                                 GX_PRIM_QUADS, GX_PRIM_QUADS2: begin
@@ -1285,15 +1416,94 @@ module flipper_gx_cp
                                         2'd1: v_prev2 <= vtx_out;
                                         2'd2: v_prev1 <= vtx_out;
                                         2'd3: begin
-                                            tri_reg          <= make_tri(v_first, v_prev2, v_prev1);
-                                            tri_vreg         <= 1'b1;
-                                            quad_second_tri  <= make_tri(v_first, v_prev1, vtx_out);
-                                            quad_second_pend <= 1'b1;
+                                            q2_a    <= v_first; q2_b <= v_prev1; q2_c <= vtx_out;
+                                            q2_pend <= 1'b1;
+                                            if (v_first.clip_in && v_prev2.clip_in && v_prev1.clip_in) begin
+                                                tri_reg  <= make_tri(v_first, v_prev2, v_prev1);
+                                                tri_vreg <= 1'b1;
+                                            end else if (v_first.clip_in || v_prev2.clip_in || v_prev1.clip_in) begin
+                                                cl_a <= v_first; cl_b <= v_prev2; cl_c <= v_prev1;
+                                                pst  <= P_CLIP_EVAL;
+                                            end
                                         end
                                     endcase
                                 end
                                 default: ; // LINES / POINTS consumed cleanly
                             endcase
+                        end
+                    end
+
+                    // ---- Clip-Space Near-Plane Frustum Clipper (0-in cull, 1-in -> 1 tri, 2-in -> 2 tris) ----
+                    P_CLIP_EVAL: begin
+                        if (!xf_busy) begin
+                            case ({cl_a.clip_in, cl_b.clip_in, cl_c.clip_in})
+                                3'b111: begin
+                                    tri_reg  <= make_tri(cl_a, cl_b, cl_c);
+                                    tri_vreg <= 1'b1;
+                                    pst      <= P_TRI_EMIT;
+                                end
+                                3'b000: pst <= P_TRI_EMIT;
+                                // 1-in / 2-out -> rotate so cl_a is IN, emit 1 clipped triangle
+                                3'b100: begin
+                                    cl_two_in <= 1'b0;
+                                    clip_req_valid <= 1'b1; clip_v_in <= cl_a; clip_v_out <= cl_b;
+                                    pst <= P_CLIP_W0;
+                                end
+                                3'b010: begin
+                                    cl_a <= cl_b; cl_b <= cl_c; cl_c <= cl_a;
+                                    cl_two_in <= 1'b0;
+                                    clip_req_valid <= 1'b1; clip_v_in <= cl_b; clip_v_out <= cl_c;
+                                    pst <= P_CLIP_W0;
+                                end
+                                3'b001: begin
+                                    cl_a <= cl_c; cl_b <= cl_a; cl_c <= cl_b;
+                                    cl_two_in <= 1'b0;
+                                    clip_req_valid <= 1'b1; clip_v_in <= cl_c; clip_v_out <= cl_a;
+                                    pst <= P_CLIP_W0;
+                                end
+                                // 2-in / 1-out -> rotate so cl_a, cl_b are IN & cl_c is OUT, emit 2 clipped triangles
+                                3'b110: begin
+                                    cl_two_in <= 1'b1;
+                                    clip_req_valid <= 1'b1; clip_v_in <= cl_a; clip_v_out <= cl_c;
+                                    pst <= P_CLIP_W0;
+                                end
+                                3'b011: begin
+                                    cl_a <= cl_b; cl_b <= cl_c; cl_c <= cl_a;
+                                    cl_two_in <= 1'b1;
+                                    clip_req_valid <= 1'b1; clip_v_in <= cl_b; clip_v_out <= cl_a;
+                                    pst <= P_CLIP_W0;
+                                end
+                                3'b101: begin
+                                    cl_a <= cl_c; cl_b <= cl_a; cl_c <= cl_b;
+                                    cl_two_in <= 1'b1;
+                                    clip_req_valid <= 1'b1; clip_v_in <= cl_c; clip_v_out <= cl_b;
+                                    pst <= P_CLIP_W0;
+                                end
+                            endcase
+                        end
+                    end
+
+                    P_CLIP_W0: begin
+                        if (clip_resp_valid) begin
+                            cl_e0          <= clip_v_res;
+                            clip_req_valid <= 1'b1;
+                            clip_v_in      <= cl_two_in ? cl_b : cl_a;
+                            clip_v_out     <= cl_c;
+                            pst            <= P_CLIP_W1;
+                        end
+                    end
+
+                    P_CLIP_W1: begin
+                        if (clip_resp_valid) begin
+                            if (!cl_two_in) begin
+                                tri_reg  <= make_tri(cl_a, cl_e0, clip_v_res);
+                                tri_vreg <= 1'b1;
+                            end else begin
+                                tri_reg          <= make_tri(cl_a, cl_b, cl_e0);
+                                tri_vreg         <= 1'b1;
+                                quad_second_tri  <= make_tri(cl_b, clip_v_res, cl_e0);
+                                quad_second_pend <= 1'b1;
+                            end
                             pst <= P_TRI_EMIT;
                         end
                     end
@@ -1304,6 +1514,15 @@ module flipper_gx_cp
                                 tri_reg          <= quad_second_tri;
                                 tri_vreg         <= 1'b1;
                                 quad_second_pend <= 1'b0;
+                            end else if (q2_pend) begin
+                                q2_pend <= 1'b0;
+                                if (q2_a.clip_in && q2_b.clip_in && q2_c.clip_in) begin
+                                    tri_reg  <= make_tri(q2_a, q2_b, q2_c);
+                                    tri_vreg <= 1'b1;
+                                end else if (q2_a.clip_in || q2_b.clip_in || q2_c.clip_in) begin
+                                    cl_a <= q2_a; cl_b <= q2_b; cl_c <= q2_c;
+                                    pst  <= P_CLIP_EVAL;
+                                end
                             end else if (prim_rem <= 16'd1) begin
                                 pst <= P_OP;
                             end else begin
@@ -1319,14 +1538,25 @@ module flipper_gx_cp
                                     cur_vin.nrm_x         <= 32'd0;
                                     cur_vin.nrm_y         <= 32'd0;
                                     cur_vin.nrm_z         <= 32'h3F80_0000;
-                                    cur_vin.tex_u         <= 32'd0;
-                                    cur_vin.tex_v         <= 32'd0;
+                                    cur_vin.tex_u         <= '0;
+                                    cur_vin.tex_v         <= '0;
                                     cur_vin.r             <= 8'hFF;
                                     cur_vin.g             <= 8'hFF;
                                     cur_vin.b             <= 8'hFF;
                                     cur_vin.a             <= 8'hFF;
+                                    cur_vin.r1            <= 8'hFF;
+                                    cur_vin.g1            <= 8'hFF;
+                                    cur_vin.b1            <= 8'hFF;
+                                    cur_vin.a1            <= 8'hFF;
                                     cur_vin.pos_mtx       <= cp_matidx_a[5:0];
-                                    cur_vin.tex_mtx       <= cp_matidx_a[11:6];
+                                    cur_vin.tex_mtx[0]    <= cp_matidx_a[11:6];
+                                    cur_vin.tex_mtx[1]    <= cp_matidx_a[17:12];
+                                    cur_vin.tex_mtx[2]    <= cp_matidx_a[23:18];
+                                    cur_vin.tex_mtx[3]    <= cp_matidx_a[29:24];
+                                    cur_vin.tex_mtx[4]    <= cp_matidx_b[5:0];
+                                    cur_vin.tex_mtx[5]    <= cp_matidx_b[11:6];
+                                    cur_vin.tex_mtx[6]    <= cp_matidx_b[17:12];
+                                    cur_vin.tex_mtx[7]    <= cp_matidx_b[23:18];
                                     cur_vin.is_raw_screen <= 1'b0;
                                     attr_id               <= 5'd0;
                                     pst                   <= P_VTX_NEXT_ATTR;

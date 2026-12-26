@@ -1,10 +1,13 @@
-// flipper_gx_tex.sv — 100% PL GameCube Flipper Texture Unit (BRAM Tile Cache + TLUT + Full Format Decoder)
+// flipper_gx_tex.sv — 100% PL GameCube Flipper Texture Unit (BRAM Tile Cache + TLUT + 2x2 Bilinear + Full Format Decoder)
 // Supports ALL commercial Nintendo GameCube formats natively in PL RTL:
 //   I4 (0), I8 (1), IA4 (2), IA8 (3), RGB565 (4), RGB5A3 (5), RGBA8 (6), CI4 (8), CI8 (9), CMPR/S3TC (14)!
+// Phase 3 upgrades:
+//   - All 8 texture map descriptors (TEX0..TEX7) & dimensions exported for multi-texture XF/TEV
+//   - Q12.4 sub-texel coordinates with authentic 2x2 bilinear filtering (TX_SETMODE0 mag/min linear)
+//   - Proper CLAMP / REPEAT / MIRROR wrapping on all 4 bilinear taps
 // Includes:
-//   - 16 KB Direct-Mapped BRAM Texture Tile Cache (512 x 32-byte tiles = 4 RAMB36E2 + 1 RAMB36E2 tags)
+//   - 16 KB Direct-Mapped BRAM Texture Tile Cache (512 x 32-byte tiles = 4 RAMB36E2 + 0.5 RAMB36E2 tags)
 //   - 16 KB BRAM TLUT / Palette RAM (8192 x 16-bit = 4 RAMB36E2, loaded via BP_TLUT_LOAD 0x65)
-//   - Clamp / Repeat / Mirror UV wrapping (TX_MODE0)
 `timescale 1ns / 1ps
 
 module tex_cache_bram (
@@ -67,18 +70,18 @@ module flipper_gx_tex (
     input  logic [7:0]  bp_reg,
     input  logic [23:0] bp_val,
 
-    // Texel Fetch Request (from flipper_gx_efb rasterizer)
+    // Texel Fetch Request (from flipper_gx_tev, Q12.4 sub-texel coordinates!)
     input  logic        req_valid,
     input  logic [2:0]  req_map,
-    input  logic signed [15:0] req_u, // Integer texel coord (scaled by tex width in rasterizer)
+    input  logic signed [15:0] req_u, // Signed Q12.4 texel coord ([15:4]=int, [3:0]=frac)
     input  logic signed [15:0] req_v,
     output logic        resp_valid,
     output logic [7:0]  resp_r, resp_g, resp_b, resp_a,
     output logic        tex_busy,
 
-    // Active TexMap 0 dimensions (for UV -> texel scaling in rasterizer)
-    output logic [10:0] map0_width,
-    output logic [10:0] map0_height,
+    // All 8 TexMap dimensions (for UV -> texel scaling in XF)
+    output logic [7:0][10:0] map_width,
+    output logic [7:0][10:0] map_height,
 
     // MEM1 DMA Read Port (arbitrated into flipper_mi Master 2)
     output logic        dma_req,
@@ -90,14 +93,19 @@ module flipper_gx_tex (
     // -------------------------------------------------------------------------
     // BP Texture Map Registers (Maps 0..7)
     // -------------------------------------------------------------------------
-    logic [23:0] tx_mode0  [0:7]; // 0x80..0x83, 0xA0..0xA3 (wrap_s=[1:0], wrap_t=[3:2])
+    logic [23:0] tx_mode0  [0:7]; // 0x80..0x83, 0xA0..0xA3 (wrap_s=[1:0], wrap_t=[3:2], mag=[4], min=[7:5])
     logic [23:0] tx_image0 [0:7]; // 0x88..0x8B, 0xA8..0xAB (w-1=[9:0], h-1=[19:10], fmt=[23:20])
     logic [23:0] tx_image3 [0:7]; // 0x94..0x97, 0xB4..0xB7 (base >> 5)
     logic [23:0] tx_tlut   [0:7]; // 0x98..0x9B, 0xB8..0xBB (tmem_off=[9:0], tlut_fmt=[11:10])
     logic [23:0] bp_tlut_addr;    // 0x64 (RAM addr >> 5)
 
-    assign map0_width  = {1'b0, tx_image0[0][9:0]}  + 11'd1;
-    assign map0_height = {1'b0, tx_image0[0][19:10]} + 11'd1;
+    genvar gm;
+    generate
+        for (gm = 0; gm < 8; gm = gm + 1) begin : gen_map_dims
+            assign map_width[gm]  = {1'b0, tx_image0[gm][9:0]}   + 11'd1;
+            assign map_height[gm] = {1'b0, tx_image0[gm][19:10]} + 11'd1;
+        end
+    endgenerate
 
     // 4-bit invalidation epoch (instant 1-cycle cache flush on BP_TEX_INVAL!)
     logic [3:0] cache_epoch;
@@ -160,24 +168,25 @@ module flipper_gx_tex (
                 else if (c >= $signed({5'd0, dim})) wrap_coord = mask[9:0];
                 else                                wrap_coord = c[9:0];
             end else if (mode == 2'd2) begin
-                // Mirror (power-of-2 fast path)
+                // Mirror (power-of-2 fast path, handles negative c cleanly via two's complement)
                 rem = c[10:0] & mask;
                 if ((c & $signed({5'd0, dim})) != 16'sd0)
                     wrap_coord = mask[9:0] - rem[9:0];
                 else
                     wrap_coord = rem[9:0];
             end else begin
-                // Repeat (power-of-2 fast mask, safe fallback)
+                // Repeat (power-of-2 mask)
                 wrap_coord = c[9:0] & mask[9:0];
             end
         end
     endfunction
 
     // -------------------------------------------------------------------------
-    // Texture Sampler & TLUT Loader FSM
+    // Texture Sampler (Nearest + 2x2 Bilinear) & TLUT Loader FSM
     // -------------------------------------------------------------------------
     typedef enum logic [4:0] {
         TS_IDLE,
+        TS_LAUNCH_TAP,
         TS_TAG_W,
         TS_TAG_CHK,
         TS_FILL_REQ,
@@ -189,6 +198,7 @@ module flipper_gx_tex (
         TS_CAP_W1,
         TS_TLUT_W,
         TS_TLUT_CAP,
+        TS_TAP_COMMIT,
         TS_TLUT_DMA_REQ,
         TS_TLUT_DMA_W0,
         TS_TLUT_DMA_W1
@@ -197,16 +207,24 @@ module flipper_gx_tex (
     tex_st_t tst;
     assign tex_busy = (tst != TS_IDLE) || tlut_load_pend;
 
-    logic [2:0]  c_map;
-    logic [3:0]  c_fmt;
-    logic [9:0]  c_u, c_v;
-    logic [2:0]  c_bx, c_by;
-    logic [24:0] c_tile_pa;
-    logic [2:0]  fill_word;
-    logic [31:0] w0_lat, w1_lat;
-    logic        rgba8_pass2;
-    logic [15:0] rgba8_ar;
-    logic [31:0] tlut_word_lat;
+    logic [2:0]         c_map;
+    logic [3:0]         c_fmt;
+    logic [9:0]         c_u, c_v;
+    logic [2:0]         c_bx, c_by;
+    logic [24:0]        c_tile_pa;
+    logic [2:0]         fill_word;
+    logic [31:0]        w0_lat, w1_lat;
+    logic               rgba8_pass2;
+    logic [15:0]        rgba8_ar;
+    logic [31:0]        tlut_word_lat;
+
+    // 2x2 Bilinear State
+    logic               b_en;
+    logic [1:0]         b_tap;      // 0=(0,0), 1=(1,0), 2=(0,1), 3=(1,1)
+    logic signed [15:0] b_u0, b_v0; // Integer base texel coords
+    logic [3:0]         b_fu, b_fv; // 4-bit fractional weights [0..15]
+    logic [16:0]        b_acc_r, b_acc_g, b_acc_b, b_acc_a; // Q8.8 weighted accumulators
+    logic [7:0]         tap_r, tap_g, tap_b, tap_a;
 
     // Decode helper temps
     logic [10:0] tw, th, tiles_x;
@@ -225,6 +243,10 @@ module flipper_gx_tex (
     logic [7:0]  ci_val;
     logic [12:0] tlut_base_off;
     logic [2:0]  m_idx;
+    logic signed [15:0] u_adj, v_adj, tap_u, tap_v;
+    logic [4:0]  wx, wy;
+    logic [8:0]  w_tap;
+    logic [16:0] nr, ng, nb, na;
 
     integer i;
     always_ff @(posedge clk or negedge rst_n) begin
@@ -250,6 +272,9 @@ module flipper_gx_tex (
             c_map <= 0; c_fmt <= 0; c_u <= 0; c_v <= 0; c_bx <= 0; c_by <= 0;
             c_tile_pa <= 0; fill_word <= 0; w0_lat <= 0; w1_lat <= 0;
             rgba8_pass2 <= 0; rgba8_ar <= 0; tlut_word_lat <= 0;
+            b_en <= 0; b_tap <= 0; b_u0 <= 0; b_v0 <= 0; b_fu <= 0; b_fv <= 0;
+            b_acc_r <= 0; b_acc_g <= 0; b_acc_b <= 0; b_acc_a <= 0;
+            tap_r <= 8'hFF; tap_g <= 8'hFF; tap_b <= 8'hFF; tap_a <= 8'hFF;
         end else begin
             tc_en      <= 1'b0; tc_we <= 1'b0;
             tt_en      <= 1'b0; tt_we <= 1'b0;
@@ -288,66 +313,89 @@ module flipper_gx_tex (
                         if (tlut_words_rem != 12'd0)
                             tst <= TS_TLUT_DMA_REQ;
                     end else if (req_valid) begin
-                        c_map       <= req_map;
-                        rgba8_pass2 <= 1'b0;
-                        tw    = {1'b0, tx_image0[req_map][9:0]}  + 11'd1;
-                        th    = {1'b0, tx_image0[req_map][19:10]} + 11'd1;
-                        fmt_d = tx_image0[req_map][23:20];
-                        c_fmt <= fmt_d;
-
-                        wu = wrap_coord(req_u, tw, tx_mode0[req_map][1:0]);
-                        wv = wrap_coord(req_v, th, tx_mode0[req_map][3:2]);
-                        c_u <= wu; c_v <= wv;
-
-                        base_pa = {tx_image3[req_map][19:0], 5'b00000};
-                        case (fmt_d)
-                            4'h0, 4'h8, 4'hE: begin // 4bpp 8x8 tiles (32B): I4, CI4, CMPR
-                                tiles_x  = (tw + 11'd7) >> 3;
-                                tx_i     = wu[9:3];
-                                ty_i     = wv[9:3];
-                                c_bx     <= wu[2:0];
-                                c_by     <= wv[2:0];
-                                tile_off = ({17'd0, ty_i} * {14'd0, tiles_x} + {17'd0, tx_i}) << 5;
-                            end
-                            4'h1, 4'h2, 4'h9: begin // 8bpp 8x4 tiles (32B): I8, IA4, CI8
-                                tiles_x  = (tw + 11'd7) >> 3;
-                                tx_i     = wu[9:3];
-                                ty_i     = wv[9:2];
-                                c_bx     <= wu[2:0];
-                                c_by     <= {1'b0, wv[1:0]};
-                                tile_off = ({17'd0, ty_i} * {14'd0, tiles_x} + {17'd0, tx_i}) << 5;
-                            end
-                            4'h6: begin // 32bpp RGBA8 4x4 tiles (64B: 32B AR + 32B GB)
-                                tiles_x  = (tw + 11'd3) >> 2;
-                                tx_i     = wu[9:2];
-                                ty_i     = wv[9:2];
-                                c_bx     <= {1'b0, wu[1:0]};
-                                c_by     <= {1'b0, wv[1:0]};
-                                tile_off = ({17'd0, ty_i} * {14'd0, tiles_x} + {17'd0, tx_i}) << 6;
-                            end
-                            default: begin // 16bpp 4x4 tiles (32B): IA8, RGB565, RGB5A3
-                                tiles_x  = (tw + 11'd3) >> 2;
-                                tx_i     = wu[9:2];
-                                ty_i     = wv[9:2];
-                                c_bx     <= {1'b0, wu[1:0]};
-                                c_by     <= {1'b0, wv[1:0]};
-                                tile_off = ({17'd0, ty_i} * {14'd0, tiles_x} + {17'd0, tx_i}) << 5;
-                            end
-                        endcase
-
-                        c_tile_pa <= base_pa + tile_off;
-                        // Probe tag BRAM (1-cycle read)
-                        tt_en   <= 1'b1;
-                        tt_we   <= 1'b0;
-                        tt_addr <= 9'((base_pa + tile_off) >> 5);
-                        tst     <= TS_TAG_W;
+                        c_map   <= req_map;
+                        c_fmt   <= tx_image0[req_map][23:20];
+                        b_tap   <= 2'd0;
+                        b_acc_r <= 17'd0; b_acc_g <= 17'd0; b_acc_b <= 17'd0; b_acc_a <= 17'd0;
+                        // TX_SETMODE0: bit 4 = mag_filter (1=LINEAR), bit 7 = min_filter[2] (1=LINEAR)
+                        if (tx_mode0[req_map][4] || tx_mode0[req_map][7]) begin
+                            // 2x2 Bilinear: subtract 0.5 texel (-8 in Q12.4) for exact texel-center sampling
+                            u_adj = req_u - 16'sd8;
+                            v_adj = req_v - 16'sd8;
+                            b_en  <= 1'b1;
+                            b_u0  <= {{4{u_adj[15]}}, u_adj[15:4]};
+                            b_v0  <= {{4{v_adj[15]}}, v_adj[15:4]};
+                            b_fu  <= u_adj[3:0];
+                            b_fv  <= v_adj[3:0];
+                        end else begin
+                            // Nearest-Neighbor: integer texel floor(Q12.4)
+                            b_en  <= 1'b0;
+                            b_u0  <= {{4{req_u[15]}}, req_u[15:4]};
+                            b_v0  <= {{4{req_v[15]}}, req_v[15:4]};
+                            b_fu  <= 4'd0;
+                            b_fv  <= 4'd0;
+                        end
+                        tst <= TS_LAUNCH_TAP;
                     end
+                end
+
+                TS_LAUNCH_TAP: begin
+                    rgba8_pass2 <= 1'b0;
+                    tw    = {1'b0, tx_image0[c_map][9:0]}   + 11'd1;
+                    th    = {1'b0, tx_image0[c_map][19:10]} + 11'd1;
+                    fmt_d = c_fmt;
+                    tap_u = b_u0 + {15'd0, b_tap[0]};
+                    tap_v = b_v0 + {15'd0, b_tap[1]};
+                    wu    = wrap_coord(tap_u, tw, tx_mode0[c_map][1:0]);
+                    wv    = wrap_coord(tap_v, th, tx_mode0[c_map][3:2]);
+                    c_u  <= wu; c_v <= wv;
+
+                    base_pa = {tx_image3[c_map][19:0], 5'b00000};
+                    case (fmt_d)
+                        4'h0, 4'h8, 4'hE: begin // 4bpp 8x8 tiles (32B): I4, CI4, CMPR
+                            tiles_x  = (tw + 11'd7) >> 3;
+                            tx_i     = wu[9:3];
+                            ty_i     = wv[9:3];
+                            c_bx     <= wu[2:0];
+                            c_by     <= wv[2:0];
+                            tile_off = ({17'd0, ty_i} * {14'd0, tiles_x} + {17'd0, tx_i}) << 5;
+                        end
+                        4'h1, 4'h2, 4'h9: begin // 8bpp 8x4 tiles (32B): I8, IA4, CI8
+                            tiles_x  = (tw + 11'd7) >> 3;
+                            tx_i     = wu[9:3];
+                            ty_i     = wv[9:2];
+                            c_bx     <= wu[2:0];
+                            c_by     <= {1'b0, wv[1:0]};
+                            tile_off = ({17'd0, ty_i} * {14'd0, tiles_x} + {17'd0, tx_i}) << 5;
+                        end
+                        4'h6: begin // 32bpp RGBA8 4x4 tiles (64B: 32B AR + 32B GB)
+                            tiles_x  = (tw + 11'd3) >> 2;
+                            tx_i     = wu[9:2];
+                            ty_i     = wv[9:2];
+                            c_bx     <= {1'b0, wu[1:0]};
+                            c_by     <= {1'b0, wv[1:0]};
+                            tile_off = ({17'd0, ty_i} * {14'd0, tiles_x} + {17'd0, tx_i}) << 6;
+                        end
+                        default: begin // 16bpp 4x4 tiles (32B): IA8, RGB565, RGB5A3
+                            tiles_x  = (tw + 11'd3) >> 2;
+                            tx_i     = wu[9:2];
+                            ty_i     = wv[9:2];
+                            c_bx     <= {1'b0, wu[1:0]};
+                            c_by     <= {1'b0, wv[1:0]};
+                            tile_off = ({17'd0, ty_i} * {14'd0, tiles_x} + {17'd0, tx_i}) << 5;
+                        end
+                    endcase
+
+                    c_tile_pa <= base_pa + tile_off;
+                    tt_en     <= 1'b1;
+                    tt_we     <= 1'b0;
+                    tt_addr   <= 9'((base_pa + tile_off) >> 5);
+                    tst       <= TS_TAG_W;
                 end
 
                 TS_TAG_W: tst <= TS_TAG_CHK;
 
                 TS_TAG_CHK: begin
-                    // Check tag BRAM hit: tt_rdata == {1'b1, cache_epoch[3:0], c_tile_pa[24:14]}
                     if (tt_rdata == {1'b1, cache_epoch, c_tile_pa[24:14]}) begin
                         tst <= TS_READ_W0;
                     end else begin
@@ -356,7 +404,6 @@ module flipper_gx_tex (
                     end
                 end
 
-                // Fetch 32-byte tile (8 x 32-bit words) from MEM1 into BRAM tile cache
                 TS_FILL_REQ: begin
                     dma_req  <= 1'b1;
                     dma_addr <= {c_tile_pa[24:5], fill_word, 2'b00};
@@ -383,16 +430,15 @@ module flipper_gx_tex (
                     end
                 end
 
-                // Read Word 0 from BRAM tile cache
                 TS_READ_W0: begin
                     case (c_fmt)
-                        4'hE: begin // CMPR: 4 sub-blocks x 2 words (word0=c0/c1, word1=indices)
+                        4'hE: begin
                             sub_blk   = {1'b0, c_by[2], c_bx[2]};
                             word_idx0 = {sub_blk[1:0], 1'b0};
                         end
-                        4'h0, 4'h8: word_idx0 = c_by;                    // 8x8 4bpp: 1 word/row
-                        4'h1, 4'h2, 4'h9: word_idx0 = {c_by[1:0], c_bx[2]}; // 8x4 8bpp: 2 words/row
-                        default: word_idx0 = {c_by[1:0], c_bx[1]};       // 4x4 16bpp/32bpp: 2 words/row
+                        4'h0, 4'h8: word_idx0 = c_by;
+                        4'h1, 4'h2, 4'h9: word_idx0 = {c_by[1:0], c_bx[2]};
+                        default: word_idx0 = {c_by[1:0], c_bx[1]};
                     endcase
                     tc_en   <= 1'b1;
                     tc_we   <= 1'b0;
@@ -405,7 +451,6 @@ module flipper_gx_tex (
                 TS_CAP_W0: begin
                     w0_lat <= tc_rdata;
                     if (c_fmt == 4'hE) begin
-                        // CMPR needs word 1 (index bits) from the same sub-block
                         sub_blk   = {1'b0, c_by[2], c_bx[2]};
                         word_idx1 = {sub_blk[1:0], 1'b1};
                         tc_en     <= 1'b1;
@@ -413,50 +458,43 @@ module flipper_gx_tex (
                         tc_addr   <= {c_tile_pa[13:5], word_idx1};
                         tst       <= TS_W1_W;
                     end else begin
-                        // Decode single-word formats immediately
                         case (c_fmt)
                             4'h0: begin // I4
                                 b_sel = 8'(tc_rdata >> ((3 - c_bx[2:1]) * 8));
                                 nib   = c_bx[0] ? b_sel[3:0] : b_sel[7:4];
-                                resp_r <= {nib, nib}; resp_g <= {nib, nib}; resp_b <= {nib, nib}; resp_a <= {nib, nib};
-                                resp_valid <= 1'b1;
-                                tst <= TS_IDLE;
+                                tap_r <= {nib, nib}; tap_g <= {nib, nib}; tap_b <= {nib, nib}; tap_a <= {nib, nib};
+                                tst   <= TS_TAP_COMMIT;
                             end
                             4'h1: begin // I8
                                 b_sel = 8'(tc_rdata >> ((3 - c_bx[1:0]) * 8));
-                                resp_r <= b_sel; resp_g <= b_sel; resp_b <= b_sel; resp_a <= b_sel;
-                                resp_valid <= 1'b1;
-                                tst <= TS_IDLE;
+                                tap_r <= b_sel; tap_g <= b_sel; tap_b <= b_sel; tap_a <= b_sel;
+                                tst   <= TS_TAP_COMMIT;
                             end
                             4'h2: begin // IA4
                                 b_sel = 8'(tc_rdata >> ((3 - c_bx[1:0]) * 8));
-                                resp_r <= {b_sel[3:0], b_sel[3:0]}; resp_g <= {b_sel[3:0], b_sel[3:0]};
-                                resp_b <= {b_sel[3:0], b_sel[3:0]}; resp_a <= {b_sel[7:4], b_sel[7:4]};
-                                resp_valid <= 1'b1;
-                                tst <= TS_IDLE;
+                                tap_r <= {b_sel[3:0], b_sel[3:0]}; tap_g <= {b_sel[3:0], b_sel[3:0]};
+                                tap_b <= {b_sel[3:0], b_sel[3:0]}; tap_a <= {b_sel[7:4], b_sel[7:4]};
+                                tst   <= TS_TAP_COMMIT;
                             end
                             4'h3: begin // IA8
                                 h_sel = c_bx[0] ? tc_rdata[15:0] : tc_rdata[31:16];
-                                resp_r <= h_sel[7:0]; resp_g <= h_sel[7:0]; resp_b <= h_sel[7:0]; resp_a <= h_sel[15:8];
-                                resp_valid <= 1'b1;
-                                tst <= TS_IDLE;
+                                tap_r <= h_sel[7:0]; tap_g <= h_sel[7:0]; tap_b <= h_sel[7:0]; tap_a <= h_sel[15:8];
+                                tst   <= TS_TAP_COMMIT;
                             end
                             4'h4: begin // RGB565
                                 h_sel = c_bx[0] ? tc_rdata[15:0] : tc_rdata[31:16];
                                 rgb0  = rgb565_to_888(h_sel);
-                                resp_r <= rgb0[23:16]; resp_g <= rgb0[15:8]; resp_b <= rgb0[7:0]; resp_a <= 8'hFF;
-                                resp_valid <= 1'b1;
-                                tst <= TS_IDLE;
+                                tap_r <= rgb0[23:16]; tap_g <= rgb0[15:8]; tap_b <= rgb0[7:0]; tap_a <= 8'hFF;
+                                tst   <= TS_TAP_COMMIT;
                             end
                             4'h5: begin // RGB5A3
                                 h_sel    = c_bx[0] ? tc_rdata[15:0] : tc_rdata[31:16];
                                 rgba_tmp = decode_rgb5a3(h_sel);
-                                resp_r <= rgba_tmp[31:24]; resp_g <= rgba_tmp[23:16];
-                                resp_b <= rgba_tmp[15:8];  resp_a <= rgba_tmp[7:0];
-                                resp_valid <= 1'b1;
-                                tst <= TS_IDLE;
+                                tap_r <= rgba_tmp[31:24]; tap_g <= rgba_tmp[23:16];
+                                tap_b <= rgba_tmp[15:8];  tap_a <= rgba_tmp[7:0];
+                                tst   <= TS_TAP_COMMIT;
                             end
-                            4'h6: begin // RGBA8: pass 1 gets {A,R}, pass 2 gets {G,B} from tile_pa + 32!
+                            4'h6: begin // RGBA8
                                 h_sel = c_bx[0] ? tc_rdata[15:0] : tc_rdata[31:16];
                                 if (!rgba8_pass2) begin
                                     rgba8_ar    <= h_sel;
@@ -467,10 +505,9 @@ module flipper_gx_tex (
                                     tt_addr     <= 9'((c_tile_pa + 25'd32) >> 5);
                                     tst         <= TS_TAG_W;
                                 end else begin
-                                    resp_a <= rgba8_ar[15:8]; resp_r <= rgba8_ar[7:0];
-                                    resp_g <= h_sel[15:8];    resp_b <= h_sel[7:0];
-                                    resp_valid <= 1'b1;
-                                    tst <= TS_IDLE;
+                                    tap_a <= rgba8_ar[15:8]; tap_r <= rgba8_ar[7:0];
+                                    tap_g <= h_sel[15:8];    tap_b <= h_sel[7:0];
+                                    tst   <= TS_TAP_COMMIT;
                                 end
                             end
                             4'h8, 4'h9: begin // CI4 / CI8 -> TLUT BRAM lookup!
@@ -487,15 +524,13 @@ module flipper_gx_tex (
                                 tst     <= TS_TLUT_W;
                             end
                             default: begin
-                                resp_r <= 8'hFF; resp_g <= 8'hFF; resp_b <= 8'hFF; resp_a <= 8'hFF;
-                                resp_valid <= 1'b1;
-                                tst <= TS_IDLE;
+                                tap_r <= 8'hFF; tap_g <= 8'hFF; tap_b <= 8'hFF; tap_a <= 8'hFF;
+                                tst   <= TS_TAP_COMMIT;
                             end
                         endcase
                     end
                 end
 
-                // CMPR (GameCube S3TC / DXT1) Decode with exact 3/8 & 5/8 hardware weights!
                 TS_W1_W: tst <= TS_CAP_W1;
 
                 TS_CAP_W1: begin
@@ -536,26 +571,53 @@ module flipper_gx_tex (
                                     8'((9'(rgb0[15:8])  + 9'(rgb1[15:8]))  >> 1),
                                     8'((9'(rgb0[7:0])   + 9'(rgb1[7:0]))   >> 1)
                                 };
-                                cmpr_a  = 8'h00; // Transparent
+                                cmpr_a  = 8'h00;
                             end
                         endcase
                     end
-                    resp_r <= rgb_out[23:16]; resp_g <= rgb_out[15:8]; resp_b <= rgb_out[7:0]; resp_a <= cmpr_a;
-                    resp_valid <= 1'b1;
-                    tst <= TS_IDLE;
+                    tap_r <= rgb_out[23:16]; tap_g <= rgb_out[15:8]; tap_b <= rgb_out[7:0]; tap_a <= cmpr_a;
+                    tst   <= TS_TAP_COMMIT;
                 end
 
                 TS_TLUT_W: tst <= TS_TLUT_CAP;
 
                 TS_TLUT_CAP: begin
                     rgba_tmp = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata);
-                    resp_r <= rgba_tmp[31:24]; resp_g <= rgba_tmp[23:16];
-                    resp_b <= rgba_tmp[15:8];  resp_a <= rgba_tmp[7:0];
-                    resp_valid <= 1'b1;
-                    tst <= TS_IDLE;
+                    tap_r <= rgba_tmp[31:24]; tap_g <= rgba_tmp[23:16];
+                    tap_b <= rgba_tmp[15:8];  tap_a <= rgba_tmp[7:0];
+                    tst   <= TS_TAP_COMMIT;
                 end
 
-                // BP_TLUT_LOAD DMA Engine: loads 16-bit palette entries from MEM1 -> BRAM TLUT
+                // Commit decoded tap: emit directly for NEAREST, or accumulate 4 taps for 2x2 BILINEAR!
+                TS_TAP_COMMIT: begin
+                    if (!b_en) begin
+                        resp_r <= tap_r; resp_g <= tap_g; resp_b <= tap_b; resp_a <= tap_a;
+                        resp_valid <= 1'b1;
+                        tst        <= TS_IDLE;
+                    end else begin
+                        wx    = b_tap[0] ? {1'b0, b_fu} : (5'd16 - {1'b0, b_fu});
+                        wy    = b_tap[1] ? {1'b0, b_fv} : (5'd16 - {1'b0, b_fv});
+                        w_tap = 9'(wx) * 9'(wy); // [0..256], sum over 4 taps == 256
+                        nr    = b_acc_r + ({9'd0, tap_r} * {8'd0, w_tap});
+                        ng    = b_acc_g + ({9'd0, tap_g} * {8'd0, w_tap});
+                        nb    = b_acc_b + ({9'd0, tap_b} * {8'd0, w_tap});
+                        na    = b_acc_a + ({9'd0, tap_a} * {8'd0, w_tap});
+                        b_acc_r <= nr; b_acc_g <= ng; b_acc_b <= nb; b_acc_a <= na;
+                        if (b_tap == 2'd3) begin
+                            resp_r <= 8'((nr + 17'd128) >> 8);
+                            resp_g <= 8'((ng + 17'd128) >> 8);
+                            resp_b <= 8'((nb + 17'd128) >> 8);
+                            resp_a <= 8'((na + 17'd128) >> 8);
+                            resp_valid <= 1'b1;
+                            tst        <= TS_IDLE;
+                        end else begin
+                            b_tap <= b_tap + 2'd1;
+                            tst   <= TS_LAUNCH_TAP;
+                        end
+                    end
+                end
+
+                // BP_TLUT_LOAD DMA Engine
                 TS_TLUT_DMA_REQ: begin
                     dma_req  <= 1'b1;
                     dma_addr <= tlut_src_addr;

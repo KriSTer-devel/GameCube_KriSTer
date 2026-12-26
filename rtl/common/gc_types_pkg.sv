@@ -68,8 +68,13 @@ package gc_types_pkg;
 
     // GX BP Register IDs
     localparam logic [7:0] BP_GENMODE      = 8'h00;
+    localparam logic [7:0] BP_IND_MTX0_A   = 8'h06;
+    localparam logic [7:0] BP_IND_CMD0     = 8'h10;
     localparam logic [7:0] BP_SCISSOR_TL   = 8'h20;
     localparam logic [7:0] BP_SCISSOR_BR   = 8'h21;
+    localparam logic [7:0] BP_RAS1_SS0     = 8'h25;
+    localparam logic [7:0] BP_RAS1_SS1     = 8'h26;
+    localparam logic [7:0] BP_RAS1_IREF    = 8'h27;
     localparam logic [7:0] BP_SU_SSIZE0    = 8'h30;
     localparam logic [7:0] BP_SU_TSIZE0    = 8'h31;
     localparam logic [7:0] BP_ZMODE        = 8'h40;
@@ -87,52 +92,73 @@ package gc_types_pkg;
     localparam logic [7:0] BP_CLEAR_GB     = 8'h50;
     localparam logic [7:0] BP_CLEAR_Z      = 8'h51;
     localparam logic [7:0] BP_COPY         = 8'h52;
+    localparam logic [7:0] BP_FOG_PARAM0   = 8'hEE;
+    localparam logic [7:0] BP_FOG_PARAM1   = 8'hEF;
+    localparam logic [7:0] BP_FOG_PARAM2   = 8'hF0;
+    localparam logic [7:0] BP_FOG_PARAM3   = 8'hF1;
+    localparam logic [7:0] BP_FOG_COLOR    = 8'hF2;
     localparam logic [7:0] BP_ALPHACOMPARE = 8'hF3;
 
-    // EFB Native Dimensions (GameCube 2 MB 1T-SRAM = 640 x 528 x 48-bit)
+    // EFB Native Dimensions (GameCube 2 MB 1T-SRAM = 640 x 528 x 48-bit + 8-bit Alpha)
     localparam int EFB_WIDTH  = 640;
     localparam int EFB_HEIGHT = 528;
 
     // Raw Vertex Packet (CP Vertex Loader -> XF Transform & Lighting)
     typedef struct packed {
-        logic [31:0] pos_x;     // IEEE-754 FP32 (or Q16.0 screen int in bypass mode)
-        logic [31:0] pos_y;
-        logic [31:0] pos_z;
-        logic [31:0] nrm_x;     // IEEE-754 FP32 normal
-        logic [31:0] nrm_y;
-        logic [31:0] nrm_z;
-        logic [31:0] tex_u;     // IEEE-754 FP32 UV0
-        logic [31:0] tex_v;
-        logic [7:0]  r, g, b, a;
-        logic [5:0]  pos_mtx;   // Position matrix index (0..63)
-        logic [5:0]  tex_mtx;   // Tex0 matrix index (0..63)
-        logic        is_raw_screen; // 1 = Phase-1 legacy integer screen-space vertex
+        logic [31:0]      pos_x;     // IEEE-754 FP32 (or Q16.0 screen int in bypass mode)
+        logic [31:0]      pos_y;
+        logic [31:0]      pos_z;
+        logic [31:0]      nrm_x;     // IEEE-754 FP32 normal
+        logic [31:0]      nrm_y;
+        logic [31:0]      nrm_z;
+        logic [7:0][31:0] tex_u;     // IEEE-754 FP32 UV0..UV7
+        logic [7:0][31:0] tex_v;
+        logic [7:0]       r, g, b, a;      // Vertex Color 0 (CLR0)
+        logic [7:0]       r1, g1, b1, a1;  // Vertex Color 1 (CLR1)
+        logic [5:0]       pos_mtx;         // Position matrix index (0..63)
+        logic [7:0][5:0]  tex_mtx;         // Tex0..Tex7 matrix indices (0..63)
+        logic             is_raw_screen;   // 1 = Phase-1 legacy integer screen-space vertex
     } gx_vtx_in_t;
 
-    // Transformed Screen-Space Vertex (XF -> Primitive Assembler)
+    // Transformed Vertex (XF -> CP Primitive Assembler & Near-Plane Clipper)
     typedef struct packed {
-        logic signed [15:0] x;  // Screen pixel X
-        logic signed [15:0] y;  // Screen pixel Y
-        logic [23:0]        z;  // 24-bit depth [0 .. 0xFFFFFF]
-        logic [7:0]         r, g, b, a;
-        logic signed [15:0] u;  // Q12.4 texel U (16 = 1.0 texel)
-        logic signed [15:0] v;  // Q12.4 texel V (16 = 1.0 texel)
+        logic signed [15:0]      x;       // Screen pixel X
+        logic signed [15:0]      y;       // Screen pixel Y
+        logic [23:0]             z;       // 24-bit depth [0 .. 0xFFFFFF]
+        logic [31:0]             cx;      // Clip-space X (FP32)
+        logic [31:0]             cy;      // Clip-space Y (FP32)
+        logic [31:0]             cz;      // Clip-space Z (FP32)
+        logic [31:0]             cw;      // Clip-space W (FP32)
+        logic [31:0]             inv_w;   // Perspective 1/W (FP32; 1.0f for ortho/raw)
+        logic                    clip_in; // 1 = inside near plane (cz + cw >= 0 && cw > eps)
+        logic [7:0]              r, g, b, a;      // Lit COLOR0 (RAS0)
+        logic [7:0]              r1, g1, b1, a1;  // Lit COLOR1 (RAS1)
+        logic [7:0][15:0]        u;       // Q12.4 texel U0..U7 (signed 16-bit)
+        logic [7:0][15:0]        v;       // Q12.4 texel V0..V7 (signed 16-bit)
     } gx_vtx_out_t;
 
-    // Screen-Space Triangle Packet (CP/XF -> EFB Rasterizer)
+    // Screen-Space Perspective-Correct Triangle Packet (CP/Clipper -> EFB Rasterizer)
     typedef struct packed {
         logic signed [15:0] x0, y0;
         logic [23:0]        z0;
+        logic [31:0]        inv_w0;
         logic [7:0]         r0, g0, b0, a0;
-        logic signed [15:0] u0, v0;
+        logic [7:0]         r0_1, g0_1, b0_1, a0_1;
+        logic [7:0][15:0]   u0, v0;
+
         logic signed [15:0] x1, y1;
         logic [23:0]        z1;
+        logic [31:0]        inv_w1;
         logic [7:0]         r1, g1, b1, a1;
-        logic signed [15:0] u1, v1;
+        logic [7:0]         r1_1, g1_1, b1_1, a1_1;
+        logic [7:0][15:0]   u1, v1;
+
         logic signed [15:0] x2, y2;
         logic [23:0]        z2;
+        logic [31:0]        inv_w2;
         logic [7:0]         r2, g2, b2, a2;
-        logic signed [15:0] u2, v2;
+        logic [7:0]         r2_1, g2_1, b2_1, a2_1;
+        logic [7:0][15:0]   u2, v2;
     } gx_tri_t;
 
 endpackage
