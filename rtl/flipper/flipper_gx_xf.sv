@@ -117,7 +117,7 @@ module flipper_gx_xf
             proj_p[4]       <= 32'h3F80_0000;
             proj_ortho      <= 1'b1;
             for (i = 0; i < 8; i = i + 1) begin
-                xf_texmtx_info[i] <= {21'd0, 4'(4 + i), 7'd0}; // src=TEXi, form=AB11
+                xf_texmtx_info[i] <= {21'd0, 4'(5 + i), 7'd0}; // src=TEXi (XF sourcerow 5..12 = TEX0..TEX7), form=AB11
                 su_ssize_m1[i]    <= 16'd63;
                 su_tsize_m1[i]    <= 16'd63;
             end
@@ -843,8 +843,8 @@ module flipper_gx_xf
                                 4'd0: begin tc_src_u <= vx;        tc_src_v <= vy;        end
                                 4'd1: begin tc_src_u <= vin.nrm_x; tc_src_v <= vin.nrm_y; end
                                 default: begin
-                                    tc_src_u <= vin.tex_u[tc_src_sel >= 4'd4 && tc_src_sel <= 4'd11 ? (tc_src_sel - 4'd4) : 3'd0];
-                                    tc_src_v <= vin.tex_v[tc_src_sel >= 4'd4 && tc_src_sel <= 4'd11 ? (tc_src_sel - 4'd4) : 3'd0];
+                                    tc_src_u <= vin.tex_u[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : 3'd0];
+                                    tc_src_v <= vin.tex_v[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : 3'd0];
                                 end
                             endcase
                             xst <= X_TC_U0;
@@ -860,8 +860,8 @@ module flipper_gx_xf
                             4'd0: begin tc_src_u <= vx;        tc_src_v <= vy;        end
                             4'd1: begin tc_src_u <= vin.nrm_x; tc_src_v <= vin.nrm_y; end
                             default: begin
-                                tc_src_u <= vin.tex_u[tc_src_sel >= 4'd4 && tc_src_sel <= 4'd11 ? (tc_src_sel - 4'd4) : tc_idx];
-                                tc_src_v <= vin.tex_v[tc_src_sel >= 4'd4 && tc_src_sel <= 4'd11 ? (tc_src_sel - 4'd4) : tc_idx];
+                                tc_src_u <= vin.tex_u[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : tc_idx];
+                                tc_src_v <= vin.tex_v[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : tc_idx];
                             end
                         endcase
                         xst <= X_TC_U0;

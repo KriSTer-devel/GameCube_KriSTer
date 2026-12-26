@@ -99,6 +99,7 @@ module flipper_gx_cp
     output logic [7:0]  clear_b,
     output logic [23:0] clear_z,
     input  logic        efb_busy,
+    input  logic        tex_busy,
 
     // PI Interrupts
     output logic        cp_irq,
@@ -355,9 +356,9 @@ module flipper_gx_cp
     // Only accept WGP byte when not in DL/Ring mode and parser is actively consuming stream
     // Ensure state-changing commands (BP/XF/CP/INDX) never overtake an in-flight triangle in XF/EFB!
     logic        tri_vreg;
-    wire hold_state_cmd = (pst == P_OP) && strm_valid && !strm_byte[7] &&
+    wire hold_state_cmd = (pst == P_OP) && strm_valid &&
                           (strm_byte != GXC_NOP) && (strm_byte != GXC_CALL_DL) &&
-                          (xf_busy || efb_busy || tri_vreg);
+                          (tex_busy || (!strm_byte[7] && (xf_busy || efb_busy || tri_vreg)));
 
     wire parser_wants_byte =
         ((pst == P_OP) && !hold_state_cmd) || (pst == P_CP_REG) || (pst == P_CP_VAL) ||
@@ -1040,7 +1041,7 @@ module flipper_gx_cp
                     P_WAIT_DRAIN: begin
                         if (copy_wait_busy) begin
                             copy_wait_busy <= 1'b0;
-                        end else if (!xf_busy && !efb_busy && !tri_vreg) begin
+                        end else if (!xf_busy && !efb_busy && !tri_vreg && !tex_busy) begin
                             if (pend_copy) begin
                                 copy_start     <= 1'b1;
                                 copy_to_xfb    <= pend_copy_xfb;

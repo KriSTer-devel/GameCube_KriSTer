@@ -1053,6 +1053,7 @@ module gamecube_top
         .clear_b         (clear_b),
         .clear_z         (clear_z),
         .efb_busy        (efb_busy),
+        .tex_busy        (tex_busy),
         .cp_irq          (irq_cp),
         .pe_token_irq    (irq_pe_token),
         .pe_finish_irq   (irq_pe_finish)

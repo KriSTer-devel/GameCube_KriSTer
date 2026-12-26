@@ -111,6 +111,25 @@ def build_phase6_test(out_dir):
         wgp_u32(0xFFFFFFFF)
         wgp_u16(tu); wgp_u16(tv)
 
+    # ---- 2b. CI8 + BP[64]/BP[65] TLUT DMA immediately followed by PRIM (exact Dolby Pro Logic II race!) ----
+    # TLUT @ 0x000A1000 (>>5 = 0x5080), 16x32B = 512B (256 RGB5A3 entries), entry 1 = bright green (0x83E0)
+    gx_bp(0x64, 0x005080) # TX_LOADTLUT0
+    gx_bp(0x65, 0x004200) # TX_LOADTLUT1: count=16 (512B DMA!), tmem_off=0x200
+    gx_bp(0x88, (9 << 20) | (3 << 10) | 7) # CI8 (9), 8x4
+    gx_bp(0x94, 0x005040) # CI8 texture @ 0x000A0800 (>>5 = 0x5040)
+    gx_bp(0x98, 0x000A00) # TX_SETTLUT: tmem_off=0x200, fmt=RGB5A3 (2)
+    gx_bp(0x30, 0x000007) # SU_SSIZE0 = 7 (8)
+    gx_bp(0x31, 0x000003) # SU_TSIZE0 = 3 (4)
+    gx_bp(0x00, 0x000011) # 1 TEV stage (direct TEXC/TEXA)
+    gx_bp(0xC0, 0x088FFF); gx_bp(0xC1, 0x089FF0)
+    # Draw 64x32 CI8 Quad at (140,300)..(204,332) immediately after BP[65] TLUT DMA!
+    wgp_u8(0x80); wgp_u16(4)
+    for (px, py, tu, tv) in [(7.0, 112.0, 0, 0), (71.0, 112.0, 0x8000, 0),
+                              (71.0, 144.0, 0x8000, 0x8000), (7.0, 144.0, 0, 0x8000)]:
+        wgp_u32(f32(px)); wgp_u32(f32(py)); wgp_u32(f32(0.0))
+        wgp_u32(0xFFFFFFFF)
+        wgp_u16(tu); wgp_u16(tv)
+
     # Copy EFB -> XFB at 0x00100000 (0x00100000 >> 5 = 0x8000), 640x480, stride=40 (1280B), clear=1
     gx_bp(0x49, 0x000000) # src (0,0)
     gx_bp(0x4A, (479 << 10) | 639) # 640x480
@@ -150,10 +169,16 @@ def build_phase6_test(out_dir):
     code = a.finalize()
     mem = bytearray(0x000B0000)
     mem[0x3100:0x3100+len(code)] = code
-    # Fill 4x4 IA8 solid white texture at 0x000A0000 (32 bytes = 16 x 0xFFFF)
+    # Fill 4x4 IA8 texture at 0x000A0000: corner (0,0) TRANSPARENT (0x00FF), rest OPAQUE (0xFFFF)!
     for i in range(0, 32, 2):
-        mem[0x000A0000 + i]     = 0xFF
+        mem[0x000A0000 + i]     = 0x00 if i == 0 else 0xFF
         mem[0x000A0000 + i + 1] = 0xFF
+    # Fill 8x4 CI8 texture at 0x000A0800 (32 bytes): index 0 at (0,0), index 1 everywhere else
+    for i in range(32):
+        mem[0x000A0800 + i] = 0 if i == 0 else 1
+    # Fill 256-entry RGB5A3 TLUT at 0x000A1000 (512 bytes): entry 0=0x0000 (transparent), entry 1=0x83E0 (opaque green)
+    struct.pack_into(">H", mem, 0x000A1000, 0x0000)
+    struct.pack_into(">H", mem, 0x000A1002, 0x83E0)
     # Fill 128B stereo PCM test tone at 0x00090000: L=+12000 (0x2EE0), R=-12000 (0xD120)
     for i in range(0, 128, 4):
         struct.pack_into(">hh", mem, 0x00090000 + i, 12000, -12000)

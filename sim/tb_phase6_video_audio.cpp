@@ -131,13 +131,16 @@ int main(int argc, char** argv) {
     // and outside quad (x=20, y=20 -> should be black 0x10801080!)
     uint32_t xfb_in  = axi.rd_be32(0x00100000u + 220u * 1280u + 200u * 2u);
     uint32_t xfb_out = axi.rd_be32(0x00100000u +  20u * 1280u +  20u * 2u);
+    uint32_t xfb_ci8 = axi.rd_be32(0x00100000u + 316u * 1280u + 170u * 2u);
     uint8_t y0 = (xfb_in >> 24) & 0xFF, cb = (xfb_in >> 16) & 0xFF, y1 = (xfb_in >> 8) & 0xFF, cr = xfb_in & 0xFF;
+    uint8_t yc = (xfb_ci8 >> 24) & 0xFF, cbc = (xfb_ci8 >> 16) & 0xFF, crc = xfb_ci8 & 0xFF;
 
     bool pass_wrap   = (magic == 0x50483621u) && ((intsr & 0x0400u) != 0) && (rwdist <= 32);
     bool pass_video  = (y0 > 0x30 && y1 > 0x30 && cr > 0xC0 && cb < 0x70) && (xfb_out == 0x10801080u);
+    bool pass_ci8    = (xfb_ci8 != 0x10801080u) && (yc > 0x60 && cbc < 0x60 && crc < 0x60);
     bool pass_vi_xfb = (dut->vi_xfb_en == 1) && (dut->vi_xfb_tfbl == 0x00100000u);
     bool pass_audio  = (audio_ok_cnt >= 8) && (last_l == 12000) && (last_r == -12000);
-    bool all_pass    = pass_wrap && pass_video && pass_vi_xfb && pass_audio;
+    bool all_pass    = pass_wrap && pass_video && pass_ci8 && pass_vi_xfb && pass_audio;
 
     printf("=== PHASE 6 VIDEO + AUDIO + GP FIFO WRAP VERIFICATION ===\n");
     printf("  1) GP FIFO Wrap (unaligned END=0x800FC) + PE_FINISH IRQ: %s (magic=0x%08X INTSR=0x%08X RW_DIST=%u)\n",
@@ -146,7 +149,9 @@ int main(int argc, char** argv) {
            pass_video ? "PASS" : "FAIL", xfb_in, y0, cb, cr, xfb_out);
     printf("  3) VI_TFBL Latch for HP1 DP Scaler:                      %s (en=%u tfbl=0x%07X)\n",
            pass_vi_xfb ? "PASS" : "FAIL", dut->vi_xfb_en, dut->vi_xfb_tfbl);
-    printf("  4) AI DMA (HP3) -> 48kHz Stereo PCM Audio Output:        %s (samples=%d L=%d R=%d)\n",
+    printf("  4) CI8 BP[65] TLUT DMA + Palette Quad (no deadlock):     %s (ci8=0x%08X Y=%u Cb=%u Cr=%u)\n",
+           pass_ci8 ? "PASS" : "FAIL", xfb_ci8, yc, cbc, crc);
+    printf("  5) AI DMA (HP3) -> 48kHz Stereo PCM Audio Output:        %s (samples=%d L=%d R=%d)\n",
            pass_audio ? "PASS" : "FAIL", audio_ok_cnt, last_l, last_r);
     printf("  [PHASE 6 VERDICT]: %s\n", all_pass ? "PASS" : "FAIL");
     delete dut;

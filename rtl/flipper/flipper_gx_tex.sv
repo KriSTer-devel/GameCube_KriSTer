@@ -110,8 +110,11 @@ module flipper_gx_tex (
     // 4-bit invalidation epoch (instant 1-cycle cache flush on BP_TEX_INVAL!)
     logic [3:0] cache_epoch;
 
-    // Pending TLUT load command
+    // Pending TLUT load command & Pending Texel Request (never drop req_valid during TLUT DMA!)
     logic        tlut_load_pend;
+    logic        req_pend;
+    logic [2:0]  req_pend_map;
+    logic signed [15:0] req_pend_u, req_pend_v;
     logic [12:0] tlut_dst_idx;
     logic [11:0] tlut_words_rem; // 32-bit words (each holds 2x 16-bit palette entries)
     logic [24:0] tlut_src_addr;
@@ -205,7 +208,7 @@ module flipper_gx_tex (
     } tex_st_t;
 
     tex_st_t tst;
-    assign tex_busy = (tst != TS_IDLE) || tlut_load_pend;
+    assign tex_busy = (tst != TS_IDLE) || tlut_load_pend || req_pend;
 
     logic [2:0]         c_map;
     logic [3:0]         c_fmt;
@@ -255,6 +258,10 @@ module flipper_gx_tex (
             cache_epoch    <= 4'd1;
             bp_tlut_addr   <= 24'd0;
             tlut_load_pend <= 1'b0;
+            req_pend       <= 1'b0;
+            req_pend_map   <= 3'd0;
+            req_pend_u     <= 16'sd0;
+            req_pend_v     <= 16'sd0;
             tlut_dst_idx   <= 13'd0;
             tlut_words_rem <= 12'd0;
             tlut_src_addr  <= 25'd0;
@@ -306,22 +313,36 @@ module flipper_gx_tex (
                 end
             end
 
+            // Latch any incoming texel request that arrives while TLUT DMA or a tap is active
+            if (req_valid && ((tst != TS_IDLE) || tlut_load_pend)) begin
+                req_pend     <= 1'b1;
+                req_pend_map <= req_map;
+                req_pend_u   <= req_u;
+                req_pend_v   <= req_v;
+            end
+
             case (tst)
                 TS_IDLE: begin
                     if (tlut_load_pend) begin
                         tlut_load_pend <= 1'b0;
                         if (tlut_words_rem != 12'd0)
                             tst <= TS_TLUT_DMA_REQ;
-                    end else if (req_valid) begin
-                        c_map   <= req_map;
-                        c_fmt   <= tx_image0[req_map][23:20];
+                    end else if (req_pend || req_valid) begin
+                        logic [2:0]         eff_map;
+                        logic signed [15:0] eff_u, eff_v;
+                        eff_map = req_pend ? req_pend_map : req_map;
+                        eff_u   = req_pend ? req_pend_u   : req_u;
+                        eff_v   = req_pend ? req_pend_v   : req_v;
+                        req_pend <= 1'b0;
+                        c_map   <= eff_map;
+                        c_fmt   <= tx_image0[eff_map][23:20];
                         b_tap   <= 2'd0;
                         b_acc_r <= 17'd0; b_acc_g <= 17'd0; b_acc_b <= 17'd0; b_acc_a <= 17'd0;
                         // TX_SETMODE0: bit 4 = mag_filter (1=LINEAR), bit 7 = min_filter[2] (1=LINEAR)
-                        if (tx_mode0[req_map][4] || tx_mode0[req_map][7]) begin
+                        if (tx_mode0[eff_map][4] || tx_mode0[eff_map][7]) begin
                             // 2x2 Bilinear: subtract 0.5 texel (-8 in Q12.4) for exact texel-center sampling
-                            u_adj = req_u - 16'sd8;
-                            v_adj = req_v - 16'sd8;
+                            u_adj = eff_u - 16'sd8;
+                            v_adj = eff_v - 16'sd8;
                             b_en  <= 1'b1;
                             b_u0  <= {{4{u_adj[15]}}, u_adj[15:4]};
                             b_v0  <= {{4{v_adj[15]}}, v_adj[15:4]};
@@ -330,8 +351,8 @@ module flipper_gx_tex (
                         end else begin
                             // Nearest-Neighbor: integer texel floor(Q12.4)
                             b_en  <= 1'b0;
-                            b_u0  <= {{4{req_u[15]}}, req_u[15:4]};
-                            b_v0  <= {{4{req_v[15]}}, req_v[15:4]};
+                            b_u0  <= {{4{eff_u[15]}}, eff_u[15:4]};
+                            b_v0  <= {{4{eff_v[15]}}, eff_v[15:4]};
                             b_fu  <= 4'd0;
                             b_fv  <= 4'd0;
                         end
