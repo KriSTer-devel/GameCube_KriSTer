@@ -899,7 +899,7 @@ static void init_formatted_memcard_2mb(uint8_t *ddr_mc) {
     }
 
     ddr_memset(ddr_mc, 0xFF, GC_MCARD_SIZE);
-    ddr_memcpy(ddr_mc, tmp, 0xA000);
+    ddr_memcpy_to(ddr_mc, tmp, 0xA000);
     free(tmp);
 }
 
