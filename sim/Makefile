@@ -34,7 +34,7 @@ ALL_RTL    := $(PKG_SV) $(GEKKO_SV) $(FLIPPER_SV) $(TOP_SV)
 
 .PHONY: all check lint clean \
         run_phase13_audio run_phase13_gx run_phase13_speed \
-        run_phase12_unit run_phase11_unit run_phase10_unit run_phase14_sky_ocean run_phase14_pe_finish run_phase14_soft_reset run_phase15_exi_memcard run_phase15_sky_ocean run_phase16_gx_drawdone run_phase19_batch1 run_phase19_wave1
+        run_phase12_unit run_phase11_unit run_phase10_unit run_phase14_sky_ocean run_phase14_pe_finish run_phase14_soft_reset run_phase15_exi_memcard run_phase15_sky_ocean run_phase16_gx_drawdone run_phase19_batch1 run_phase19_wave1 run_phase20_cpu
 
 all: check
 
@@ -252,4 +252,19 @@ obj_phase19_wave1/Vgamecube_top: $(VINC)/verilated.cpp $(ALL_RTL) tb_phase19_wav
 
 run_phase19_wave1: obj_phase19_wave1/Vgamecube_top
 	./obj_phase19_wave1/Vgamecube_top
+
+# -----------------------------------------------------------------------------
+# Phase 20 / Wave 2 S7 CPU Verification Gate (5-Stage Pipeline, Forwarding,
+# Load-Use, BTB/RAS, 32KB 2-Way WB L1D$/L1I$ Coherency, Dual-Lane PS FMA)
+# -----------------------------------------------------------------------------
+obj_phase20_cpu/Vgamecube_top: $(VINC)/verilated.cpp $(ALL_RTL) tb_phase20_cpu.cpp common/axi4_ddr4_model.hpp
+	$(VERILATOR) $(VFLAGS) --Mdir obj_phase20_cpu --top-module gamecube_top \
+		-GENABLE_VI_DMA=0 -GVI_PIX_DIV=4 -GAI_DIV_48KHZ=2250 -GAI_DIV_32KHZ=3375 \
+		-GAI_FRAC_EN=0 -GTB_CLK_DIV=3 -GRTC_CLK_DIV=108000000 \
+		-CFLAGS "-std=c++17 -O2 -I$(CURDIR)" \
+		$(ALL_RTL) tb_phase20_cpu.cpp
+	$(MAKE) -C obj_phase20_cpu -f Vgamecube_top.mk VERILATOR_ROOT=$(VROOT) CXX=$(CXX) LINK=$(CXX) -j $(JOBS)
+
+run_phase20_cpu: obj_phase20_cpu/Vgamecube_top
+	./obj_phase20_cpu/Vgamecube_top
 
