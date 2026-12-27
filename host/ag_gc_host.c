@@ -837,6 +837,72 @@ static void load_bram_file(volatile uint32_t *mmio, uint32_t target_sel, const c
     printf("[ag_gc_host] Loaded %zu bytes from %s -> BRAM target %u\n", n, path, target_sel);
 }
 
+static void gc_card_checksum(const uint8_t *buf, size_t len, uint16_t *out1, uint16_t *out2) {
+    uint16_t c1 = 0, c2 = 0;
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        uint16_t w = (uint16_t)(((uint16_t)buf[i] << 8) | buf[i + 1]);
+        c1 = (uint16_t)(c1 + w);
+        c2 = (uint16_t)(c2 + (uint16_t)(~w));
+    }
+    if (c1 == 0xFFFF) c1 = 0;
+    if (c2 == 0xFFFF) c2 = 0;
+    *out1 = c1;
+    *out2 = c2;
+}
+
+static void init_formatted_memcard_2mb(uint8_t *ddr_mc) {
+    /* Build a clean, Dolphin-SDK-compliant formatted 251-block (16 Mbit / 2 MB) NTSC-U Memory Card */
+    uint8_t *tmp = (uint8_t *)malloc(0xA000); /* First 5 system blocks (40 KB) */
+    if (!tmp) {
+        ddr_memset(ddr_mc, 0xFF, GC_MCARD_SIZE);
+        return;
+    }
+    memset(tmp, 0xFF, 0xA000);
+
+    /* Block 0 (0x0000..0x01FF): Header */
+    memset(tmp, 0x00, 0x0200);
+    const uint8_t serial[12] = {0x47,0x43,0x4B,0x52,0x49,0x53,0x54,0x45,0x52,0x32,0x35,0x31};
+    memcpy(tmp + 0x00, serial, 12);
+    tmp[0x10] = 0x30; tmp[0x11] = 0xE0; /* formatTime (~2026) */
+    tmp[0x22] = 0x00; tmp[0x23] = 0x10; /* sizeMb = 16 (251 blocks) */
+    tmp[0x24] = 0x00; tmp[0x25] = 0x00; /* encoding = 0 (NTSC-U Windows-1252) */
+    uint16_t hc1, hc2;
+    gc_card_checksum(tmp, 0x01FC, &hc1, &hc2);
+    tmp[0x01FC] = (uint8_t)(hc1 >> 8); tmp[0x01FD] = (uint8_t)hc1;
+    tmp[0x01FE] = (uint8_t)(hc2 >> 8); tmp[0x01FF] = (uint8_t)hc2;
+
+    /* Block 1 (0x2000) & Block 2 (0x4000): Empty Directory + DirBackup */
+    for (int d = 0; d < 2; d++) {
+        uint8_t *dir = tmp + (d == 0 ? 0x2000 : 0x4000);
+        memset(dir, 0xFF, 0x2000);
+        memset(dir + 0x1FC0, 0x00, 0x40);
+        uint16_t upd = (uint16_t)d;
+        dir[0x1FFA] = (uint8_t)(upd >> 8); dir[0x1FFB] = (uint8_t)upd;
+        uint16_t dc1, dc2;
+        gc_card_checksum(dir, 0x1FFC, &dc1, &dc2);
+        dir[0x1FFC] = (uint8_t)(dc1 >> 8); dir[0x1FFD] = (uint8_t)dc1;
+        dir[0x1FFE] = (uint8_t)(dc2 >> 8); dir[0x1FFF] = (uint8_t)dc2;
+    }
+
+    /* Block 3 (0x6000) & Block 4 (0x8000): Block Allocation Table (BAT) + BATBackup */
+    for (int b = 0; b < 2; b++) {
+        uint8_t *bat = tmp + (b == 0 ? 0x6000 : 0x8000);
+        memset(bat, 0x00, 0x2000);
+        uint16_t upd = (uint16_t)b;
+        bat[0x0004] = (uint8_t)(upd >> 8); bat[0x0005] = (uint8_t)upd;
+        bat[0x0006] = 0x00; bat[0x0007] = 251; /* freeBlocks = 251 */
+        bat[0x0008] = 0x00; bat[0x0009] = 4;   /* lastAlloc = 4 */
+        uint16_t bc1, bc2;
+        gc_card_checksum(bat + 4, 0x1FFC, &bc1, &bc2);
+        bat[0x0000] = (uint8_t)(bc1 >> 8); bat[0x0001] = (uint8_t)bc1;
+        bat[0x0002] = (uint8_t)(bc2 >> 8); bat[0x0003] = (uint8_t)bc2;
+    }
+
+    ddr_memset(ddr_mc, 0xFF, GC_MCARD_SIZE);
+    ddr_memcpy(ddr_mc, tmp, 0xA000);
+    free(tmp);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *media_path = NULL;
@@ -913,8 +979,9 @@ int main(int argc, char **argv) {
     load_bram_file(mmio, 1, dsp_coef,  2);
     load_bram_file(mmio, 2, font_path, 4);
 
-    /* Stage 2 MB EXI Slot A Memory Card at 0x4300_0000 (blank 0xFF or loaded from --memcard) */
-    ddr_memset(ddr + GC_MCARD_OFF, 0xFF, GC_MCARD_SIZE);
+    /* Stage 2 MB EXI Slot A Memory Card at 0x4300_0000 (clean formatted 251-block card or --memcard) */
+    init_formatted_memcard_2mb(ddr + GC_MCARD_OFF);
+    printf("[ag_gc_host] Initialized clean formatted 251-block (2 MB) Slot A MemCard at 0x43000000\n");
     if (mcard_path) {
         int mc_fd = open(mcard_path, O_RDONLY);
         if (mc_fd >= 0) {

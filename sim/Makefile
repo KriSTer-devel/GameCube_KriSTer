@@ -34,7 +34,7 @@ ALL_RTL    := $(PKG_SV) $(GEKKO_SV) $(FLIPPER_SV) $(TOP_SV)
 
 .PHONY: all check lint clean \
         run_phase13_audio run_phase13_gx run_phase13_speed \
-        run_phase12_unit run_phase11_unit run_phase10_unit run_phase14_sky_ocean run_phase14_pe_finish run_phase14_soft_reset
+        run_phase12_unit run_phase11_unit run_phase10_unit run_phase14_sky_ocean run_phase14_pe_finish run_phase14_soft_reset run_phase15_exi_memcard run_phase15_sky_ocean
 
 all: check
 
@@ -191,3 +191,20 @@ obj_phase14_soft_reset/Vgamecube_top: $(VINC)/verilated.cpp $(ALL_RTL) tb_phase1
 run_phase14_soft_reset: obj_phase14_soft_reset/Vgamecube_top
 	./obj_phase14_soft_reset/Vgamecube_top
 
+
+# -----------------------------------------------------------------------------
+# Phase 15 Verification Gates (EXI Slot A MemCard & BP 0xFE Sky/Ocean)
+# -----------------------------------------------------------------------------
+obj_phase15_exi_memcard/Vflipper_exi_dma: $(VINC)/verilated.cpp tb_phase15_exi_memcard.cpp $(RTL_DIR)/flipper/flipper_exi_dma.sv
+	$(VERILATOR) $(VFLAGS) --Mdir obj_phase15_exi_memcard --top-module flipper_exi_dma 		$(RTL_DIR)/flipper/flipper_exi_dma.sv tb_phase15_exi_memcard.cpp
+	$(MAKE) -C obj_phase15_exi_memcard -f Vflipper_exi_dma.mk VERILATOR_ROOT=$(VROOT) CXX=$(CXX) LINK=$(CXX) -j $(JOBS)
+
+run_phase15_exi_memcard: obj_phase15_exi_memcard/Vflipper_exi_dma
+	./obj_phase15_exi_memcard/Vflipper_exi_dma
+
+obj_phase15_sky_ocean/Vtb_phase13_gx: $(VINC)/verilated.cpp tb_phase13_gx.sv tb_phase15_sky_ocean.cpp $(PKG_SV)                                       $(wildcard $(RTL_DIR)/flipper/flipper_gx_*.sv)
+	$(VERILATOR) $(VFLAGS) --Mdir obj_phase15_sky_ocean --top-module tb_phase13_gx 		$(PKG_SV) $(wildcard $(RTL_DIR)/flipper/flipper_gx_*.sv) 		tb_phase13_gx.sv tb_phase15_sky_ocean.cpp
+	$(MAKE) -C obj_phase15_sky_ocean -f Vtb_phase13_gx.mk VERILATOR_ROOT=$(VROOT) CXX=$(CXX) LINK=$(CXX) -j $(JOBS)
+
+run_phase15_sky_ocean: obj_phase15_sky_ocean/Vtb_phase13_gx
+	./obj_phase15_sky_ocean/Vtb_phase13_gx

@@ -167,6 +167,10 @@ module flipper_gx_cp
     logic        r_scis_off_set;
     logic [23:0] r_copy_src, r_copy_size, r_copy_dst, r_copy_stride;
     logic [23:0] r_clear_ar, r_clear_gb, r_clear_z;
+    // Authentic Flipper BP 0xFE (BPMEM_BP_MASK / GX_BP_REG_SSMASK) write-mask state
+    (* ram_style = "distributed" *) logic [23:0] bp_shadow [0:255];
+    logic [255:0] bp_shadow_valid;
+    logic [23:0]  bp_mask;
 
     assign bp_z_enable     = r_zmode[0];
     assign bp_z_func       = r_zmode[3:1];
@@ -784,9 +788,11 @@ module flipper_gx_cp
             r_copy_size   <= {4'd0, 10'd479, 10'd639};
             r_copy_dst    <= 24'd0;
             r_copy_stride <= 24'd40;
-            r_clear_ar    <= 24'h00_FF00;
-            r_clear_gb    <= 24'h00_0000;
-            r_clear_z     <= 24'hFF_FFFF;
+            r_clear_ar      <= 24'h00_FF00;
+            r_clear_gb      <= 24'h00_0000;
+            r_clear_z       <= 24'hFF_FFFF;
+            bp_shadow_valid <= 256'd0;
+            bp_mask         <= 24'hFF_FFFF;
 
             copy_start   <= 1'b0; copy_to_xfb <= 1'b0; copy_clear <= 1'b0;
             xf_we        <= 1'b0; xf_addr     <= 16'd0; xf_wdata  <= 32'd0;
@@ -1109,54 +1115,83 @@ module flipper_gx_cp
                         if (strm_valid) begin
                             accum32 <= {accum32[23:0], strm_byte};
                             if (bcnt == 4'd3) begin
+                                logic [23:0] bp_old_w;
+                                logic [23:0] bp_merged_w;
                                 bp_id_w  = accum32[23:16];
                                 bp_val_w = {accum32[15:0], strm_byte};
-                                // Broadcast EVERY BP write to XF / TEX / TEV / EFB!
-                                bp_we  <= 1'b1;
-                                bp_reg <= bp_id_w;
-                                bp_val <= bp_val_w;
+                                if (bp_id_w == 8'hFE) begin
+                                    // BPMEM_BP_MASK: applies ONLY to the immediately following non-0xFE BP write
+                                    bp_mask <= bp_val_w;
+                                    pst     <= P_OP;
+                                end else begin
+                                    if (bp_shadow_valid[bp_id_w]) begin
+                                        bp_old_w = bp_shadow[bp_id_w];
+                                    end else begin
+                                        case (bp_id_w)
+                                            BP_GENMODE:    bp_old_w = r_genmode;
+                                            BP_SCISSOR_TL: bp_old_w = r_scis_tl;
+                                            BP_SCISSOR_BR: bp_old_w = r_scis_br;
+                                            BP_ZMODE:      bp_old_w = r_zmode;
+                                            BP_BLEND:      bp_old_w = r_blend;
+                                            8'h43:         bp_old_w = 24'h00_0040; // PE_CONTROL: zcomp_before_tex=1
+                                            8'hF6, 8'hF8, 8'hFA, 8'hFC: bp_old_w = 24'h00_0004;
+                                            8'hF7, 8'hF9, 8'hFB, 8'hFD: bp_old_w = 24'h00_000E;
+                                            default:       bp_old_w = 24'd0;
+                                        endcase
+                                    end
+                                    bp_merged_w = (bp_mask == 24'hFF_FFFF) ? bp_val_w
+                                                  : ((bp_old_w & ~bp_mask) | (bp_val_w & bp_mask));
+                                    bp_shadow[bp_id_w]       <= bp_merged_w;
+                                    bp_shadow_valid[bp_id_w] <= 1'b1;
+                                    bp_mask                  <= 24'hFF_FFFF;
 
-                                case (bp_id_w)
-                                    BP_GENMODE:     r_genmode     <= bp_val_w;
-                                    BP_SCISSOR_TL:  r_scis_tl     <= bp_val_w;
-                                    BP_SCISSOR_BR:  r_scis_br     <= bp_val_w;
-                                    8'h59:          begin r_scis_off <= bp_val_w; r_scis_off_set <= 1'b1; end
-                                    BP_ZMODE:       r_zmode       <= bp_val_w;
-                                    BP_BLEND:       r_blend       <= bp_val_w;
-                                    BP_COPY_SRC:    r_copy_src    <= bp_val_w;
-                                    BP_COPY_SIZE:   r_copy_size   <= bp_val_w;
-                                    BP_COPY_DST:    r_copy_dst    <= bp_val_w;
-                                    BP_COPY_STRIDE: r_copy_stride <= bp_val_w;
-                                    BP_CLEAR_AR:    r_clear_ar    <= bp_val_w;
-                                    BP_CLEAR_GB:    r_clear_gb    <= bp_val_w;
-                                    BP_CLEAR_Z:     r_clear_z     <= bp_val_w;
-                                    BP_DRAW_DONE: begin
-                                        pend_finish <= 1'b1;
-                                        pst         <= P_WAIT_DRAIN;
-                                    end
-                                    BP_TOKEN: begin
-                                        pend_token     <= 1'b1;
-                                        pend_token_int <= 1'b0;
-                                        pend_token_val <= bp_val_w[15:0];
-                                        pst            <= P_WAIT_DRAIN;
-                                    end
-                                    BP_TOKEN_INT: begin
-                                        pend_token     <= 1'b1;
-                                        pend_token_int <= 1'b1;
-                                        pend_token_val <= bp_val_w[15:0];
-                                        pst            <= P_WAIT_DRAIN;
-                                    end
-                                    BP_COPY: begin
-                                        pend_copy     <= 1'b1;
-                                        pend_copy_xfb <= bp_val_w[14];
-                                        pend_copy_clr <= bp_val_w[11];
-                                        pst           <= P_WAIT_DRAIN;
-                                    end
-                                    default: ;
-                                endcase
-                                if (bp_id_w != BP_DRAW_DONE && bp_id_w != BP_TOKEN &&
-                                    bp_id_w != BP_TOKEN_INT && bp_id_w != BP_COPY)
-                                    pst <= P_OP;
+                                    // Broadcast EVERY merged BP write to XF / TEX / TEV / EFB!
+                                    bp_we  <= 1'b1;
+                                    bp_reg <= bp_id_w;
+                                    bp_val <= bp_merged_w;
+
+                                    case (bp_id_w)
+                                        BP_GENMODE:     r_genmode     <= bp_merged_w;
+                                        BP_SCISSOR_TL:  r_scis_tl     <= bp_merged_w;
+                                        BP_SCISSOR_BR:  r_scis_br     <= bp_merged_w;
+                                        8'h59:          begin r_scis_off <= bp_merged_w; r_scis_off_set <= 1'b1; end
+                                        BP_ZMODE:       r_zmode       <= bp_merged_w;
+                                        BP_BLEND:       r_blend       <= bp_merged_w;
+                                        BP_COPY_SRC:    r_copy_src    <= bp_merged_w;
+                                        BP_COPY_SIZE:   r_copy_size   <= bp_merged_w;
+                                        BP_COPY_DST:    r_copy_dst    <= bp_merged_w;
+                                        BP_COPY_STRIDE: r_copy_stride <= bp_merged_w;
+                                        BP_CLEAR_AR:    r_clear_ar    <= bp_merged_w;
+                                        BP_CLEAR_GB:    r_clear_gb    <= bp_merged_w;
+                                        BP_CLEAR_Z:     r_clear_z     <= bp_merged_w;
+                                        BP_DRAW_DONE: begin
+                                            pend_finish <= 1'b1;
+                                            pst         <= P_WAIT_DRAIN;
+                                        end
+                                        BP_TOKEN: begin
+                                            pend_token     <= 1'b1;
+                                            pend_token_int <= 1'b0;
+                                            pend_token_val <= bp_merged_w[15:0];
+                                            pst            <= P_WAIT_DRAIN;
+                                        end
+                                        BP_TOKEN_INT: begin
+                                            pend_token     <= 1'b1;
+                                            pend_token_int <= 1'b1;
+                                            pend_token_val <= bp_merged_w[15:0];
+                                            pst            <= P_WAIT_DRAIN;
+                                        end
+                                        BP_COPY: begin
+                                            pend_copy     <= 1'b1;
+                                            pend_copy_xfb <= bp_merged_w[14];
+                                            pend_copy_clr <= bp_merged_w[11];
+                                            pst           <= P_WAIT_DRAIN;
+                                        end
+                                        default: ;
+                                    endcase
+                                    if (bp_id_w != BP_DRAW_DONE && bp_id_w != BP_TOKEN &&
+                                        bp_id_w != BP_TOKEN_INT && bp_id_w != BP_COPY)
+                                        pst <= P_OP;
+                                end
                             end else begin
                                 bcnt <= bcnt + 4'd1;
                             end

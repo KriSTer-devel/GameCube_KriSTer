@@ -105,6 +105,8 @@ module flipper_exi_dma #(
     logic [7:0]  mc_status;     // Bit 0=Ready(1), Bit 6=Unlocked(1) -> 8'h41
     logic [2:0]  mc_dummy_rem;  // 4 latency bytes before BLOCK_READ data
     logic        mc_int_en;     // ENABLE_INT (0x81)
+    logic        mc_exi_int_pend; // Deferred EXIINT asserted on CS deselect (Dolphin EXI_DeviceMemoryCard)
+    logic        mc_addr_latched; // Prevent dummy-byte EXI_WRITE from re-latching mc_addr
     logic [19:0] mc_erase_rem;  // Remaining 32-bit words to erase (2048 for 8KB sector, 524288 for 2MB chip)
     logic [31:0] mc_buf_word;
     logic [2:0]  mc_imm_nbytes;
@@ -200,8 +202,10 @@ module flipper_exi_dma #(
             mc_addr        <= 21'd0;
             mc_status      <= 8'h41; // Ready (bit 0) + Unlocked (bit 6)
             mc_dummy_rem   <= 3'd0;
-            mc_int_en      <= 1'b0;
-            mc_erase_rem   <= 20'd0;
+            mc_int_en       <= 1'b0;
+            mc_exi_int_pend <= 1'b0;
+            mc_addr_latched <= 1'b0;
+            mc_erase_rem    <= 20'd0;
             mc_buf_word    <= 32'd0;
             mc_imm_nbytes  <= 3'd4;
 
@@ -360,7 +364,10 @@ module flipper_exi_dma #(
                             len[0]    <= 32'd0;
                             cr[0][0]  <= 1'b0;
                             csr[0][3] <= 1'b1; // TCINT
-                            csr[0][1] <= 1'b1; // EXIINT (Card Page Program complete!)
+                            if (mc_int_en) begin
+                                if (csr[0][9:7] != 3'b001) csr[0][1] <= 1'b1;
+                                else                       mc_exi_int_pend <= 1'b1;
+                            end
                             edma_st   <= EDMA_IDLE;
                         end else begin
                             edma_rem <= edma_rem - 25'd4;
@@ -381,7 +388,10 @@ module flipper_exi_dma #(
                             mc_erase_rem <= 20'd0;
                             cr[0][0]     <= 1'b0;
                             csr[0][3]    <= 1'b1; // TCINT
-                            csr[0][1]    <= 1'b1; // EXIINT (Erase complete!)
+                            if (mc_int_en) begin
+                                if (csr[0][9:7] != 3'b001) csr[0][1] <= 1'b1;
+                                else                       mc_exi_int_pend <= 1'b1;
+                            end
                             edma_st      <= EDMA_IDLE;
                         end else begin
                             mc_erase_rem <= mc_erase_rem - 20'd1;
@@ -411,7 +421,10 @@ module flipper_exi_dma #(
                         mc_addr   <= mc_addr + {18'd0, mc_imm_nbytes};
                         cr[0][0]  <= 1'b0;
                         csr[0][3] <= 1'b1; // TCINT
-                        csr[0][1] <= 1'b1; // EXIINT
+                        if (mc_int_en) begin
+                            if (csr[0][9:7] != 3'b001) csr[0][1] <= 1'b1;
+                            else                       mc_exi_int_pend <= 1'b1;
+                        end
                         edma_st   <= EDMA_IDLE;
                     end
                 end
@@ -437,9 +450,14 @@ module flipper_exi_dma #(
                         if (ch_idx == 2'd0 && mmio_wdata[9:7] != 3'b010)
                             ipl_cmd_active <= 1'b0;
                         if (ch_idx == 2'd0 && mmio_wdata[9:7] != 3'b001) begin
-                            mc_cmd       <= 8'hFF;
-                            mc_cmd_cnt   <= 3'd0;
-                            mc_dummy_rem <= 3'd0;
+                            mc_cmd          <= 8'hFF;
+                            mc_cmd_cnt      <= 3'd0;
+                            mc_dummy_rem    <= 3'd0;
+                            mc_addr_latched <= 1'b0;
+                            if (mc_exi_int_pend) begin
+                                csr[0][1]       <= 1'b1; // Deferred EXIINT fires on CS deselect!
+                                mc_exi_int_pend <= 1'b0;
+                            end
                         end
                     end
                     3'd1: mar[ch_idx] <= mmio_wdata & 32'h03FF_FFE0;
@@ -553,14 +571,20 @@ module flipper_exi_dma #(
                                             mc_ab[3]   <= ab3;
 
                                             if (cmd_cur == 8'h52 && cnt_cur == 3'd5) begin
-                                                // BLOCK_READ: address = {b1[3:0], b2[7:0], b3[1:0], b4[6:0]}
-                                                mc_addr      <= {ab0[3:0], ab1, ab2[1:0], ab3[6:0]};
-                                                mc_dummy_rem <= 3'd4;
+                                                // BLOCK_READ: latch address ONCE (subsequent 4B dummy EXI_WRITE must not overwrite mc_addr)
+                                                if (!mc_addr_latched) begin
+                                                    mc_addr         <= {ab0[3:0], ab1, ab2[1:0], ab3[6:0]};
+                                                    mc_dummy_rem    <= 3'd4;
+                                                    mc_addr_latched <= 1'b1;
+                                                end
                                                 cr[0][0]     <= 1'b0;
                                                 csr[0][3]    <= 1'b1;
                                             end else if (cmd_cur == 8'hF2 && cnt_cur == 3'd5) begin
                                                 // PAGE_PROGRAM: address = {b1[3:0], b2[7:0], b3[1:0], b4[6:0]}
-                                                mc_addr   <= {ab0[3:0], ab1, ab2[1:0], ab3[6:0]};
+                                                if (!mc_addr_latched) begin
+                                                    mc_addr         <= {ab0[3:0], ab1, ab2[1:0], ab3[6:0]};
+                                                    mc_addr_latched <= 1'b1;
+                                                end
                                                 cr[0][0]  <= 1'b0;
                                                 csr[0][3] <= 1'b1;
                                             end else if (cmd_cur == 8'hF1 && cnt_cur >= 3'd3) begin
@@ -582,8 +606,10 @@ module flipper_exi_dma #(
                                                 dma_wdata    <= 32'hFFFF_FFFF;
                                                 edma_st      <= EDMA_MC_ERASE;
                                             end else begin
-                                                if (cmd_cur == 8'h89) mc_status <= 8'h41; // CLEAR_STATUS
-                                                if (cmd_cur == 8'h81) mc_int_en <= ab0[0];
+                                                if (cmd_cur == 8'h89)                   mc_status    <= 8'h41; // CLEAR_STATUS
+                                                if (cmd_cur == 8'h85)                   mc_status[5] <= 1'b0;  // WAKE
+                                                if (cmd_cur == 8'h87)                   mc_status[5] <= 1'b1;  // SLEEP
+                                                if (cmd_cur == 8'h81 && cnt_cur >= 3'd2) mc_int_en   <= ab0[0]; // ENABLE_INT
                                                 cr[0][0]  <= 1'b0;
                                                 csr[0][3] <= 1'b1;
                                             end
