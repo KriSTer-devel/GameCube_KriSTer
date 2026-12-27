@@ -597,7 +597,222 @@ int main(int argc, char** argv) {
         ok ? pass++ : fail++;
     }
 
+    // -------------------------------------------------------------------------
+    // TEST (g): S5 8 KB Indexed Vertex Cache + GXC_INVAL_VTX + Pipelined XF Lighting
+    // -------------------------------------------------------------------------
+    {
+        // Populate 16 shared vertices in MEM1:
+        //   0x40000: POS  3xF32 (stride 12)
+        //   0x44000: NRM  3xF32 (stride 12) facing +Z (0, 0, +1)
+        //   0x48000: CLR0 RGBA8 (stride 4)  initial = RED (240, 40, 20, 255)
+        //   0x4C000: TEX0 2xF32 (stride 8)
+        const uint32_t pos_base = 0x40000u;
+        const uint32_t nrm_base = 0x44000u;
+        const uint32_t clr_base = 0x48000u;
+        const uint32_t tex_base = 0x4C000u;
+        const float vx_tab[3] = {-20.0f, +20.0f,   0.0f};
+        const float vy_tab[3] = {+20.0f, +20.0f, -20.0f};
+        for (int vi = 0; vi < 16; vi++) {
+            int c = vi % 3;
+            h.mem_write32(pos_base + vi * 12 + 0, f2u(vx_tab[c]));
+            h.mem_write32(pos_base + vi * 12 + 4, f2u(vy_tab[c]));
+            h.mem_write32(pos_base + vi * 12 + 8, f2u(-100.0f));
+            h.mem_write32(nrm_base + vi * 12 + 0, f2u(0.0f));
+            h.mem_write32(nrm_base + vi * 12 + 4, f2u(0.0f));
+            h.mem_write32(nrm_base + vi * 12 + 8, f2u(1.0f));
+            h.mem_write32(clr_base + vi * 4,      0xF02814FFu); // (240, 40, 20, 255)
+            h.mem_write32(tex_base + vi * 8 + 0,  f2u(0.25f));
+            h.mem_write32(tex_base + vi * 8 + 4,  f2u(0.50f));
+        }
+        h.efb_poke(320, 240, false, 0xFF000000u);
+
+        auto build_lit_indexed_batch = [&](std::vector<uint8_t>& s, bool setup_state, int ntris) {
+            if (setup_state) {
+                setup_3d_pipeline(s);
+                push_bp(s, 0x20, (320u << 12) | 240u); // 2x2 scissor -> geometry-dominated!
+                push_bp(s, 0x21, (321u << 12) | 241u);
+                push_bp(s, 0x00, (1u << 14) | 1u);     // GX_CULL_BACK, 1 texgen
+                // Normal matrix 0 (XF 0x0400..0x0408) = Identity
+                push_xf(s, 0x0400, {
+                    f2u(1.0f), f2u(0.0f), f2u(0.0f),
+                    f2u(0.0f), f2u(1.0f), f2u(0.0f),
+                    f2u(0.0f), f2u(0.0f), f2u(1.0f)
+                });
+                // Light 0 (XF 0x0600..0x060F): point light at (0, 0, 0) (dist=100), white color,
+                // k0=1.0, k1=0.01, k2=0.0 -> denom = 1 + 1 = 2.0 -> atten = 0.5 -> ~50% brightness!
+                push_xf(s, 0x0603, {0xFFFFFFFFu}); // Light 0 color = white
+                push_xf(s, 0x0607, {f2u(1.0f), f2u(0.01f), f2u(0.0f), f2u(0.0f), f2u(0.0f), f2u(0.0f)});
+                push_xf(s, 0x100A, {0x000000FFu}); // Ambient 0 = black
+                // COL0_CTRL: matsrc=VTX(bit0=1), light_en=1(bit1=1), light0(bit2=1),
+                //            diff_fn=CLAMP(bit8:7=2), attn_en=1(bit9=1), attn_sel=DIST(bit10=1)
+                push_xf(s, 0x100E, {(1u << 0) | (1u << 1) | (1u << 2) | (2u << 7) | (1u << 9) | (1u << 10)});
+                // CP Array base/stride for POS(0), NRM(1), CLR0(2), TEX0(4)
+                push_cp(s, 0xA0, pos_base); push_cp(s, 0xB0, 12u);
+                push_cp(s, 0xA1, nrm_base); push_cp(s, 0xB1, 12u);
+                push_cp(s, 0xA2, clr_base); push_cp(s, 0xB2, 4u);
+                push_cp(s, 0xA4, tex_base); push_cp(s, 0xB4, 8u);
+                // VCD: POS=INDEX16(3), NRM=INDEX16(3), CLR0=INDEX16(3), TEX0=INDEX16(3)
+                push_cp(s, 0x50, (3u << 9) | (3u << 11) | (3u << 13));
+                push_cp(s, 0x60, 3u);
+                // VAT0_A: POS XYZ F32, NRM XYZ F32(4<<10), CLR0 RGBA8(5<<14), TEX0 ST F32(4<<22)
+                uint32_t vat0_a = (1u << 0) | (4u << 1) | (4u << 10) | (5u << 14) | (1u << 21) | (4u << 22) | (1u << 30);
+                push_cp(s, 0x70, vat0_a);
+            }
+            s.push_back(0x90); // GX_TRIANGLES | VAT0
+            push16(s, uint16_t(ntris * 3));
+            for (int t = 0; t < ntris; t++) {
+                uint16_t base_v = uint16_t((t % 5) * 3);
+                for (int corner = 0; corner < 3; corner++) {
+                    uint16_t idx = base_v + corner;
+                    push16(s, idx); // POS
+                    push16(s, idx); // NRM
+                    push16(s, idx); // CLR0
+                    push16(s, idx); // TEX0
+                }
+            }
+        };
+
+        // Pass 1: Cold vertex cache (24 tris = 72 indexed verts referencing 15 shared verts)
+        std::vector<uint8_t> s1;
+        s1.push_back(0x48); // GXC_INVAL_VTX
+        build_lit_indexed_batch(s1, true, 24);
+        uint32_t rd_before_cold = h.top->cp_mem_reads;
+        h.send_bytes(s1);
+        h.wait_idle();
+        uint32_t rd_cold = h.top->cp_mem_reads - rd_before_cold;
+        uint32_t lit_red = h.efb_peek(320, 240, false) & 0xFFFFFFu;
+
+        // Pass 2: Warm vertex cache (exact same 24 tris = 72 indexed lit verts -> MUST be 0 MEM1 reads!)
+        std::vector<uint8_t> s2;
+        build_lit_indexed_batch(s2, false, 24);
+        uint32_t rd_before_warm = h.top->cp_mem_reads;
+        uint64_t cyc_before_lit = h.cycles;
+        h.send_bytes(s2);
+        h.wait_idle();
+        uint64_t cyc_lit = h.cycles - cyc_before_lit;
+        uint32_t rd_warm = h.top->cp_mem_reads - rd_before_warm;
+
+        // Pass 3: Modify MEM1 vertex colors -> GREEN, emit GXC_INVAL_VTX (0x48), redraw 1 tri!
+        for (int vi = 0; vi < 16; vi++)
+            h.mem_write32(clr_base + vi * 4, 0x14F03CFFu); // (20, 240, 60, 255)
+        std::vector<uint8_t> s3;
+        s3.push_back(0x48); // GXC_INVAL_VTX
+        build_lit_indexed_batch(s3, false, 1);
+        uint32_t rd_before_inv = h.top->cp_mem_reads;
+        h.send_bytes(s3);
+        h.wait_idle();
+        uint32_t rd_inv = h.top->cp_mem_reads - rd_before_inv;
+        uint32_t lit_grn = h.efb_peek(320, 240, false) & 0xFFFFFFu;
+
+        // Expected lit RED at 50% atten (~118, 19, 9) and lit GREEN at 50% atten (~9, 118, 29)
+        int rr = (lit_red >> 16) & 0xFF, rg = (lit_red >> 8) & 0xFF, rb = lit_red & 0xFF;
+        int gr = (lit_grn >> 16) & 0xFF, gg = (lit_grn >> 8) & 0xFF, gb = lit_grn & 0xFF;
+        bool ok_red = (std::abs(rr - 118) <= 6) && (std::abs(rg - 20) <= 4) && (std::abs(rb - 10) <= 4);
+        bool ok_grn = (std::abs(gr - 10) <= 4)  && (std::abs(gg - 118) <= 6) && (std::abs(gb - 30) <= 4);
+        bool ok_vc  = (rd_cold > 0 && rd_cold <= 200) && (rd_warm == 0) && (rd_inv > 0);
+        bool ok = ok_red && ok_grn && ok_vc;
+        printf("[Test g: S5 8KB VCache + Inval + Lit XF] rd_cold=%u rd_warm=%u rd_inv=%u "
+               "lit_red=(%d,%d,%d) lit_grn=(%d,%d,%d) lit_cyc/vtx=%.1f -> %s\n",
+               rd_cold, rd_warm, rd_inv, rr, rg, rb, gr, gg, gb,
+               double(cyc_lit) / 72.0, ok ? "PASS" : "FAIL");
+        ok ? pass++ : fail++;
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST (h): S5 Depth-8 Tri+State-Delta FIFO Multi-Batch Order & Throughput
+    // -------------------------------------------------------------------------
+    {
+        // Part 1: 8 rapid back-to-back batches with per-batch scissor + cull + KCOLOR0 changes!
+        const uint32_t batch_rgb[8] = {
+            0xE02020u, 0x20E020u, 0x2020E0u, 0xE0E020u,
+            0x20E0E0u, 0xE020E0u, 0xF08020u, 0x8040F0u
+        };
+        for (int b = 0; b < 8; b++)
+            h.efb_poke(80 + b * 60, 240, false, 0xFF000000u);
+
+        std::vector<uint8_t> s;
+        setup_3d_pipeline(s);
+        // TEV stage 0: output KCOLOR0 (d=KONST=14, ksel0=12)
+        push_bp(s, 0xFE, 0x0001F0u);
+        push_bp(s, 0xF6, (12u << 4));
+        push_bp(s, 0xC0, (1u << 19) | (15u << 12) | (15u << 8) | (15u << 4) | 14u);
+        push_bp(s, 0xC1, (1u << 19) | (7u << 13) | (7u << 10) | (7u << 7) | (6u << 4));
+        // VCD: POS=DIRECT(1) only; explicit BP 0x59 scissor offset = 171*2 = 342
+        push_cp(s, 0x50, (1u << 9));
+        push_cp(s, 0x60, 0u);
+        push_cp(s, 0x70, (1u << 0) | (4u << 1));
+        push_bp(s, 0x59, (171u << 10) | 171u);
+
+        for (int b = 0; b < 8; b++) {
+            uint32_t cx_px = 80 + b * 60;
+            uint8_t r = (batch_rgb[b] >> 16) & 0xFF;
+            uint8_t g = (batch_rgb[b] >> 8)  & 0xFF;
+            uint8_t bl = batch_rgb[b] & 0xFF;
+            uint32_t cull_hw = (b & 1) ? 2u : 1u; // alternate CULL_BACK / CULL_FRONT!
+            push_bp(s, 0x20, ((342u + cx_px - 8u) << 12) | (342u + 232u));
+            push_bp(s, 0x21, ((342u + cx_px + 8u) << 12) | (342u + 248u));
+            push_bp(s, 0x00, (cull_hw << 14) | 1u);
+            push_bp(s, 0xE0, (1u << 23) | (0xFFu << 12) | r);
+            push_bp(s, 0xE1, (1u << 23) | (uint32_t(g) << 12) | bl);
+
+            // Huge full-screen triangle: CW when cull_hw==1, CCW when cull_hw==2!
+            s.push_back(0x90); push16(s, 3);
+            if (cull_hw == 1u) {
+                push_f32(s, -200.0f); push_f32(s, +200.0f); push_f32(s, -100.0f);
+                push_f32(s, +200.0f); push_f32(s, +200.0f); push_f32(s, -100.0f);
+                push_f32(s,    0.0f); push_f32(s, -200.0f); push_f32(s, -100.0f);
+            } else {
+                push_f32(s, -200.0f); push_f32(s, +200.0f); push_f32(s, -100.0f);
+                push_f32(s,    0.0f); push_f32(s, -200.0f); push_f32(s, -100.0f);
+                push_f32(s, +200.0f); push_f32(s, +200.0f); push_f32(s, -100.0f);
+            }
+        }
+        uint64_t cyc_mb0 = h.cycles;
+        h.send_bytes(s);
+        h.wait_idle();
+        uint64_t cyc_mb = h.cycles - cyc_mb0;
+
+        int batch_ok = 0;
+        for (int b = 0; b < 8; b++) {
+            uint32_t px = h.efb_peek(80 + b * 60, 240, false) & 0xFFFFFFu;
+            if (px == batch_rgb[b]) batch_ok++;
+        }
+
+        // Part 2: Geometry Throughput Micro-Benchmark (64-vertex 3D perspective TRISTRIP, 1x1 scissor)
+        std::vector<uint8_t> s_setup;
+        setup_3d_pipeline(s_setup);
+        push_bp(s_setup, 0x59, (171u << 10) | 171u);
+        push_bp(s_setup, 0x20, ((342u + 320u) << 12) | (342u + 240u));
+        push_bp(s_setup, 0x21, ((342u + 320u) << 12) | (342u + 240u));
+        push_bp(s_setup, 0x00, (1u << 14) | 1u);
+        h.send_bytes(s_setup);
+        h.wait_idle();
+
+        std::vector<uint8_t> s_strip;
+        s_strip.push_back(0x98); // GX_TRIANGLESTRIP | VAT0
+        push16(s_strip, 64);
+        for (int vi = 0; vi < 64; vi++) {
+            float fx = -10.0f + 0.3f * vi;
+            float fy = (vi & 1) ? -5.0f : +5.0f;
+            push_f32(s_strip, fx); push_f32(s_strip, fy); push_f32(s_strip, -100.0f);
+            s_strip.push_back(120); s_strip.push_back(180); s_strip.push_back(240); s_strip.push_back(255);
+            push_f32(s_strip, 0.25f); push_f32(s_strip, 0.5f);
+        }
+        uint64_t cyc_g0 = h.cycles;
+        h.send_bytes(s_strip);
+        h.wait_idle();
+        uint64_t cyc_geom = h.cycles - cyc_g0;
+        double cyc_per_vtx = double(cyc_geom) / 64.0;
+
+        bool ok = (batch_ok == 8) && (cyc_per_vtx < 95.0);
+        printf("[Test h: S5 Depth-8 Tri+State FIFO & Throughput] batches=%d/8 mb_cyc=%llu "
+               "strip64_cyc=%llu (%.1f cyc/vtx) -> %s\n",
+               batch_ok, (unsigned long long)cyc_mb,
+               (unsigned long long)cyc_geom, cyc_per_vtx, ok ? "PASS" : "FAIL");
+        ok ? pass++ : fail++;
+    }
+
     printf("Phase 13 GX Summary: PASS=%d FAIL=%d cycles=%llu\n",
            pass, fail, (unsigned long long)h.cycles);
-    return (fail == 0 && pass == 6) ? 0 : 1;
+    return (fail == 0 && pass == 8) ? 0 : 1;
 }
