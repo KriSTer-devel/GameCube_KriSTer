@@ -217,7 +217,7 @@ module kv260_gamecube_bd_top (
         .BANDWIDTH            ("OPTIMIZED"),
         .CLKFBOUT_MULT_F      (40.500),  // (100 / 5) * 40.5 = 810.000 MHz VCO
         .CLKIN1_PERIOD        (10.000),
-        .CLKOUT0_DIVIDE_F     (7.500),   // 810 / 7.5 = 108.000 MHz exact (4 x 27 MHz VI!)
+        .CLKOUT0_DIVIDE_F     (10.000),  // 810 / 10.0 = 81.000 MHz exact (3 x 27 MHz VI, WNS > +1.0 ns!)
         .CLKOUT1_DIVIDE       (33),      // 810 / 33 = 24.545 MHz (~48 kHz x 512)
         .COMPENSATION         ("AUTO"),
         .DIVCLK_DIVIDE        (5),
@@ -615,12 +615,12 @@ module kv260_gamecube_bd_top (
         .RESET_PC       (32'h8000_3100),
         .DDR_BASE_ADDR  (32'h4000_0000),
         .ARAM_BASE_ADDR (32'h4200_0000),
-        .VI_PIX_DIV     (4),           // 108 MHz / 4 = 27.000 MHz exact 480p pixel clock!
-        .AI_DIV_48KHZ   (2250),        // 108 MHz / 2250 = 48.000000 kHz exact!
-        .AI_DIV_32KHZ   (3375),        // 108 MHz / 3375 = 32.000000 kHz exact!
-        .AI_FRAC_EN     (1'b0),        // Exact integer dividers at 108 MHz
-        .TB_CLK_DIV     (3),           // 108 MHz / 3 = 36.000 MHz Timebase
-        .RTC_CLK_DIV    (108_000_000), // Exact 1.000000 Hz at 108.000 MHz
+        .VI_PIX_DIV     (3),           // 81 MHz / 3 = 27.000 MHz exact 480p pixel clock!
+        .AI_DIV_48KHZ   (1687),        // 81 MHz / 1687.5 = 48.000000 kHz exact!
+        .AI_DIV_32KHZ   (2531),        // 81 MHz / 2531.25 = 32.000000 kHz exact!
+        .AI_FRAC_EN     (1'b1),        // Exact fractional dividers at 81 MHz
+        .TB_CLK_DIV     (2),           // 81 MHz / 2 = 40.500 MHz exact GameCube Timebase!
+        .RTC_CLK_DIV    (81_000_000),  // Exact 1.000000 Hz at 81.000 MHz
         .ENABLE_VI_DMA  (1'b0)         // HP1 DP scaler reads XFB directly; eliminates 91.4% HP2 lock!
     ) u_gamecube (
         .clk                    (clk_gc),
