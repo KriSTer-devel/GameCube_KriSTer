@@ -87,7 +87,8 @@ module flipper_gx_tex (
     output logic        dma_req,
     output logic [24:0] dma_addr,
     input  logic        dma_ready,
-    input  logic [31:0] dma_rdata
+    input  logic [31:0] dma_rdata,
+    output logic [4:0]  dbg_tex_st
 );
 
     // -------------------------------------------------------------------------
@@ -208,7 +209,8 @@ module flipper_gx_tex (
     } tex_st_t;
 
     tex_st_t tst;
-    assign tex_busy = (tst != TS_IDLE) || tlut_load_pend || req_pend;
+    assign tex_busy   = (tst != TS_IDLE) || tlut_load_pend || req_pend;
+    assign dbg_tex_st = tst;
 
     logic [2:0]         c_map;
     logic [3:0]         c_fmt;

@@ -192,7 +192,14 @@ module flipper_mi #(
     input  logic [63:0] m_axi_dma_rdata,
     input  logic        m_axi_dma_rlast,
     input  logic        m_axi_dma_rvalid,
-    output logic        m_axi_dma_rready
+    output logic        m_axi_dma_rready,
+
+    // Phase 16 AXI4 Soft-Reset Quiesce & Live Status
+    input  logic        axi_quiesce = 1'b0,
+    output logic        axi_idle,
+    output logic [2:0]  dbg_cpu_st,
+    output logic [2:0]  dbg_gx_st,
+    output logic [3:0]  dbg_cpu_b_cnt
 );
 
     // -------------------------------------------------------------------------
@@ -419,7 +426,7 @@ module flipper_mi #(
             case (cpu_st)
                 A_IDLE: begin
                     cpu_beat2 <= 1'b0;
-                    if (cpu_req && !cpu_ready) begin
+                    if (!axi_quiesce && cpu_req && !cpu_ready) begin
                         logic is_split_w;
                         is_split_w = ({1'b0, cpu_addr[2:0]} + {1'b0, cpu_size}) > 4'd8;
                         if (cpu_we) begin
@@ -594,7 +601,7 @@ module flipper_mi #(
             case (gx_st)
                 A_IDLE: begin
                     gx_beat2 <= 1'b0;
-                    if (vi_req && !vi_ready) begin
+                    if (!axi_quiesce && vi_req && !vi_ready) begin
                         gx_master       <= 2'd0;
                         gx_lat_addr     <= vi_addr;
                         gx_lat_size     <= 3'd4;
@@ -602,7 +609,7 @@ module flipper_mi #(
                         m_axi_gx_araddr <= to_axi_addr(vi_addr);
                         m_axi_gx_arvalid<= 1'b1;
                         gx_st           <= A_AR;
-                    end else if (gx_req && !gx_ready) begin
+                    end else if (!axi_quiesce && gx_req && !gx_ready) begin
                         gx_master       <= 2'd1;
                         gx_lat_addr     <= gx_addr;
                         gx_lat_size     <= 3'd4;
@@ -626,7 +633,7 @@ module flipper_mi #(
                             m_axi_gx_arvalid<= 1'b1;
                             gx_st           <= A_AR;
                         end
-                    end else if (gx_rd_req && !gx_rd_ready) begin
+                    end else if (!axi_quiesce && gx_rd_req && !gx_rd_ready) begin
                         gx_master       <= 2'd2;
                         gx_lat_addr     <= gx_rd_addr;
                         gx_lat_size     <= gx_rd_size;
@@ -746,7 +753,7 @@ module flipper_mi #(
             case (dma_st)
                 A_IDLE: begin
                     dma_beat2 <= 1'b0;
-                    if (dma_req && !dma_ready) begin
+                    if (!axi_quiesce && dma_req && !dma_ready) begin
                         dma_lat_addr  <= dma_addr;
                         dma_lat_wdata <= dma_wdata;
                         dma_lat_split <= ({1'b0, dma_addr[2:0]} + 4'd4) > 4'd8;
@@ -864,5 +871,14 @@ module flipper_mi #(
             end
         end
     end
+
+    assign axi_idle = (cpu_st == A_IDLE) && (cpu_b_cnt == 4'd0) &&
+                      (gx_st  == A_IDLE) && (dma_st    == A_IDLE) &&
+                      !m_axi_arvalid     && !m_axi_awvalid     && !m_axi_wvalid     &&
+                      !m_axi_gx_arvalid  && !m_axi_gx_awvalid  && !m_axi_gx_wvalid  &&
+                      !m_axi_dma_arvalid && !m_axi_dma_awvalid && !m_axi_dma_wvalid;
+    assign dbg_cpu_st    = cpu_st;
+    assign dbg_gx_st     = gx_st;
+    assign dbg_cpu_b_cnt = cpu_b_cnt;
 
 endmodule

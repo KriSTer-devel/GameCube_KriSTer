@@ -571,7 +571,7 @@ module kv260_gamecube_bd_top (
                 case (s_axi_araddr[7:2])
                     6'h00: s_axi_rdata <= GC_MAGIC;
                     6'h01: s_axi_rdata <= {31'd0, gc_run_en};
-                    6'h02: s_axi_rdata <= {stat_vi_frames, 12'd0, gc_run_en, locked_dp, axi_err_sticky, di_host_read_req};
+                    6'h02: s_axi_rdata <= {stat_vi_frames, 10'd0, gc_core_rst_n, gc_axi_idle, gc_run_en, locked_dp, axi_err_sticky, di_host_read_req};
                     6'h03: s_axi_rdata <= dbg_pc;
                     6'h04: s_axi_rdata <= gc_insns_cnt;
                     6'h05: s_axi_rdata <= dbg_r3;
@@ -599,6 +599,13 @@ module kv260_gamecube_bd_top (
                     end
                     6'h17: s_axi_rdata <= (aud_fifo_cnt != 12'd0) ? aud_fifo_head : 32'd0; // 0x5C REG_AUD_FIFO_DATA
                     6'h18: s_axi_rdata <= {7'd0, aud_fifo_ovf, audio_rate_32k, 4'd0, aud_fifo_cnt}; // 0x60 REG_AUD_FIFO_STAT
+                    6'h19: s_axi_rdata <= dbg_gx_stat;    // 0x64 REG_DBG_GX_STAT
+                    6'h1A: s_axi_rdata <= dbg_cp_rptr;    // 0x68 REG_DBG_CP_RPTR
+                    6'h1B: s_axi_rdata <= dbg_cp_wptr;    // 0x6C REG_DBG_CP_WPTR
+                    6'h1C: s_axi_rdata <= dbg_pe_stat;    // 0x70 REG_DBG_PE_STAT
+                    6'h1D: s_axi_rdata <= dbg_gx_tri_cnt; // 0x74 REG_DBG_GX_TRI_CNT
+                    6'h1E: s_axi_rdata <= dbg_gx_bp_cnt;  // 0x78 REG_DBG_GX_BP_CNT
+                    6'h1F: s_axi_rdata <= dbg_mi_stat;    // 0x7C REG_DBG_MI_STAT
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
@@ -609,8 +616,63 @@ module kv260_gamecube_bd_top (
     end
 
     // =========================================================================
-    // 3. 100% PL GameCube Console (Gekko + Flipper GX/VI/DSP/AI/MI/PI/DI/SI/EXI)
+    // 3. Phase 16 AXI4-Safe Soft-Reset Quiesce Sequencer + GameCube Console
+    //    Never deassert u_gamecube.rst_n mid-AXI4-burst on HP0/HP2/HP3!
     // =========================================================================
+    typedef enum logic [1:0] {
+        GC_RST_HELD,
+        GC_RUNNING,
+        GC_QUIESCE
+    } gc_rst_st_t;
+
+    gc_rst_st_t  gc_rst_st;
+    logic        gc_core_rst_n;
+    logic        gc_axi_quiesce;
+    logic        gc_axi_idle;
+    logic [31:0] dbg_gx_stat, dbg_cp_rptr, dbg_cp_wptr, dbg_pe_stat;
+    logic [31:0] dbg_gx_tri_cnt, dbg_gx_bp_cnt, dbg_mi_stat;
+
+    always_ff @(posedge clk_gc or negedge rst_gc_n) begin
+        if (!rst_gc_n) begin
+            gc_rst_st      <= GC_RST_HELD;
+            gc_core_rst_n  <= 1'b0;
+            gc_axi_quiesce <= 1'b0;
+        end else begin
+            case (gc_rst_st)
+                GC_RST_HELD: begin
+                    gc_core_rst_n  <= 1'b0;
+                    gc_axi_quiesce <= 1'b0;
+                    if (gc_run_en) begin
+                        gc_core_rst_n <= 1'b1;
+                        gc_rst_st     <= GC_RUNNING;
+                    end
+                end
+                GC_RUNNING: begin
+                    gc_core_rst_n  <= 1'b1;
+                    gc_axi_quiesce <= 1'b0;
+                    if (!gc_run_en) begin
+                        gc_axi_quiesce <= 1'b1;
+                        gc_rst_st      <= GC_QUIESCE;
+                    end
+                end
+                GC_QUIESCE: begin
+                    gc_core_rst_n  <= 1'b1;
+                    gc_axi_quiesce <= 1'b1;
+                    if (gc_axi_idle) begin
+                        gc_core_rst_n  <= 1'b0;
+                        gc_axi_quiesce <= 1'b0;
+                        gc_rst_st      <= GC_RST_HELD;
+                    end
+                end
+                default: begin
+                    gc_core_rst_n  <= 1'b0;
+                    gc_axi_quiesce <= 1'b0;
+                    gc_rst_st      <= GC_RST_HELD;
+                end
+            endcase
+        end
+    end
+
     gamecube_top #(
         .RESET_PC       (32'h8000_3100),
         .DDR_BASE_ADDR  (32'h4000_0000),
@@ -624,8 +686,8 @@ module kv260_gamecube_bd_top (
         .ENABLE_VI_DMA  (1'b0)         // HP1 DP scaler reads XFB directly; eliminates 91.4% HP2 lock!
     ) u_gamecube (
         .clk                    (clk_gc),
-        .rst_n                  (rst_gc_n & gc_run_en),
-        .cpu_enable             (gc_run_en),
+        .rst_n                  (rst_gc_n & gc_core_rst_n),
+        .cpu_enable             (gc_run_en && !gc_axi_quiesce),
         .boot_pc                (boot_pc_r),
 
         .m_axi_awid             (m_axi_mem_awid),
@@ -784,7 +846,16 @@ module kv260_gamecube_bd_top (
         .dbg_r3                 (dbg_r3),
         .dbg_r4                 (dbg_r4),
         .dbg_r5                 (dbg_r5),
-        .dbg_halted             (dbg_halted)
+        .dbg_halted             (dbg_halted),
+        .axi_quiesce            (gc_axi_quiesce),
+        .axi_idle               (gc_axi_idle),
+        .dbg_gx_stat            (dbg_gx_stat),
+        .dbg_cp_rptr            (dbg_cp_rptr),
+        .dbg_cp_wptr            (dbg_cp_wptr),
+        .dbg_pe_stat            (dbg_pe_stat),
+        .dbg_gx_tri_cnt         (dbg_gx_tri_cnt),
+        .dbg_gx_bp_cnt          (dbg_gx_bp_cnt),
+        .dbg_mi_stat            (dbg_mi_stat)
     );
 
     // =========================================================================

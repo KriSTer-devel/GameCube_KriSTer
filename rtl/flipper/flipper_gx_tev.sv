@@ -37,7 +37,8 @@ module flipper_gx_tev (
     output logic signed [23:0] tex_req_u,
     output logic signed [23:0] tex_req_v,
     input  logic        tex_resp_valid,
-    input  logic [7:0]  tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a
+    input  logic [7:0]  tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a,
+    output logic [3:0]  dbg_tev_st
 );
 
     // -------------------------------------------------------------------------
@@ -915,5 +916,7 @@ module flipper_gx_tev (
             endcase
         end
     end
+
+    assign dbg_tev_st = tst;
 
 endmodule

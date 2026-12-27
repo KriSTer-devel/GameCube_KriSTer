@@ -112,6 +112,7 @@ module flipper_gx_efb
     input  logic [7:0]  clear_b,
     input  logic [23:0] clear_z,
     output logic        efb_busy,
+    output logic [4:0]  dbg_efb_st,
 
     // Direct CPU EFB Peek/Poke Port (0xC800_0000..0xC87F_FFFF)
     input  logic        cpu_efb_req,
@@ -550,7 +551,8 @@ module flipper_gx_efb
     } efb_st_t;
 
     efb_st_t st;
-    assign efb_busy  = (st != ST_IDLE);
+    assign efb_busy   = (st != ST_IDLE);
+    assign dbg_efb_st = st;
     assign tri_ready = (st == ST_IDLE) && !copy_start && !cpu_efb_req;
 
     // Triangle working registers
@@ -703,7 +705,41 @@ module flipper_gx_efb
 
             case (st)
                 ST_IDLE: begin
-                    if (cpu_efb_req) begin
+                    if (copy_start) begin
+                        logic [9:0] eff_w, eff_h, raw_ow, raw_oh;
+                        eff_w      = (copy_w == 10'd0 || copy_w > 10'd640) ? 10'd640 : copy_w;
+                        eff_h      = (copy_h == 10'd0 || copy_h > 10'd528) ? 10'd480 : copy_h;
+                        raw_ow     = bp_copy_half ? (eff_w >> 1) : eff_w;
+                        raw_oh     = bp_copy_half ? (eff_h >> 1) : eff_h;
+                        c_x0       <= copy_src_x;
+                        c_y0       <= copy_src_y;
+                        c_w        <= eff_w;
+                        c_h        <= eff_h;
+                        c_row_addr <= copy_dst_addr;
+                        c_cur_addr <= copy_dst_addr;
+                        c_stride   <= (copy_stride == 16'd0) ? 16'd1280 : copy_stride;
+                        c_clear    <= copy_clear;
+                        c_clr_a    <= clear_a;
+                        c_clr_rgb  <= {clear_r, clear_g, clear_b};
+                        c_clr_z    <= clear_z;
+                        c_cx       <= 10'd0;
+                        c_cy       <= 10'd0;
+                        c_yacc     <= 18'd0;
+                        c_ys_step  <= (bp_copy_ys_en && bp_copy_yscale != 9'd0) ? bp_copy_yscale : 9'd256;
+                        c_yacc_max <= {eff_h - 10'd1, 8'hFF};
+                        c_tex_fmt  <= bp_copy_fmt;
+                        c_tex_half <= bp_copy_half;
+                        c_tex_z    <= (bp_pe_fmt == 3'd3);
+                        c_rgba8_gb <= 1'b0;
+                        c_out_w    <= (raw_ow == 10'd0) ? 10'd1 : raw_ow;
+                        c_out_h    <= (raw_oh == 10'd0) ? 10'd1 : raw_oh;
+                        c_tx       <= 10'd0; c_ty <= 10'd0; c_sx <= 3'd0; c_sy <= 2'd0;
+                        c_pack_cnt <= 2'd0;  c_pack_w <= 32'd0;
+                        if (copy_to_xfb)                   st <= ST_COPY_RD0;
+                        else if (copy_dst_addr != 25'd0)   st <= ST_TCOPY_RD;
+                        else if (copy_clear)               st <= ST_CLEAR_ONLY;
+                        else                               st <= ST_IDLE;
+                    end else if (cpu_efb_req) begin
                         logic [9:0] cx_p, cy_p;
                         logic       is_z_p;
                         cx_p   = cpu_efb_addr[11:2];
@@ -729,37 +765,6 @@ module flipper_gx_efb
                             cpu_efb_rdata <= 32'd0;
                             cpu_efb_ready <= 1'b1;
                         end
-                    end else if (copy_start) begin
-                        c_x0       <= copy_src_x;
-                        c_y0       <= copy_src_y;
-                        c_w        <= (copy_w == 10'd0) ? 10'd640 : copy_w;
-                        c_h        <= (copy_h == 10'd0) ? 10'd480 : copy_h;
-                        c_row_addr <= copy_dst_addr;
-                        c_cur_addr <= copy_dst_addr;
-                        c_stride   <= (copy_stride == 16'd0) ? 16'd1280 : copy_stride;
-                        c_clear    <= copy_clear;
-                        c_clr_a    <= clear_a;
-                        c_clr_rgb  <= {clear_r, clear_g, clear_b};
-                        c_clr_z    <= clear_z;
-                        c_cx       <= 10'd0;
-                        c_cy       <= 10'd0;
-                        c_yacc     <= 18'd0;
-                        c_ys_step  <= (bp_copy_ys_en && bp_copy_yscale != 9'd0) ? bp_copy_yscale : 9'd256;
-                        c_yacc_max <= {((copy_h == 10'd0) ? 10'd480 : copy_h) - 10'd1, 8'hFF};
-                        c_tex_fmt  <= bp_copy_fmt;
-                        c_tex_half <= bp_copy_half;
-                        c_tex_z    <= (bp_pe_fmt == 3'd3);
-                        c_rgba8_gb <= 1'b0;
-                        c_out_w    <= bp_copy_half ? (((copy_w == 10'd0) ? 10'd640 : copy_w) >> 1)
-                                                   :  ((copy_w == 10'd0) ? 10'd640 : copy_w);
-                        c_out_h    <= bp_copy_half ? (((copy_h == 10'd0) ? 10'd480 : copy_h) >> 1)
-                                                   :  ((copy_h == 10'd0) ? 10'd480 : copy_h);
-                        c_tx       <= 10'd0; c_ty <= 10'd0; c_sx <= 3'd0; c_sy <= 2'd0;
-                        c_pack_cnt <= 2'd0;  c_pack_w <= 32'd0;
-                        if (copy_to_xfb)                   st <= ST_COPY_RD0;
-                        else if (copy_dst_addr != 25'd0)   st <= ST_TCOPY_RD;
-                        else if (copy_clear)               st <= ST_CLEAR_ONLY;
-                        else                               st <= ST_IDLE;
                     end else if (tri_valid) begin
                         vx0 <= tri_in.x0; vy0 <= tri_in.y0; vz0 <= tri_in.z0; vinvw0 <= tri_in.inv_w0;
                         vr0 <= tri_in.r0; vg0 <= tri_in.g0; vb0 <= tri_in.b0; va0 <= tri_in.a0;
@@ -1231,8 +1236,8 @@ module flipper_gx_efb
                 ST_COPY_DMA_WAIT: begin
                     if (dma_ready) begin
                         dma_req <= 1'b0;
-                        if (c_cx + 10'd2 >= c_w) begin
-                            if (c_yacc + {9'd0, c_ys_step} > c_yacc_max) begin
+                        if ({1'b0, c_cx} + 11'd2 >= {1'b0, c_w}) begin
+                            if ({1'b0, c_yacc} + {10'd0, c_ys_step} > {1'b0, c_yacc_max}) begin
                                 if (c_clear && (c_ys_step != 9'd256)) begin
                                     c_cx <= 10'd0; c_cy <= 10'd0;
                                     st   <= ST_CLEAR_ONLY;
@@ -1338,8 +1343,8 @@ module flipper_gx_efb
                                     st         <= ST_TCOPY_RD;
                                 end else begin
                                     c_rgba8_gb <= 1'b0;
-                                    if (c_tx + tw_v >= c_out_w) begin
-                                        if (c_ty + 10'd4 >= c_out_h) begin
+                                    if ({1'b0, c_tx} + {1'b0, tw_v} >= {1'b0, c_out_w}) begin
+                                        if ({1'b0, c_ty} + 11'd4 >= {1'b0, c_out_h}) begin
                                             if (c_clear) begin
                                                 c_cx <= 10'd0; c_cy <= 10'd0;
                                                 st   <= ST_CLEAR_ONLY;
@@ -1379,8 +1384,8 @@ module flipper_gx_efb
                     uram_wcolor   <= c_clr_rgb;
                     uram_walpha   <= c_clr_a;
                     uram_wz       <= c_clr_z;
-                    if (c_cx + 10'd1 >= c_w) begin
-                        if (c_cy + 10'd1 >= c_h) st <= ST_IDLE;
+                    if ({1'b0, c_cx} + 11'd1 >= {1'b0, c_w}) begin
+                        if ({1'b0, c_cy} + 11'd1 >= {1'b0, c_h}) st <= ST_IDLE;
                         else begin c_cy <= c_cy + 10'd1; c_cx <= 10'd0; end
                     end else begin
                         c_cx <= c_cx + 10'd1;

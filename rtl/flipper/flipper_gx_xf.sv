@@ -46,7 +46,8 @@ module flipper_gx_xf
     output gx_vtx_out_t clip_v_res,
 
     output logic        xf_busy,
-    output logic        xf_vp_loaded_out
+    output logic        xf_vp_loaded_out,
+    output logic [7:0]  dbg_xf_st
 );
 
     // -------------------------------------------------------------------------
@@ -551,6 +552,7 @@ module flipper_gx_xf
     assign vtx_out_valid    = vout_valid_reg;
     assign vtx_out          = vout_reg;
     assign xf_busy          = (xst != X_IDLE) || vout_valid_reg;
+    assign dbg_xf_st        = xst;
     assign xf_vp_loaded_out = xf_vp_loaded;
 
     logic signed [25:0] fx_x, fx_y, fx_z, fx_u, fx_v;

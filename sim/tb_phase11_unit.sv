@@ -43,7 +43,8 @@ module tb_phase11_unit
         .vtx_out_valid(xf_vout_v), .vtx_out_ready(xf_vout_r), .vtx_out(xf_vout),
         .clip_req_valid(1'b0), .clip_plane(3'd0), .clip_v_in('0), .clip_v_out('0),
         .clip_resp_valid(clip_resp_v), .clip_v_res(clip_res),
-        .xf_busy(xf_busy), .xf_vp_loaded_out(xf_vp_ld)
+        .xf_busy(xf_busy), .xf_vp_loaded_out(xf_vp_ld),
+        .dbg_xf_st        ()
     );
 
     // ---- DUT 2: flipper_gx_tev ----
@@ -70,7 +71,8 @@ module tb_phase11_unit
         .out_ztex(tev_ztex),
         .tex_req_valid(tex_req_v), .tex_req_map(tex_req_m),
         .tex_req_u(tex_req_u), .tex_req_v(tex_req_v_c),
-        .tex_resp_valid(1'b0), .tex_resp_r(8'd0), .tex_resp_g(8'd0), .tex_resp_b(8'd0), .tex_resp_a(8'd0)
+        .tex_resp_valid(1'b0), .tex_resp_r(8'd0), .tex_resp_g(8'd0), .tex_resp_b(8'd0), .tex_resp_a(8'd0),
+        .dbg_tev_st     ()
     );
 
     // ---- DUT 3: flipper_si ----

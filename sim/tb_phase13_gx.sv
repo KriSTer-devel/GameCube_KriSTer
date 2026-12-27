@@ -200,8 +200,19 @@ module tb_phase13_gx
         .tex_busy        (tex_busy),
         .cp_irq          (cp_irq_unused),
         .pe_token_irq    (pe_tok_unused),
-        .pe_finish_irq   (pe_fin_unused),
-        .cp_ring_full       ()
+        .pe_finish_irq     (pe_fin_unused),
+        .cp_ring_full      (),
+        .dbg_cp_pst        (),
+        .dbg_dl_active     (),
+        .dbg_tri_vreg      (),
+        .dbg_cp_rptr       (),
+        .dbg_cp_wptr       (),
+        .dbg_pe_finish_cnt (),
+        .dbg_cp_cr         (),
+        .dbg_pe_icr        (),
+        .dbg_pend_flags    (),
+        .dbg_gx_tri_cnt    (),
+        .dbg_gx_bp_cnt     ()
     );
 
     flipper_gx_xf u_xf (
@@ -228,7 +239,8 @@ module tb_phase13_gx
         .clip_resp_valid  (clip_resp_valid),
         .clip_v_res       (clip_v_res),
         .xf_busy          (xf_busy),
-        .xf_vp_loaded_out (xf_vp_loaded)
+        .xf_vp_loaded_out (xf_vp_loaded),
+        .dbg_xf_st        ()
     );
 
     flipper_gx_tex u_tex (
@@ -252,7 +264,8 @@ module tb_phase13_gx
         .dma_req    (tex_dma_req),
         .dma_addr   (tex_dma_addr),
         .dma_ready  (tex_dma_ready),
-        .dma_rdata  (tex_dma_rdata)
+        .dma_rdata  (tex_dma_rdata),
+        .dbg_tex_st ()
     );
 
     flipper_gx_tev u_tev (
@@ -288,7 +301,8 @@ module tb_phase13_gx
         .tex_resp_r     (tex_resp_r),
         .tex_resp_g     (tex_resp_g),
         .tex_resp_b     (tex_resp_b),
-        .tex_resp_a     (tex_resp_a)
+        .tex_resp_a     (tex_resp_a),
+        .dbg_tev_st     ()
     );
 
     flipper_gx_efb u_efb (
@@ -343,6 +357,7 @@ module tb_phase13_gx
         .clear_b            (clear_b),
         .clear_z            (clear_z),
         .efb_busy           (efb_busy),
+        .dbg_efb_st         (),
         .cpu_efb_req        (cpu_efb_req),
         .cpu_efb_we         (cpu_efb_we),
         .cpu_efb_addr       (cpu_efb_addr),

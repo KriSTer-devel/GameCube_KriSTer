@@ -124,7 +124,20 @@ module flipper_gx_cp
     output logic        cp_irq,
     output logic        pe_token_irq,
     output logic        pe_finish_irq,
-    output logic        cp_ring_full
+    output logic        cp_ring_full,
+
+    // Phase 16 Live Debug Telemetry
+    output logic [4:0]  dbg_cp_pst,
+    output logic        dbg_dl_active,
+    output logic        dbg_tri_vreg,
+    output logic [24:0] dbg_cp_rptr,
+    output logic [24:0] dbg_cp_wptr,
+    output logic [15:0] dbg_pe_finish_cnt,
+    output logic [7:0]  dbg_cp_cr,
+    output logic [3:0]  dbg_pe_icr,
+    output logic [2:0]  dbg_pend_flags,
+    output logic [31:0] dbg_gx_tri_cnt,
+    output logic [31:0] dbg_gx_bp_cnt
 );
 
     // -------------------------------------------------------------------------
@@ -320,6 +333,9 @@ module flipper_gx_cp
 
     logic [31:0] ring_buf;
     logic [2:0]  ring_buf_cnt;
+    logic        ring_refill_abort;
+    logic [15:0] pe_finish_cnt_r;
+    logic [31:0] gx_tri_cnt_r, gx_bp_cnt_r;
 
     // -------------------------------------------------------------------------
     // Main Command Processor & Vertex Loader State Machine
@@ -542,8 +558,19 @@ module flipper_gx_cp
         .raddr(sh_raddr), .rdata(sh_rdata_bits)
     );
 
-    assign tri_valid = tri_vreg;
-    assign tri_out   = tri_reg;
+    assign tri_valid         = tri_vreg;
+    assign tri_out           = tri_reg;
+    assign dbg_cp_pst        = pst;
+    assign dbg_dl_active     = dl_active;
+    assign dbg_tri_vreg      = tri_vreg;
+    assign dbg_cp_rptr       = cp_rptr_full;
+    assign dbg_cp_wptr       = cp_wptr_full;
+    assign dbg_pe_finish_cnt = pe_finish_cnt_r;
+    assign dbg_cp_cr         = cp_cr[7:0];
+    assign dbg_pe_icr        = pe_icr[3:0];
+    assign dbg_pend_flags    = {pend_finish, pend_copy, pend_token};
+    assign dbg_gx_tri_cnt    = gx_tri_cnt_r;
+    assign dbg_gx_bp_cnt     = gx_bp_cnt_r;
 
     // CP Status Register: bit0=OVF, bit1=UDF, bit2=READ_IDLE, bit3=CMD_IDLE, bit4=BP_INT
     wire cp_is_idle = (pst == P_OP) && !dl_active && !ring_has_data && (ring_buf_cnt == 3'd0) && !fifo_valid && !xf_busy && !efb_busy && !tri_vreg;
@@ -802,7 +829,8 @@ module flipper_gx_cp
             mem_rd_req   <= 1'b0; mem_rd_addr <= 25'd0;
 
             dl_active    <= 1'b0; dl_addr <= 25'd0; dl_rem <= 32'd0; dl_buf <= 32'd0; dl_buf_cnt <= 3'd0;
-            ring_buf     <= 32'd0; ring_buf_cnt <= 3'd0;
+            ring_buf     <= 32'd0; ring_buf_cnt <= 3'd0; ring_refill_abort <= 1'b0;
+            pe_finish_cnt_r <= 16'd0; gx_tri_cnt_r <= 32'd0; gx_bp_cnt_r <= 32'd0;
 
             pst <= P_OP; pst_ret <= P_OP;
             cur_cp_reg <= 8'd0; cur_xf_addr <= 16'd0; cur_xf_words <= 16'd0;
@@ -831,8 +859,10 @@ module flipper_gx_cp
             vtx_out_ready  <= 1'b0;
             clip_req_valid <= 1'b0;
 
-            if (tri_vreg && tri_ready)
-                tri_vreg <= 1'b0;
+            if (tri_vreg && tri_ready) begin
+                tri_vreg     <= 1'b0;
+                gx_tri_cnt_r <= gx_tri_cnt_r + 32'd1;
+            end
 
             // Advance DL / Ring byte buffer whenever popped
             if (strm_pop) begin
@@ -870,7 +900,10 @@ module flipper_gx_cp
                 case (cp_mmio_off[7:0])
                     8'h02: begin
                         cp_cr <= cp_mmio_wdata;
-                        if (!cp_mmio_wdata[0]) ring_buf_cnt <= 3'd0;
+                        if (!cp_mmio_wdata[0]) begin
+                            ring_buf_cnt <= 3'd0;
+                            if (pst == P_RING_REFILL) ring_refill_abort <= 1'b1;
+                        end
                     end
                     8'h20: cp_fifo_base_lo <= cp_mmio_wdata & 16'hFFE0;
                     8'h22: cp_fifo_base_hi <= cp_mmio_wdata & 16'h01FF;
@@ -884,8 +917,8 @@ module flipper_gx_cp
                     8'h32: cp_fifo_dist_hi <= cp_mmio_wdata & 16'h01FF;
                     8'h34: cp_fifo_wptr_lo <= cp_mmio_wdata & 16'hFFE0;
                     8'h36: cp_fifo_wptr_hi <= cp_mmio_wdata & 16'h01FF;
-                    8'h38: begin cp_fifo_rptr_lo <= cp_mmio_wdata & 16'hFFE0; ring_buf_cnt <= 3'd0; end
-                    8'h3A: begin cp_fifo_rptr_hi <= cp_mmio_wdata & 16'h01FF; ring_buf_cnt <= 3'd0; end
+                    8'h38: begin cp_fifo_rptr_lo <= cp_mmio_wdata & 16'hFFE0; ring_buf_cnt <= 3'd0; if (pst == P_RING_REFILL) ring_refill_abort <= 1'b1; end
+                    8'h3A: begin cp_fifo_rptr_hi <= cp_mmio_wdata & 16'h01FF; ring_buf_cnt <= 3'd0; if (pst == P_RING_REFILL) ring_refill_abort <= 1'b1; end
                     8'h3C: cp_fifo_bp_lo   <= cp_mmio_wdata & 16'hFFE0;
                     8'h3E: cp_fifo_bp_hi   <= cp_mmio_wdata & 16'h01FF;
                     default: ;
@@ -935,14 +968,19 @@ module flipper_gx_cp
 
                     P_RING_REFILL: begin
                         if (mem_rd_ready) begin
-                            mem_rd_req   <= 1'b0;
-                            ring_buf     <= mem_rd_rdata;
-                            ring_buf_cnt <= 3'd4;
-                            next_rptr    = cp_rptr_full + 25'd4;
-                            if (next_rptr >= (cp_end_full + 25'd32)) next_rptr = cp_base_full;
-                            cp_fifo_rptr_lo <= next_rptr[15:0];
-                            cp_fifo_rptr_hi <= {7'd0, next_rptr[24:16]};
-                            pst             <= pst_ret;
+                            mem_rd_req <= 1'b0;
+                            if (ring_refill_abort) begin
+                                ring_refill_abort <= 1'b0;
+                                pst               <= P_OP;
+                            end else begin
+                                ring_buf     <= mem_rd_rdata;
+                                ring_buf_cnt <= 3'd4;
+                                next_rptr    = cp_rptr_full + 25'd4;
+                                if (next_rptr >= (cp_end_full + 25'd32)) next_rptr = cp_base_full;
+                                cp_fifo_rptr_lo <= next_rptr[15:0];
+                                cp_fifo_rptr_hi <= {7'd0, next_rptr[24:16]};
+                                pst             <= pst_ret;
+                            end
                         end
                     end
 
@@ -1146,9 +1184,10 @@ module flipper_gx_cp
                                     bp_mask                  <= 24'hFF_FFFF;
 
                                     // Broadcast EVERY merged BP write to XF / TEX / TEV / EFB!
-                                    bp_we  <= 1'b1;
-                                    bp_reg <= bp_id_w;
-                                    bp_val <= bp_merged_w;
+                                    bp_we       <= 1'b1;
+                                    bp_reg      <= bp_id_w;
+                                    bp_val      <= bp_merged_w;
+                                    gx_bp_cnt_r <= gx_bp_cnt_r + 32'd1;
 
                                     case (bp_id_w)
                                         BP_GENMODE:     r_genmode     <= bp_merged_w;
@@ -1210,8 +1249,9 @@ module flipper_gx_cp
                                 copy_wait_busy <= 1'b1;
                             end else begin
                                 if (pend_finish) begin
-                                    pe_icr[3]   <= 1'b1;
-                                    pend_finish <= 1'b0;
+                                    pe_icr[3]       <= 1'b1;
+                                    pend_finish     <= 1'b0;
+                                    pe_finish_cnt_r <= pe_finish_cnt_r + 16'd1;
                                 end
                                 if (pend_token) begin
                                     pe_token       <= pend_token_val;

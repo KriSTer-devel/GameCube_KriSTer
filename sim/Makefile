@@ -208,3 +208,18 @@ obj_phase15_sky_ocean/Vtb_phase13_gx: $(VINC)/verilated.cpp tb_phase13_gx.sv tb_
 
 run_phase15_sky_ocean: obj_phase15_sky_ocean/Vtb_phase13_gx
 	./obj_phase15_sky_ocean/Vtb_phase13_gx
+
+# -----------------------------------------------------------------------------
+# Phase 16 Verification Gate (500-Frame GXDrawDone + Telemetry + AXI4 Quiesce)
+# -----------------------------------------------------------------------------
+obj_phase16_gx_drawdone/Vgamecube_top: $(VINC)/verilated.cpp $(ALL_RTL) tb_phase16_gx_drawdone.cpp common/axi4_ddr4_model.hpp
+	$(VERILATOR) $(VFLAGS) --Mdir obj_phase16_gx_drawdone --top-module gamecube_top \
+		-GENABLE_VI_DMA=0 -GVI_PIX_DIV=4 -GAI_DIV_48KHZ=2250 -GAI_DIV_32KHZ=3375 \
+		-GAI_FRAC_EN=0 -GTB_CLK_DIV=3 -GRTC_CLK_DIV=108000000 \
+		-CFLAGS "-std=c++17 -O2 -I$(CURDIR)" \
+		$(ALL_RTL) tb_phase16_gx_drawdone.cpp
+	$(MAKE) -C obj_phase16_gx_drawdone -f Vgamecube_top.mk VERILATOR_ROOT=$(VROOT) CXX=$(CXX) LINK=$(CXX) -j $(JOBS)
+
+run_phase16_gx_drawdone: obj_phase16_gx_drawdone/Vgamecube_top
+	./obj_phase16_gx_drawdone/Vgamecube_top
+

@@ -201,12 +201,30 @@ module gamecube_top
     output logic [31:0] dbg_r3,
     output logic [31:0] dbg_r4,
     output logic [31:0] dbg_r5,
-    output logic        dbg_halted
+    output logic        dbg_halted,
+
+    // Phase 16 AXI4 Soft-Reset Quiesce & Live GX/PE/CP/MI Debug Telemetry
+    input  logic        axi_quiesce = 1'b0,
+    output logic        axi_idle,
+    output logic [31:0] dbg_gx_stat,
+    output logic [31:0] dbg_cp_rptr,
+    output logic [31:0] dbg_cp_wptr,
+    output logic [31:0] dbg_pe_stat,
+    output logic [31:0] dbg_gx_tri_cnt,
+    output logic [31:0] dbg_gx_bp_cnt,
+    output logic [31:0] dbg_mi_stat
 );
 
     // -------------------------------------------------------------------------
-    // Internal Interconnect Wires
+    // Internal Interconnect Wires & Phase 16 Debug Telemetry Taps
     // -------------------------------------------------------------------------
+    logic [4:0]  dbg_cp_pst, dbg_efb_st, dbg_tex_st;
+    logic [7:0]  dbg_xf_st, dbg_cp_cr;
+    logic [3:0]  dbg_tev_st, dbg_pe_icr, mi_dbg_cpu_b_cnt;
+    logic [2:0]  dbg_pend_flags, mi_dbg_cpu_st, mi_dbg_gx_st;
+    logic        dbg_dl_active, dbg_tri_vreg;
+    logic [24:0] dbg_cp_rptr_w, dbg_cp_wptr_w;
+    logic [15:0] dbg_pe_finish_cnt;
     logic        cpu_bus_req, cpu_bus_we, cpu_bus_cached, cpu_bus_ready;
     logic [2:0]  cpu_bus_size;
     logic [31:0] cpu_bus_addr, cpu_bus_wdata, cpu_bus_rdata;
@@ -775,7 +793,12 @@ module gamecube_top
         .m_axi_dma_rdata        (m_axi_dma_rdata),
         .m_axi_dma_rlast        (m_axi_dma_rlast),
         .m_axi_dma_rvalid       (m_axi_dma_rvalid),
-        .m_axi_dma_rready       (m_axi_dma_rready)
+        .m_axi_dma_rready       (m_axi_dma_rready),
+        .axi_quiesce            (axi_quiesce),
+        .axi_idle               (axi_idle),
+        .dbg_cpu_st             (mi_dbg_cpu_st),
+        .dbg_gx_st              (mi_dbg_gx_st),
+        .dbg_cpu_b_cnt          (mi_dbg_cpu_b_cnt)
     );
 
     // -------------------------------------------------------------------------
@@ -1099,8 +1122,19 @@ module gamecube_top
         .tex_busy        (tex_busy),
         .cp_irq          (irq_cp),
         .pe_token_irq    (irq_pe_token),
-        .pe_finish_irq   (irq_pe_finish),
-        .cp_ring_full    (cp_ring_full)
+        .pe_finish_irq     (irq_pe_finish),
+        .cp_ring_full      (cp_ring_full),
+        .dbg_cp_pst        (dbg_cp_pst),
+        .dbg_dl_active     (dbg_dl_active),
+        .dbg_tri_vreg      (dbg_tri_vreg),
+        .dbg_cp_rptr       (dbg_cp_rptr_w),
+        .dbg_cp_wptr       (dbg_cp_wptr_w),
+        .dbg_pe_finish_cnt (dbg_pe_finish_cnt),
+        .dbg_cp_cr         (dbg_cp_cr),
+        .dbg_pe_icr        (dbg_pe_icr),
+        .dbg_pend_flags    (dbg_pend_flags),
+        .dbg_gx_tri_cnt    (dbg_gx_tri_cnt),
+        .dbg_gx_bp_cnt     (dbg_gx_bp_cnt)
     );
 
     flipper_gx_xf u_gx_xf (
@@ -1127,7 +1161,8 @@ module gamecube_top
         .clip_resp_valid (clip_resp_valid),
         .clip_v_res      (clip_v_res),
         .xf_busy          (xf_busy),
-        .xf_vp_loaded_out (xf_vp_loaded)
+        .xf_vp_loaded_out (xf_vp_loaded),
+        .dbg_xf_st        (dbg_xf_st)
     );
 
     flipper_gx_tex u_gx_tex (
@@ -1151,7 +1186,8 @@ module gamecube_top
         .dma_req     (tex_dma_req),
         .dma_addr    (tex_dma_addr),
         .dma_ready   (tex_dma_ready),
-        .dma_rdata   (tex_dma_rdata)
+        .dma_rdata   (tex_dma_rdata),
+        .dbg_tex_st  (dbg_tex_st)
     );
 
     flipper_gx_tev u_gx_tev (
@@ -1187,7 +1223,8 @@ module gamecube_top
         .tex_resp_r     (tex_resp_r),
         .tex_resp_g     (tex_resp_g),
         .tex_resp_b     (tex_resp_b),
-        .tex_resp_a     (tex_resp_a)
+        .tex_resp_a     (tex_resp_a),
+        .dbg_tev_st     (dbg_tev_st)
     );
 
     flipper_gx_efb u_gx_efb (
@@ -1242,6 +1279,7 @@ module gamecube_top
         .clear_b            (clear_b),
         .clear_z            (clear_z),
         .efb_busy           (efb_busy),
+        .dbg_efb_st         (dbg_efb_st),
         .cpu_efb_req        (cpu_bus_req && is_efb_space && !l2_wr_posted),
         .cpu_efb_we         (cpu_bus_we),
         .cpu_efb_addr       (cpu_bus_addr[23:0]),
@@ -1254,5 +1292,13 @@ module gamecube_top
         .dma_wdata          (gx_dma_wdata),
         .dma_ready          (gx_dma_ready)
     );
+
+    assign dbg_gx_stat = {dbg_cp_pst, dbg_efb_st, dbg_xf_st, dbg_tex_st, dbg_tev_st,
+                          dbg_dl_active, efb_busy, xf_busy, tex_busy, dbg_tri_vreg};
+    assign dbg_cp_rptr = {7'd0, dbg_cp_rptr_w};
+    assign dbg_cp_wptr = {7'd0, dbg_cp_wptr_w};
+    assign dbg_pe_stat = {dbg_pe_finish_cnt, dbg_cp_cr, dbg_pe_icr, dbg_pend_flags, cp_ring_full};
+    assign dbg_mi_stat = {wgp_level, 4'd0, mi_dbg_cpu_b_cnt, 5'd0, axi_idle,
+                          gx_dma_owner, gx_rd_owner, mi_dbg_cpu_st, mi_dbg_gx_st};
 
 endmodule

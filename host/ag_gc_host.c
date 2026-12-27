@@ -123,6 +123,13 @@
 #define REG_DBG_AUDIO      (0x58 / 4)
 #define REG_AUD_FIFO_DATA  (0x5C / 4)
 #define REG_AUD_FIFO_STAT  (0x60 / 4) /* [31:16]=peak_abs_pcm, [15:0]=sample_cnt */
+#define REG_DBG_GX_STAT    (0x64 / 4) /* {cp_pst[4:0], efb_st[4:0], xf_st[7:0], tex_st[4:0], tev_st[3:0], dl, efb_b, xf_b, tex_b, tri_v} */
+#define REG_DBG_CP_RPTR    (0x68 / 4)
+#define REG_DBG_CP_WPTR    (0x6C / 4)
+#define REG_DBG_PE_STAT    (0x70 / 4) /* {pe_finish_cnt[15:0], cp_cr[7:0], pe_icr[3:0], pend_fin, pend_cpy, pend_tok, ring_full} */
+#define REG_DBG_GX_TRI_CNT (0x74 / 4)
+#define REG_DBG_GX_BP_CNT  (0x78 / 4)
+#define REG_DBG_MI_STAT    (0x7C / 4)
 
 static volatile int g_run = 1;
 static void on_sig(int s) { (void)s; g_run = 0; }
@@ -1197,12 +1204,16 @@ int main(int argc, char **argv) {
             double fps = (elapsed > 0.01) ? ((double)frames_total / elapsed) : 0.0;
             uint32_t dim = mmio[REG_VI_DIM];
             uint32_t aud_dbg = mmio[REG_DBG_AUDIO];
-            printf("[ag_gc_host] t=%.1fs PC=0x%08X insns=%u DSP_PC=0x%04X VI=%ux%u frames=%llu (%.2f fps) crc=0x%08X AUD=%u/%u DI_rds=%llu (hit=%llu/%llu) AXI_ERR=%u\n",
+            uint32_t gx_st   = mmio[REG_DBG_GX_STAT];
+            uint32_t pe_st   = mmio[REG_DBG_PE_STAT];
+            uint32_t tri_cnt = mmio[REG_DBG_GX_TRI_CNT];
+            printf("[ag_gc_host] t=%.1fs PC=0x%08X insns=%u DSP_PC=0x%04X VI=%ux%u frames=%llu (%.2f fps) crc=0x%08X AUD=%u/%u DI_rds=%llu (hit=%llu/%llu) GX=0x%08X PE_FIN=%u TRI=%u AXI_ERR=%u\n",
                    elapsed, mmio[REG_DBG_PC], mmio[REG_DBG_INSNS], mmio[REG_DBG_DSP_PC] & 0xFFFFU,
                    dim >> 16, dim & 0xFFFFU, (unsigned long long)frames_total, fps, mmio[REG_VI_CRC],
                    aud_dbg & 0xFFFFU, aud_dbg >> 16,
                    (unsigned long long)di_reads, (unsigned long long)g_iso_hits,
-                   (unsigned long long)(g_iso_hits + g_iso_misses), (st >> 1) & 1U);
+                   (unsigned long long)(g_iso_hits + g_iso_misses),
+                   gx_st, (pe_st >> 16) & 0xFFFFU, tri_cnt, (st >> 1) & 1U);
             fflush(stdout);
             ts_last = ts_now;
             if (run_secs > 0 && elapsed >= (double)run_secs) break;

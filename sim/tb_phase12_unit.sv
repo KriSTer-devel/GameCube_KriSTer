@@ -69,6 +69,7 @@ module tb_phase12_unit
         .copy_dst_addr(25'd0), .copy_stride(16'd1280),
         .clear_a(8'hFF), .clear_r(8'd0), .clear_g(8'd0), .clear_b(8'd0), .clear_z(24'hFF_FFFF),
         .efb_busy(efb_busy),
+        .dbg_efb_st     (),
         .cpu_efb_req(cpu_req), .cpu_efb_we(cpu_we), .cpu_efb_addr(cpu_addr),
         .cpu_efb_wdata(cpu_wdata), .cpu_efb_ready(cpu_rdy), .cpu_efb_rdata(cpu_rdata),
         .dma_req(dma_req), .dma_we(dma_we), .dma_addr(dma_addr), .dma_wdata(dma_wdata), .dma_ready(1'b1)
@@ -94,7 +95,8 @@ module tb_phase12_unit
         .vtx_out_valid(xf_vout_v), .vtx_out_ready(1'b1), .vtx_out(xf_vout),
         .clip_req_valid(clip_req), .clip_plane(3'd0), .clip_v_in(clip_in), .clip_v_out(clip_out),
         .clip_resp_valid(clip_resp), .clip_v_res(clip_res),
-        .xf_busy(xf_busy), .xf_vp_loaded_out(xf_vp_ld)
+        .xf_busy(xf_busy), .xf_vp_loaded_out(xf_vp_ld),
+        .dbg_xf_st        ()
     );
 
     // ---- DUT 3: flipper_si ----
