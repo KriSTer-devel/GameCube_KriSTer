@@ -324,6 +324,8 @@ module flipper_gx_cp
     wire [24:0] cp_base_full = {cp_fifo_base_hi[8:0], cp_fifo_base_lo};
     wire [24:0] cp_end_full  = {cp_fifo_end_hi[8:0],  cp_fifo_end_lo};
     wire        ring_has_data = cp_cr[0] && (cp_rptr_full != cp_wptr_full);
+    wire        cp_rptr_wr    = cp_mmio_req && cp_mmio_we &&
+                                (cp_mmio_off[7:0] == 8'h38 || cp_mmio_off[7:0] == 8'h3A);
     wire [24:0] cp_ring_size  = (cp_end_full >= cp_base_full) ? (cp_end_full - cp_base_full + 25'd32) : 25'd0;
     wire [24:0] cp_rw_dist    = (cp_wptr_full >= cp_rptr_full) ? (cp_wptr_full - cp_rptr_full)
                                                                : (cp_ring_size - (cp_rptr_full - cp_wptr_full));
@@ -394,7 +396,7 @@ module flipper_gx_cp
             strm_valid = (dl_buf_cnt != 3'd0);
             strm_byte  = dl_buf[31:24];
         end else if (ring_buf_cnt != 3'd0) begin
-            strm_valid = 1'b1;
+            strm_valid = cp_cr[0];
             strm_byte  = ring_buf[31:24];
         end else if (ring_has_data) begin
             strm_valid = 1'b0; // triggers P_RING_REFILL
@@ -899,11 +901,8 @@ module flipper_gx_cp
             if (cp_mmio_req && cp_mmio_we) begin
                 case (cp_mmio_off[7:0])
                     8'h02: begin
+                        // Pause/resume GP_READ_EN losslessly without discarding buffered ring_buf bytes
                         cp_cr <= cp_mmio_wdata;
-                        if (!cp_mmio_wdata[0]) begin
-                            ring_buf_cnt <= 3'd0;
-                            if (pst == P_RING_REFILL) ring_refill_abort <= 1'b1;
-                        end
                     end
                     8'h20: cp_fifo_base_lo <= cp_mmio_wdata & 16'hFFE0;
                     8'h22: cp_fifo_base_hi <= cp_mmio_wdata & 16'h01FF;
@@ -917,8 +916,26 @@ module flipper_gx_cp
                     8'h32: cp_fifo_dist_hi <= cp_mmio_wdata & 16'h01FF;
                     8'h34: cp_fifo_wptr_lo <= cp_mmio_wdata & 16'hFFE0;
                     8'h36: cp_fifo_wptr_hi <= cp_mmio_wdata & 16'h01FF;
-                    8'h38: begin cp_fifo_rptr_lo <= cp_mmio_wdata & 16'hFFE0; ring_buf_cnt <= 3'd0; if (pst == P_RING_REFILL) ring_refill_abort <= 1'b1; end
-                    8'h3A: begin cp_fifo_rptr_hi <= cp_mmio_wdata & 16'h01FF; ring_buf_cnt <= 3'd0; if (pst == P_RING_REFILL) ring_refill_abort <= 1'b1; end
+                    8'h38, 8'h3A: begin
+                        if (cp_mmio_off[7:0] == 8'h38)
+                            cp_fifo_rptr_lo <= cp_mmio_wdata & 16'hFFE0;
+                        else
+                            cp_fifo_rptr_hi <= cp_mmio_wdata & 16'h01FF;
+                        // Explicit CP_FIFO_RPTR write resets parser cleanly to P_OP
+                        ring_buf_cnt <= 3'd0;
+                        dl_active    <= 1'b0;
+                        dl_rem       <= 32'd0;
+                        dl_buf_cnt   <= 3'd0;
+                        q2_pend      <= 1'b0;
+                        bcnt         <= 4'd0;
+                        prim_rem     <= 16'd0;
+                        bp_mask      <= 24'hFF_FFFF;
+                        if (pst == P_RING_REFILL || pst == P_DL_REFILL ||
+                            pst == P_INDX_RD     || pst == P_VTX_IDX_FETCH)
+                            ring_refill_abort <= 1'b1;
+                        else
+                            pst <= P_OP;
+                    end
                     8'h3C: cp_fifo_bp_lo   <= cp_mmio_wdata & 16'hFFE0;
                     8'h3E: cp_fifo_bp_hi   <= cp_mmio_wdata & 16'h01FF;
                     default: ;
@@ -943,7 +960,9 @@ module flipper_gx_cp
             end
 
             // Automatic Display List or Ring FIFO Refill interception when parser needs a byte
-            if (parser_wants_byte && dl_active && (dl_buf_cnt == 3'd0) && (dl_rem != 32'd0)) begin
+            if (cp_rptr_wr) begin
+                // Let CP_FIFO_RPTR write take priority cleanly without starting a new refill
+            end else if (parser_wants_byte && dl_active && (dl_buf_cnt == 3'd0) && (dl_rem != 32'd0)) begin
                 mem_rd_req  <= 1'b1;
                 mem_rd_addr <= dl_addr;
                 pst_ret     <= pst;
@@ -959,17 +978,22 @@ module flipper_gx_cp
                     P_DL_REFILL: begin
                         if (mem_rd_ready) begin
                             mem_rd_req <= 1'b0;
-                            dl_buf     <= mem_rd_rdata;
-                            dl_buf_cnt <= 3'd4;
-                            dl_addr    <= dl_addr + 25'd4;
-                            pst        <= pst_ret;
+                            if (ring_refill_abort || cp_rptr_wr) begin
+                                ring_refill_abort <= 1'b0;
+                                pst               <= P_OP;
+                            end else begin
+                                dl_buf     <= mem_rd_rdata;
+                                dl_buf_cnt <= 3'd4;
+                                dl_addr    <= dl_addr + 25'd4;
+                                pst        <= pst_ret;
+                            end
                         end
                     end
 
                     P_RING_REFILL: begin
                         if (mem_rd_ready) begin
                             mem_rd_req <= 1'b0;
-                            if (ring_refill_abort) begin
+                            if (ring_refill_abort || cp_rptr_wr) begin
                                 ring_refill_abort <= 1'b0;
                                 pst               <= P_OP;
                             end else begin
@@ -1051,7 +1075,7 @@ module flipper_gx_cp
                         if (strm_valid) begin
                             accum32 <= {accum32[23:0], strm_byte};
                             if (bcnt == 4'd3) begin
-                                cur_xf_words <= {accum32[23:8]} + 16'd1; // length - 1 in [31:16]
+                                cur_xf_words <= {12'd0, accum32[11:8]} + 16'd1; // 4-bit length - 1 (max 16 words)
                                 cur_xf_addr  <= {accum32[7:0], strm_byte};
                                 bcnt         <= 4'd0;
                                 accum32      <= 32'd0;
@@ -1108,6 +1132,11 @@ module flipper_gx_cp
 
                     P_INDX_RD: begin
                         if (mem_rd_ready) begin
+                            if (ring_refill_abort || cp_rptr_wr) begin
+                                mem_rd_req        <= 1'b0;
+                                ring_refill_abort <= 1'b0;
+                                pst               <= P_OP;
+                            end else begin
                             xf_we       <= 1'b1;
                             xf_addr     <= cur_xf_addr;
                             xf_wdata    <= mem_rd_rdata;
@@ -1120,6 +1149,7 @@ module flipper_gx_cp
                                 indx_mem_addr  <= indx_mem_addr + 25'd4;
                                 mem_rd_addr    <= indx_mem_addr + 25'd4;
                                 mem_rd_req     <= 1'b1;
+                            end
                             end
                         end
                     end
@@ -1490,6 +1520,11 @@ module flipper_gx_cp
                     // Indexed Vertex Array Byte Fetcher (handles any alignment & 1..12B sizes!)
                     P_VTX_IDX_FETCH: begin
                         if (mem_rd_ready) begin
+                            if (ring_refill_abort || cp_rptr_wr) begin
+                                mem_rd_req        <= 1'b0;
+                                ring_refill_abort <= 1'b0;
+                                pst               <= P_OP;
+                            end else begin
                             logic [95:0] nb_buf;
                             logic [5:0]  rem_n;
                             logic [2:0]  avail_b, take_b;
@@ -1574,6 +1609,7 @@ module flipper_gx_cp
                                 idx_fetch_addr <= idx_fetch_addr + 25'd4;
                                 mem_rd_addr    <= idx_fetch_addr + 25'd4;
                                 mem_rd_req     <= 1'b1;
+                            end
                             end
                         end
                     end

@@ -63,6 +63,7 @@ module gekko_wgp #(
     logic [2:0]  burst_word;   // 0..7
     logic [1:0]  pack_byte;    // 0..3
     logic [31:0] word_buf;
+    logic        flush_pend;
 
     assign cpu_wr_ready  = (count <= (FIFO_DEPTH - 8));
     assign wgp_level     = (count > 255) ? 8'hFF : count[7:0];
@@ -149,17 +150,21 @@ module gekko_wgp #(
             burst_word     <= 3'd0;
             pack_byte      <= 2'd0;
             word_buf       <= 32'd0;
+            flush_pend     <= 1'b0;
         end else begin
             burst32_pulse <= 1'b0;
 
-            if (wgp_flush && dma_st == WDMA_IDLE) begin
+            if ((wgp_flush || flush_pend) && dma_st == WDMA_IDLE) begin
                 wr_ptr         <= '0;
                 rd_ptr         <= '0;
                 count          <= '0;
                 burst_byte_cnt <= '0;
+                flush_pend     <= 1'b0;
             end else begin
-                if (wgp_flush)
+                if (wgp_flush) begin
                     burst_byte_cnt <= '0;
+                    flush_pend     <= 1'b1;
+                end
 
                 if (do_push) begin
                     logic [5:0] next_bbc;
@@ -185,7 +190,7 @@ module gekko_wgp #(
             case (dma_st)
                 WDMA_IDLE: begin
                     dma_req <= 1'b0;
-                    if (pi_fifo_en && !wgp_flush && !cp_ring_full && (count >= (ADDR_W+1)'(32))) begin
+                    if (pi_fifo_en && !wgp_flush && !flush_pend && !cp_ring_full && (count >= (ADDR_W+1)'(32))) begin
                         burst_base <= {pi_fifo_wptr[24:5], 5'b00000};
                         burst_word <= 3'd0;
                         pack_byte  <= 2'd0;
