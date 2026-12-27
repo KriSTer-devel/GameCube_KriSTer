@@ -175,6 +175,7 @@ module gamecube_top
 
     // 48/32 kHz Stereo 16-bit Signed PCM Audio Output (from 100% PL Flipper DSP + AI)
     output logic        audio_valid,
+    output logic        audio_rate_32k,
     output logic signed [15:0] audio_l,
     output logic signed [15:0] audio_r,
 
@@ -891,6 +892,7 @@ module gamecube_top
     // Flipper Audio Interface (AI 0xCC00_6C00) & 100% PL Macronix DSP (0xCC00_5000)
     // -------------------------------------------------------------------------
     logic       ai_sample_tick, ai_dsp_rate_32k;
+    assign audio_rate_32k = ai_dsp_rate_32k;
     logic [7:0] ai_vol_l, ai_vol_r;
 
     flipper_ai #(

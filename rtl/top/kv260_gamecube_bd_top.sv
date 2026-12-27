@@ -368,7 +368,7 @@ module kv260_gamecube_bd_top (
     wire [31:0] di_host_disc_off_words, di_host_mem_addr, di_host_length;
     wire        uart_valid;
     wire [7:0]  uart_char;
-    wire        audio_valid;
+    wire        audio_valid, audio_rate_32k;
     wire signed [15:0] audio_l, audio_r;
     wire [15:0] dbg_dsp_pc;
     wire [31:0] dbg_dsp_insns;
@@ -382,6 +382,19 @@ module kv260_gamecube_bd_top (
     wire [15:0] aud_abs_l = audio_l[15] ? (-audio_l) : audio_l;
     wire [15:0] aud_abs_r = audio_r[15] ? (-audio_r) : audio_r;
     wire [15:0] aud_abs_m = (aud_abs_l > aud_abs_r) ? aud_abs_l : aud_abs_r;
+
+    // 2048-frame Stereo S16_LE PCM BRAM FIFO (2 RAMB36E2) for ALSA DPDMA (/dev/snd/pcmC0D0p)
+    (* ram_style = "block" *) reg [31:0] aud_fifo_mem [0:2047];
+    reg  [10:0] aud_fifo_wr_ptr;
+    reg  [10:0] aud_fifo_rd_ptr;
+    reg  [11:0] aud_fifo_cnt;
+    reg  [7:0]  aud_fifo_ovf;
+    reg  [31:0] aud_fifo_q;
+    wire [31:0] aud_pcm_word = {audio_r, audio_l};
+    wire        aud_fifo_pop = s_axi_arvalid && s_axi_arready && (s_axi_araddr[7:2] == 6'h17) && (aud_fifo_cnt != 12'd0);
+    wire        aud_fifo_push = audio_valid && gc_run_en;
+    wire        aud_fifo_can_push = (aud_fifo_cnt < 12'd2048) || aud_fifo_pop;
+    wire [10:0] aud_rd_addr_next = aud_fifo_pop ? (aud_fifo_rd_ptr + 11'd1) : aud_fifo_rd_ptr;
 
     // Strict hardware DDR4 aperture clamp inside 0x4000_0000..0x43FF_FFFF (64 MB reserved PL DDR4!)
     assign m_axi_mem_awaddr = 32'h4000_0000 | (gc_axi_awaddr & 32'h03FF_FFFF);
@@ -429,6 +442,11 @@ module kv260_gamecube_bd_top (
             gc_insns_cnt       <= 32'd0;
             aud_sample_cnt     <= 16'd0;
             aud_peak_abs       <= 16'd0;
+            aud_fifo_wr_ptr    <= 11'd0;
+            aud_fifo_rd_ptr    <= 11'd0;
+            aud_fifo_cnt       <= 12'd0;
+            aud_fifo_ovf       <= 8'd0;
+            aud_fifo_q         <= 32'd0;
             uart_wr_ptr        <= 6'd0;
             uart_rd_ptr        <= 6'd0;
         end else begin
@@ -441,6 +459,34 @@ module kv260_gamecube_bd_top (
             if (audio_valid) begin
                 aud_sample_cnt <= aud_sample_cnt + 16'd1;
                 if (aud_abs_m > aud_peak_abs) aud_peak_abs <= aud_abs_m;
+            end
+            if (!gc_run_en) begin
+                aud_fifo_wr_ptr <= 11'd0;
+                aud_fifo_rd_ptr <= 11'd0;
+                aud_fifo_cnt    <= 12'd0;
+                aud_fifo_ovf    <= 8'd0;
+                aud_fifo_q      <= 32'd0;
+            end else begin
+                if (aud_fifo_push) begin
+                    if (aud_fifo_can_push) begin
+                        aud_fifo_mem[aud_fifo_wr_ptr] <= aud_pcm_word;
+                        aud_fifo_wr_ptr <= aud_fifo_wr_ptr + 11'd1;
+                    end else begin
+                        aud_fifo_ovf <= aud_fifo_ovf + 8'd1;
+                    end
+                end
+                if (aud_fifo_pop)
+                    aud_fifo_rd_ptr <= aud_fifo_rd_ptr + 11'd1;
+                case ({aud_fifo_push && aud_fifo_can_push, aud_fifo_pop})
+                    2'b10: aud_fifo_cnt <= aud_fifo_cnt + 12'd1;
+                    2'b01: aud_fifo_cnt <= aud_fifo_cnt - 12'd1;
+                    default: ;
+                endcase
+                if ((aud_fifo_cnt == 12'd0 && aud_fifo_push) ||
+                    (aud_fifo_cnt == 12'd1 && aud_fifo_pop && aud_fifo_push))
+                    aud_fifo_q <= aud_pcm_word;
+                else
+                    aud_fifo_q <= aud_fifo_mem[aud_rd_addr_next];
             end
             if ((m_axi_mem_bvalid && m_axi_mem_bresp != 2'b00) ||
                 (m_axi_mem_rvalid && m_axi_mem_rresp != 2'b00) ||
@@ -540,6 +586,8 @@ module kv260_gamecube_bd_top (
                         s_axi_rdata  <= {aud_peak_abs, aud_sample_cnt};
                         aud_peak_abs <= 16'd0;
                     end
+                    6'h17: s_axi_rdata <= (aud_fifo_cnt != 12'd0) ? aud_fifo_q : 32'd0; // 0x5C REG_AUD_FIFO_DATA
+                    6'h18: s_axi_rdata <= {7'd0, aud_fifo_ovf, audio_rate_32k, 4'd0, aud_fifo_cnt}; // 0x60 REG_AUD_FIFO_STAT
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
@@ -702,6 +750,7 @@ module kv260_gamecube_bd_top (
         .uart_char              (uart_char),
 
         .audio_valid            (audio_valid),
+        .audio_rate_32k         (audio_rate_32k),
         .audio_l                (audio_l),
         .audio_r                (audio_r),
 

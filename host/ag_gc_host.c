@@ -30,6 +30,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sound/asound.h>
+#include <sys/ioctl.h>
 #include <linux/joystick.h>
 #include <linux/input-event-codes.h>
 
@@ -116,7 +120,9 @@
 #define REG_UART_FIFO      (0x48 / 4) /* [8]=valid, [7:0]=char */
 #define REG_VI_DIM         (0x50 / 4) /* [31:16]=W, [15:0]=H */
 #define REG_VI_CRC         (0x54 / 4)
-#define REG_DBG_AUDIO      (0x58 / 4) /* [31:16]=peak_abs_pcm, [15:0]=sample_cnt */
+#define REG_DBG_AUDIO      (0x58 / 4)
+#define REG_AUD_FIFO_DATA  (0x5C / 4)
+#define REG_AUD_FIFO_STAT  (0x60 / 4) /* [31:16]=peak_abs_pcm, [15:0]=sample_cnt */
 
 static volatile int g_run = 1;
 static void on_sig(int s) { (void)s; g_run = 0; }
@@ -388,30 +394,10 @@ static int dp_enable_live_video(int memfd, dp_live_state_t *s) {
     for (int i = 0; i < 3; i++) s->bl_in2_off[i]   = s->blend[V_BLEND_IN2CSC_OFFSET0 + i];
 
     s->avbuf[AV_BUF_SRST_REG] = 0x2u;
-    s->avbuf[AV_BUF_CLK_SRC]  = 0x0u; /* PL live video clock + PL live audio clock (dp_s_axis_audio_clk) + PL timing */
+    s->avbuf[AV_BUF_CLK_SRC]  = 0x2u; /* PL live video clock, PS audio clock (ALSA zynqmp_dp_audio) */
     s->avbuf[AV_BUF_LIVE_VID_CONFIG] = 0x1u; /* RGB 8bpc */
     for (int i = 0; i < 3; i++) s->avbuf[AV_BUF_LIVE_VID_SF0 + i] = 0x10101u;
-    s->avbuf[AV_BUF_OUTPUT] = 0x00u; /* VID1/2=PL live, AUD1=PL live S_AXIS_AUDIO */
-
-    /* Configure ZynqMP DisplayPort TX Live Audio (2ch 48 kHz L-PCM from PL S_AXIS_AUDIO) */
-    uint32_t link_bw = s->dptx[DP_TX_LINK_BW_SET] & 0xFFu;
-    if (link_bw == 0) link_bw = 0x14u; /* default HBR2 5.4 Gbps (540 MHz ls_clk) */
-    uint64_t ls_clk = (uint64_t)link_bw * 27000000ULL;
-    uint32_t n_aud  = 32768u;
-    uint32_t m_aud  = (uint32_t)(((uint64_t)24545455ULL * (uint64_t)n_aud + (ls_clk / 2ULL)) / ls_clk);
-    s->dptx[DP_TX_AUDIO_CONTROL]  = 0x0u;
-    s->dptx[DP_TX_AUDIO_CHANNELS] = 0x1u; /* 2 channels (N-1) */
-    s->dptx[DP_TX_M_AUD]          = m_aud;
-    s->dptx[DP_TX_N_AUD]          = n_aud;
-    /* CEA-861 Audio InfoFrame SDP: HB0=0x00, HB1=0x84, HB2=0x1B, HB3=0x48; DB0=0x01 (2ch) */
-    s->dptx[DP_TX_AUDIO_INFO_DATA0 + 0] = 0x481B8400u;
-    s->dptx[DP_TX_AUDIO_INFO_DATA0 + 1] = 0x00000001u;
-    for (int i = 2; i < 8; i++) s->dptx[DP_TX_AUDIO_INFO_DATA0 + i] = 0x0u;
-    /* Unmute ZynqMP DisplayPort Audio Mixer (0xFD4AC000): release soft reset & set 1.0x gain */
-    s->aud[AUD_SOFT_RESET]        = s->aud_srst & ~0x1u;
-    s->aud[AUD_MIXER_META_DATA]   = 0x0u; /* pass through PL IEC 60958 channel status */
-    s->aud[AUD_MIXER_VOLUME]      = AUD_MIXER_VOLUME_NO_SCALE;
-    s->dptx[DP_TX_AUDIO_CONTROL]  = 0x1u; /* Enable DP TX Audio */
+    s->avbuf[AV_BUF_OUTPUT] = 0x10u; /* VID1/2=PL live, AUD1=Memory (ALSA DPDMA pcmC0D0p) */
 
     s->blend[V_BLEND_OUTPUT_VID_FMT]   = 0x0u;
     s->blend[V_BLEND_LAYER0_CTRL]      = 0x2u;
@@ -430,9 +416,8 @@ static int dp_enable_live_video(int memfd, dp_live_state_t *s) {
     usleep(1000);
     s->avbuf[AV_BUF_SRST_REG] = 0x0u;
     s->active = true;
-    printf("[ag_gc_host] DisplayPort switched to PL Live Video + Live Audio (AV_OUT=0x%08X CLK=0x%X AUD_CTRL=0x%X AUD_VOL=0x%08X M=%u N=%u BW=0x%02X)\n",
-           s->avbuf[AV_BUF_OUTPUT], s->avbuf[AV_BUF_CLK_SRC], s->dptx[DP_TX_AUDIO_CONTROL],
-           s->aud[AUD_MIXER_VOLUME], m_aud, n_aud, link_bw);
+    printf("[ag_gc_host] DisplayPort switched to PL Live Video + ALSA DPDMA Audio (AV_OUT=0x%08X CLK=0x%X)\n",
+           s->avbuf[AV_BUF_OUTPUT], s->avbuf[AV_BUF_CLK_SRC]);
     return 0;
 }
 
@@ -456,15 +441,7 @@ static void dp_restore_fb(dp_live_state_t *s) {
         s->blend[V_BLEND_IN1CSC_OFFSET0 + i] = s->bl_in1_off[i];
         s->blend[V_BLEND_IN2CSC_OFFSET0 + i] = s->bl_in2_off[i];
     }
-    s->dptx[DP_TX_AUDIO_CONTROL]  = 0x0u;
-    s->dptx[DP_TX_AUDIO_CHANNELS] = s->dp_aud_ch;
-    s->dptx[DP_TX_M_AUD]          = s->dp_m_aud;
-    s->dptx[DP_TX_N_AUD]          = s->dp_n_aud;
-    for (int i = 0; i < 8; i++) s->dptx[DP_TX_AUDIO_INFO_DATA0 + i] = s->dp_aud_info[i];
-    s->dptx[DP_TX_AUDIO_CONTROL]  = s->dp_aud_ctrl;
-    s->aud[AUD_MIXER_VOLUME]      = s->aud_vol;
-    s->aud[AUD_MIXER_META_DATA]   = s->aud_meta;
-    s->aud[AUD_SOFT_RESET]        = s->aud_srst;
+    /* Audio registers remain owned by Linux zynqmp_dp_audio */
     usleep(1000);
     s->avbuf[AV_BUF_SRST_REG] = 0x0u;
     munmap((void *)s->dptx,  0x1000);
@@ -473,6 +450,189 @@ static void dp_restore_fb(dp_live_state_t *s) {
     munmap((void *)s->aud,   0x1000);
     s->active = false;
     printf("[ag_gc_host] DisplayPort cleanly restored to Linux fb0.\n");
+}
+
+/* ============================================================================
+ * ALSA DPDMA (/dev/snd/pcmC0D0p) Real-Time Playback Thread (Zero libasound!)
+ * Drains PL 2048-frame Stereo S16_LE PCM FIFO (0x5C/0x60) -> 48 kHz HDMI Audio.
+ * Supports both GameCube 32 kHz (2:3 linear resampling) and 48 kHz (1:1).
+ * ============================================================================ */
+#define ALSA_PERIOD_FRAMES 384u
+#define ALSA_PERIODS       8u
+#define ALSA_BUFFER_FRAMES (ALSA_PERIOD_FRAMES * ALSA_PERIODS)
+
+typedef struct {
+    volatile uint32_t *mmio;
+    volatile bool      run;
+    bool               started;
+    pthread_t          tid;
+    uint64_t           frames_written;
+    uint32_t           xruns;
+} alsa_audio_ctx_t;
+
+static void alsa_mask_set(struct snd_mask *m, unsigned int bit) {
+    m->bits[bit / 32] |= (1u << (bit % 32));
+}
+
+static void alsa_interval_set(struct snd_interval *i, unsigned int val) {
+    i->min = val; i->max = val; i->openmin = 0; i->openmax = 0; i->integer = 1; i->empty = 0;
+}
+
+static int alsa_open_pcm(void) {
+    int fd = open("/dev/snd/pcmC0D0p", O_RDWR);
+    if (fd < 0) {
+        fprintf(stderr, "[ag_gc_host] WARNING: open /dev/snd/pcmC0D0p failed: %s\n", strerror(errno));
+        return -1;
+    }
+    struct snd_pcm_hw_params hp;
+    memset(&hp, 0, sizeof(hp));
+    for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; i++)
+        memset(hp.masks[i].bits, 0xFF, sizeof(hp.masks[i].bits));
+    for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL; i++) {
+        hp.intervals[i].min = 0;
+        hp.intervals[i].max = ~0u;
+    }
+    hp.rmask = ~0u;
+    hp.cmask = 0;
+
+    memset(&hp.masks[SNDRV_PCM_HW_PARAM_ACCESS - SNDRV_PCM_HW_PARAM_FIRST_MASK], 0, sizeof(struct snd_mask));
+    alsa_mask_set(&hp.masks[SNDRV_PCM_HW_PARAM_ACCESS - SNDRV_PCM_HW_PARAM_FIRST_MASK], SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+    memset(&hp.masks[SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK], 0, sizeof(struct snd_mask));
+    alsa_mask_set(&hp.masks[SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK], SNDRV_PCM_FORMAT_S16_LE);
+
+    alsa_interval_set(&hp.intervals[SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL], 2);
+    alsa_interval_set(&hp.intervals[SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL], 48000);
+    alsa_interval_set(&hp.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL], ALSA_PERIOD_FRAMES);
+    alsa_interval_set(&hp.intervals[SNDRV_PCM_HW_PARAM_PERIODS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL], ALSA_PERIODS);
+
+    if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hp) < 0) {
+        fprintf(stderr, "[ag_gc_host] WARNING: ALSA HW_PARAMS failed: %s\n", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    struct snd_pcm_sw_params sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
+    sp.period_step = 1;
+    sp.avail_min = ALSA_PERIOD_FRAMES;
+    sp.start_threshold = ALSA_PERIOD_FRAMES * 2u;
+    sp.stop_threshold = ALSA_BUFFER_FRAMES;
+    sp.boundary = ALSA_BUFFER_FRAMES * 1024u;
+    if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sp) < 0 ||
+        ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
+        fprintf(stderr, "[ag_gc_host] WARNING: ALSA SW_PARAMS/PREPARE failed: %s\n", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void *alsa_audio_thread(void *arg) {
+    alsa_audio_ctx_t *ctx = (alsa_audio_ctx_t *)arg;
+    struct sched_param sp_rt;
+    sp_rt.sched_priority = 20;
+    (void)pthread_setschedparam(pthread_self(), SCHED_RR, &sp_rt);
+
+    int fd = alsa_open_pcm();
+    if (fd < 0) return NULL;
+    printf("[ag_gc_host] ALSA /dev/snd/pcmC0D0p streaming 48 kHz stereo PCM from PL FIFO (%u-frame period x %u)\n",
+           ALSA_PERIOD_FRAMES, ALSA_PERIODS);
+
+    uint32_t out_buf[ALSA_PERIOD_FRAMES];
+    int16_t  in_l[257], in_r[257];
+    int16_t  prev_l = 0, prev_r = 0;
+
+    while (ctx->run) {
+        uint32_t st = ctx->mmio[REG_AUD_FIFO_STAT];
+        uint32_t cnt = st & 0xFFFu;
+        bool is_32k = ((st >> 16) & 1u) != 0;
+        uint32_t need = is_32k ? 256u : ALSA_PERIOD_FRAMES;
+
+        if (cnt < need) {
+            usleep(1000);
+            continue;
+        }
+        /* Gentle 1-frame slip if PL clock drifts slightly ahead of PS 48 kHz */
+        if (cnt > 1024u) {
+            (void)ctx->mmio[REG_AUD_FIFO_DATA];
+        }
+
+        if (is_32k) {
+            in_l[0] = prev_l;
+            in_r[0] = prev_r;
+            for (uint32_t i = 0; i < 256u; i++) {
+                uint32_t w = ctx->mmio[REG_AUD_FIFO_DATA];
+                in_l[i + 1] = (int16_t)(w & 0xFFFFu);
+                in_r[i + 1] = (int16_t)(w >> 16);
+            }
+            prev_l = in_l[256];
+            prev_r = in_r[256];
+            for (uint32_t k = 0; k < 128u; k++) {
+                int32_t l0 = in_l[2*k],     r0 = in_r[2*k];
+                int32_t l1 = in_l[2*k + 1], r1 = in_r[2*k + 1];
+                int32_t l2 = in_l[2*k + 2], r2 = in_r[2*k + 2];
+                int16_t ol0 = (int16_t)l0,                  or0 = (int16_t)r0;
+                int16_t ol1 = (int16_t)((l0 + 2*l1) / 3),   or1 = (int16_t)((r0 + 2*r1) / 3);
+                int16_t ol2 = (int16_t)((2*l1 + l2) / 3),   or2 = (int16_t)((2*r1 + r2) / 3);
+                out_buf[3*k + 0] = (uint16_t)ol0 | ((uint32_t)(uint16_t)or0 << 16);
+                out_buf[3*k + 1] = (uint16_t)ol1 | ((uint32_t)(uint16_t)or1 << 16);
+                out_buf[3*k + 2] = (uint16_t)ol2 | ((uint32_t)(uint16_t)or2 << 16);
+            }
+        } else {
+            for (uint32_t i = 0; i < ALSA_PERIOD_FRAMES; i++) {
+                out_buf[i] = ctx->mmio[REG_AUD_FIFO_DATA];
+            }
+        }
+
+        uint32_t off = 0;
+        while (off < ALSA_PERIOD_FRAMES && ctx->run) {
+            struct snd_xferi x;
+            x.result = 0;
+            x.buf = &out_buf[off];
+            x.frames = ALSA_PERIOD_FRAMES - off;
+            if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x) < 0) {
+                if (errno == EPIPE || errno == ESTRPIPE) {
+                    ctx->xruns++;
+                    ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
+                    continue;
+                }
+                if (errno == EINTR) continue;
+                fprintf(stderr, "[ag_gc_host] WARNING: ALSA WRITEI_FRAMES error: %s\n", strerror(errno));
+                ctx->run = false;
+                break;
+            }
+            if (x.result > 0) {
+                off += (uint32_t)x.result;
+                ctx->frames_written += (uint64_t)x.result;
+            }
+        }
+    }
+    ioctl(fd, SNDRV_PCM_IOCTL_DROP);
+    close(fd);
+    return NULL;
+}
+
+static int alsa_audio_start(alsa_audio_ctx_t *ctx, volatile uint32_t *mmio) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->mmio = mmio;
+    ctx->run = true;
+    if (pthread_create(&ctx->tid, NULL, alsa_audio_thread, ctx) != 0) {
+        ctx->run = false;
+        return -1;
+    }
+    ctx->started = true;
+    return 0;
+}
+
+static void alsa_audio_stop(alsa_audio_ctx_t *ctx) {
+    if (!ctx->started) return;
+    ctx->run = false;
+    pthread_join(ctx->tid, NULL);
+    ctx->started = false;
+    uint32_t st = ctx->mmio[REG_AUD_FIFO_STAT];
+    printf("[ag_gc_host] ALSA audio stopped: frames=%llu xruns=%u pl_fifo_ovf=%u rate=%s\n",
+           (unsigned long long)ctx->frames_written, ctx->xruns, (st >> 17) & 0xFFu,
+           ((st >> 16) & 1u) ? "32kHz->48kHz" : "48kHz");
 }
 
 /* Verify 0x40000000..0x43FFFFFF does not overlap Linux System RAM */
@@ -740,7 +900,10 @@ int main(int argc, char **argv) {
 
     dp_live_state_t dp_state;
     memset(&dp_state, 0, sizeof(dp_state));
+    alsa_audio_ctx_t alsa_ctx;
+    memset(&alsa_ctx, 0, sizeof(alsa_ctx));
     if (use_dp) (void)dp_enable_live_video(mem_fd, &dp_state);
+    if (dp_state.active) alsa_audio_start(&alsa_ctx, mmio);
 
     /* Release reset: 100% PL GameCube runs autonomously! */
     mmio[REG_CTRL] = 1;
@@ -948,6 +1111,7 @@ int main(int argc, char **argv) {
             perror("save memcard");
         }
     }
+    alsa_audio_stop(&alsa_ctx);
     if (dp_state.active) dp_restore_fb(&dp_state);
 
     iso_cache_free();

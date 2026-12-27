@@ -135,9 +135,11 @@ int main(int argc, char** argv) {
     uint32_t xfb_cull_cw    = axi.rd_be32(0x00100000u +  70u * 1280u + 450u * 2u); // CW front-facing blue w/ CULL_BACK -> MUST RENDER
     uint32_t xfb_cull_ccw   = axi.rd_be32(0x00100000u + 330u * 1280u + 450u * 2u); // CCW back-facing red w/ CULL_BACK -> MUST CULL
     uint32_t xfb_cull_front = axi.rd_be32(0x00100000u + 330u * 1280u +  50u * 2u); // CW front-facing red w/ CULL_FRONT -> MUST CULL
+    uint32_t xfb_lit_spot   = axi.rd_be32(0x00100000u +  50u * 1280u +  60u * 2u); // Phase 9 GX_AF_SPOT lit tri -> MUST BE BRIGHT CYAN-GREEN
     uint8_t y0 = (xfb_in >> 24) & 0xFF, cb = (xfb_in >> 16) & 0xFF, y1 = (xfb_in >> 8) & 0xFF, cr = xfb_in & 0xFF;
     uint8_t yc = (xfb_ci8 >> 24) & 0xFF, cbc = (xfb_ci8 >> 16) & 0xFF, crc = xfb_ci8 & 0xFF;
     uint8_t cbb = (xfb_cull_cw >> 16) & 0xFF;
+    uint8_t yl  = (xfb_lit_spot >> 24) & 0xFF;
 
     bool pass_wrap   = (magic == 0x50483621u) && ((intsr & 0x0400u) != 0) && (rwdist <= 32);
     bool pass_video  = (y0 > 0x30 && y1 > 0x30 && cr > 0xC0 && cb < 0x70) && (xfb_out == 0x10801080u);
@@ -145,7 +147,8 @@ int main(int argc, char** argv) {
     bool pass_cull   = (xfb_cull_cw != 0x10801080u && cbb > 0xC0) && (xfb_cull_ccw == 0x10801080u) && (xfb_cull_front == 0x10801080u);
     bool pass_vi_xfb = (dut->vi_xfb_en == 1) && (dut->vi_xfb_tfbl == 0x00100000u);
     bool pass_audio  = (audio_ok_cnt >= 8) && (last_l == 12000) && (last_r == -12000);
-    bool all_pass    = pass_wrap && pass_video && pass_ci8 && pass_cull && pass_vi_xfb && pass_audio;
+    bool pass_spot   = (xfb_lit_spot != 0x10801080u) && (yl > 0x70);
+    bool all_pass    = pass_wrap && pass_video && pass_ci8 && pass_cull && pass_vi_xfb && pass_audio && pass_spot;
 
     printf("=== PHASE 6 VIDEO + AUDIO + GP FIFO WRAP VERIFICATION ===\n");
     printf("  1) GP FIFO Wrap (unaligned END=0x800FC) + PE_FINISH IRQ: %s (magic=0x%08X INTSR=0x%08X RW_DIST=%u)\n",
@@ -160,6 +163,8 @@ int main(int argc, char** argv) {
            pass_audio ? "PASS" : "FAIL", audio_ok_cnt, last_l, last_r);
     printf("  6) Phase 8 GX_CULL_BACK/FRONT Winding (CW=front):        %s (cw=0x%08X ccw=0x%08X front=0x%08X)\n",
            pass_cull ? "PASS" : "FAIL", xfb_cull_cw, xfb_cull_ccw, xfb_cull_front);
+    printf("  7) Phase 9 GX_AF_SPOT Lighting (col_ctrl[10:9]=2'b11):   %s (lit=0x%08X Y=%u)\n",
+           pass_spot ? "PASS" : "FAIL", xfb_lit_spot, yl);
     printf("  [PHASE 6 VERDICT]: %s\n", all_pass ? "PASS" : "FAIL");
     delete dut;
     return all_pass ? 0 : 1;

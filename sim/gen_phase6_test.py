@@ -41,12 +41,12 @@ def build_phase6_test(out_dir):
     # ---- 1. Configure 256-byte Linked GP FIFO with UNALIGNED END = base + 256 - 4 (0x000800FC)! ----
     # PI FIFO: BASE=0x00080000, END=0x000800FC, WPTR=0x00080000
     a.load32(3, 0x00080000); a.stw(3, 0x0C, 23)
-    a.load32(3, 0x000801FC); a.stw(3, 0x10, 23)
+    a.load32(3, 0x000803FC); a.stw(3, 0x10, 23)
     a.load32(3, 0x00080000); a.stw(3, 0x14, 23)
     # CP FIFO: disable read/link first, set BASE/END(unaligned!)/WPTR/RPTR, then enable GP_LINK_EN | GP_READ_EN (0x11)
     a.li(3, 0x0000); a.sth(3, 0x02, 21)
     a.li(3, 0x0000); a.sth(3, 0x20, 21); a.li(3, 0x0008); a.sth(3, 0x22, 21) # BASE = 0x00080000
-    a.li(3, 0x01FC); a.sth(3, 0x24, 21); a.li(3, 0x0008); a.sth(3, 0x26, 21) # END  = 0x000800FC (UNALIGNED!)
+    a.li(3, 0x03FC); a.sth(3, 0x24, 21); a.li(3, 0x0008); a.sth(3, 0x26, 21) # END  = 0x000800FC (UNALIGNED!)
     a.li(3, 0x0000); a.sth(3, 0x34, 21); a.li(3, 0x0008); a.sth(3, 0x36, 21) # WPTR = 0x00080000
     a.li(3, 0x0000); a.sth(3, 0x38, 21); a.li(3, 0x0008); a.sth(3, 0x3A, 21) # RPTR = 0x00080000
     a.li(3, 0x0011); a.sth(3, 0x02, 21) # GP_LINK_EN=1, GP_READ_EN=1
@@ -157,6 +157,30 @@ def build_phase6_test(out_dir):
         wgp_u32(f32(px)); wgp_u32(f32(py)); wgp_u32(f32(0.0))
         wgp_u32(col)
         wgp_u16(0); wgp_u16(0)
+
+    # ---- 2g. Phase 9 Test 7: XF_COLOR0_CTRL GX_AF_SPOT (bits[10:9]=2'b11) 3D Lighting ----
+    # Light 0 at XF 0x0600..0x060F: color=0x00FF80FF, k0=1.0, pos=(0,0,+100), spec_dir=(0,0,0)
+    gx_xf(0x0603, [0x00FF80FF]) # Light 0 color (bright cyan-green)
+    gx_xf(0x0607, [f32(1.0), f32(0.0), f32(0.0)]) # k0=1, k1=0, k2=0
+    gx_xf(0x060A, [f32(0.0), f32(0.0), f32(100.0)]) # pos=(0,0,+100)
+    gx_xf(0x060D, [f32(0.0), f32(0.0), f32(0.0)]) # spec_dir=(0,0,0)
+    # Normal matrix 0 at XF 0x0400..0x0408 = Identity 3x3
+    gx_xf(0x0400, [f32(1.0), f32(0.0), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0), f32(0.0), f32(1.0)])
+    gx_xf(0x100A, [0x000000FF]) # AMB0 = black (lighting must come purely from Light 0!)
+    gx_xf(0x100C, [0xFFFFFFFF]) # MAT0 = white
+    # COL0_CTRL: mat_src=0(REG), light_en=1, light0=1(bit2), amb_src=0(REG), diff_fn=CLAMP(2<<7), attn_en=1(bit9), attn_sel=SPOT(bit10) -> 0x0706
+    gx_xf(0x100E, [0x00000706])
+    # Enable NRM (GX_DIRECT: bits[12:11]=1) + POS + CLR0 + TEX0; VAT0 NRM=F32 (bits[12:10]=4 -> 0x1000)
+    gx_cp(0x50, (1 << 9) | (1 << 11) | (1 << 13)) # POS=DIR, NRM=DIR, CLR0=DIR
+    gx_cp(0x70, 0x5EB77009)                       # POS=3xF32, NRM=3xF32 (fmt=4), CLR0=RGBA8, TEX0=2xU16
+    gx_bp(0x00, 0x008011)                         # 1 TEV stage, CULL_BACK
+    # Draw CW front-facing lit triangle at (-90..+10, -160..-60) -> screen (43..143, 28..128)
+    wgp_u8(0x90); wgp_u16(3)
+    for (px, py) in [(-90.0, -160.0), (10.0, -160.0), (-90.0, -60.0)]:
+        wgp_u32(f32(px)); wgp_u32(f32(py)); wgp_u32(f32(0.0))       # POS
+        wgp_u32(f32(0.0)); wgp_u32(f32(0.0)); wgp_u32(f32(1.0))     # NRM=(0,0,+1)
+        wgp_u32(0xFFFFFFFF)                                         # CLR0
+        wgp_u16(0); wgp_u16(0)                                      # TEX0
 
     # Copy EFB -> XFB at 0x00100000 (0x00100000 >> 5 = 0x8000), 640x480, stride=40 (1280B), clear=1
     gx_bp(0x49, 0x000000) # src (0,0)
