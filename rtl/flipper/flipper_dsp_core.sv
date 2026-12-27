@@ -2206,8 +2206,8 @@ module flipper_dsp_core (
                             begin
                                 // Stage 2b: Sum registered products, saturate, update YN1/YN2 & write destination reg
                                 if (acc_is_adpcm_r) begin
-                                    adpcm_iir36 = 36'sh0_0000_0400 + {{4{acc_p1_r[31]}}, acc_p1_r} + {{4{acc_p2_r[31]}}, acc_p2_r};
-                                    adpcm36     = {{4{acc_p0_r[31]}}, acc_p0_r} + (adpcm_iir36 >>> 11);
+                                    adpcm_iir36 = 36'sd1024 + $signed({{4{acc_p1_r[31]}}, acc_p1_r}) + $signed({{4{acc_p2_r[31]}}, acc_p2_r});
+                                    adpcm36     = $signed({{4{acc_p0_r[31]}}, acc_p0_r}) + ($signed(adpcm_iir36) >>> 11);
                                     if (adpcm36 > 36'sd32767)       sat16 = 16'sd32767;
                                     else if (adpcm36 < -36'sd32768) sat16 = -16'sd32768;
                                     else                            sat16 = adpcm36[15:0];
