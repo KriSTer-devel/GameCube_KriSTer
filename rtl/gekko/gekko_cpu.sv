@@ -43,6 +43,25 @@ module gekko_l1_ic_bram (
     end
 endmodule
 
+// Dedicated reset-free 512 x 19-bit Distributed LUTRAM for L1 I-Cache metadata ({tag[10:0], wmask[7:0]})
+module gekko_ic_meta_ram (
+    input  logic        clk,
+    input  logic        we,
+    input  logic [8:0]  waddr,
+    input  logic [18:0] wdata,
+    input  logic [8:0]  raddr_a,
+    output logic [18:0] rdata_a,
+    input  logic [8:0]  raddr_b,
+    output logic [18:0] rdata_b
+);
+    (* ram_style = "distributed" *) logic [18:0] mem [0:511];
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+    end
+    assign rdata_a = mem[raddr_a];
+    assign rdata_b = mem[raddr_b];
+endmodule
+
 module gekko_cpu
     import gc_types_pkg::*;
 #(
@@ -494,28 +513,70 @@ module gekko_cpu
     wire irq_take_ext = msr[15] && ext_irq;
     wire irq_take_dec = msr[15] && dec_pending;
 
-    // 16 KB 1-Cycle Direct-Mapped L1 Instruction Cache (4 x RAMB36E2 + 512x11 LUTRAM 32B-line tags + 4096b valid)
+    // 16 KB 1-Cycle Direct-Mapped L1 Instruction Cache (4 x RAMB36E2 + 512x19b LUTRAM {tag,wmask} + 512b line_valid)
     logic        ic_en, ic_we;
     logic [11:0] ic_addr;
     logic [31:0] ic_wdata, ic_rdata;
-    (* ram_style = "distributed" *) logic [10:0] ic_tag [0:511];
-    logic [4095:0] ic_valid;
-    wire ic_tag_we = (state == ST_FETCH_WAIT) && bus_ready &&
-                     bus_cached && is_mem1_pa(bus_addr) && !ic_fill_cancel &&
-                     !(dma_snoop_en && (dma_snoop_addr[24:3] == bus_addr[24:3]));
-    always_ff @(posedge clk) begin
-        if (ic_tag_we) ic_tag[bus_addr[13:5]] <= bus_addr[24:14];
-    end
+    logic [511:0] ic_line_valid;
+    logic        ic_meta_we;
+    logic [8:0]  ic_meta_waddr, ic_raddr_a;
+    logic [18:0] ic_meta_wdata, ic_meta_a, ic_meta_b;
     logic [31:0] ic_pa_r;
     logic        ic_cached_r;
     logic        ic_fill_cancel;
     logic        ic_pref_valid;
     logic [31:0] ic_pref_pa;
 
+    wire [8:0]  ic_raddr_b = dma_snoop_en ? dma_snoop_addr[13:5] : bus_addr[13:5];
+
+    gekko_ic_meta_ram u_ic_meta (
+        .clk(clk), .we(ic_meta_we), .waddr(ic_meta_waddr), .wdata(ic_meta_wdata),
+        .raddr_a(ic_raddr_a), .rdata_a(ic_meta_a),
+        .raddr_b(ic_raddr_b), .rdata_b(ic_meta_b)
+    );
+
+    wire [10:0] ic_tag_a   = ic_meta_a[18:8];
+    wire [7:0]  ic_wmask_a = ic_meta_a[7:0];
+    wire        ic_lv_a    = ic_line_valid[ic_raddr_a];
+
+    wire [10:0] ic_tag_b   = ic_meta_b[18:8];
+    wire [7:0]  ic_wmask_b = ic_meta_b[7:0];
+    wire        ic_lv_b    = ic_line_valid[ic_raddr_b];
+
     // Tag-checked DMA snoop & CPU store I$ coherency wires (zero tag-blind nukes!)
-    wire        snoop_ic_tag_hit = dma_snoop_en && (ic_tag[dma_snoop_addr[13:5]] == dma_snoop_addr[24:14]);
-    wire        store_ic_tag_hit = bus_req && bus_we && is_mem1_pa(bus_addr) &&
-                                   (ic_tag[bus_addr[13:5]] == bus_addr[24:14]);
+    wire        snoop_ic_tag_hit = dma_snoop_en && ic_lv_b && (ic_tag_b == dma_snoop_addr[24:14]);
+    wire        store_ic_active  = bus_req && bus_we && is_mem1_pa(bus_addr);
+    wire        store_ic_tag_hit = !dma_snoop_en && store_ic_active && ic_lv_b && (ic_tag_b == bus_addr[24:14]);
+    wire        ic_fill_ok       = (state == ST_FETCH_WAIT) && bus_ready &&
+                                   bus_cached && is_mem1_pa(bus_addr) && !ic_fill_cancel &&
+                                   !cache_inval_all && !snoop_ic_tag_hit &&
+                                   !(dma_snoop_en && (dma_snoop_addr[24:3] == bus_addr[24:3]));
+    wire [7:0]  ic_fill_wmask    = (ic_lv_a && (ic_tag_a == bus_addr[24:14]))
+                                   ? (ic_wmask_a | (8'd1 << bus_addr[4:2]))
+                                   : (8'd1 << bus_addr[4:2]);
+    wire [7:0]  snoop_clr_mask   = 8'b0000_0011 << {dma_snoop_addr[4:3], 1'b0};
+    wire [7:0]  store_clr_mask   = 8'b0000_0001 << bus_addr[4:2];
+
+    always_comb begin
+        ic_meta_we    = 1'b0;
+        ic_meta_waddr = 9'd0;
+        ic_meta_wdata = 19'd0;
+        if (!cache_inval_all) begin
+            if (snoop_ic_tag_hit) begin
+                ic_meta_we    = 1'b1;
+                ic_meta_waddr = dma_snoop_addr[13:5];
+                ic_meta_wdata = {ic_tag_b, ic_wmask_b & ~snoop_clr_mask};
+            end else if (store_ic_tag_hit) begin
+                ic_meta_we    = 1'b1;
+                ic_meta_waddr = bus_addr[13:5];
+                ic_meta_wdata = {ic_tag_b, ic_wmask_b & ~store_clr_mask};
+            end else if (ic_fill_ok) begin
+                ic_meta_we    = 1'b1;
+                ic_meta_waddr = bus_addr[13:5];
+                ic_meta_wdata = {bus_addr[24:14], ic_fill_wmask};
+            end
+        end
+    end
 
     // Pipelined 33x33 Signed DSP48E2 Integer Multiplier (NO async reset -> clean DSP48E2 A/B/M/P packing!)
     wire        cpu_mul_unsigned = (opcd == 6'd31) && (xo9 == 9'd11); // mulhwu
@@ -547,14 +608,14 @@ module gekko_cpu
     wire [11:0] fetch_ic_ix = fetch_tr_w[13:2];
     wire        fetch_ic_hit = !(dma_snoop_en && (dma_snoop_addr[24:3] == fetch_tr_w[24:3])) &&
                                fetch_tr_w[32] && is_mem1_pa(fetch_tr_w[31:0]) &&
-                               ic_valid[fetch_ic_ix] && (ic_tag[fetch_tr_w[13:5]] == fetch_tr_w[24:14]);
+                               ic_lv_a && ic_wmask_a[fetch_tr_w[4:2]] && (ic_tag_a == fetch_tr_w[24:14]);
 
     wire [11:0] seq_ic_ix   = ic_pa_r[13:2] + 12'd1;
     wire [24:3] seq_pa_dw   = {ic_pa_r[24:14], seq_ic_ix[11:1]};
     wire        seq_ic_hit  = !(dma_snoop_en && (dma_snoop_addr[24:3] == seq_pa_dw)) &&
                               !cache_inval_all && ic_cached_r && is_mem1_pa(ic_pa_r) && (ic_pa_r[13:2] != 12'hFFF) &&
                               !irq_take_ext && !irq_take_dec &&
-                              ic_valid[seq_ic_ix] && (ic_tag[seq_ic_ix[11:3]] == ic_pa_r[24:14]);
+                              ic_lv_a && ic_wmask_a[seq_ic_ix[2:0]] && (ic_tag_a == ic_pa_r[24:14]);
 
     // Next-next sequential prefetch check for sustained 1.0-CPI ST_EXEC -> ST_EXEC execution
     wire [11:0] pref_next_ix  = ic_pref_pa[13:2] + 12'd1;
@@ -562,7 +623,7 @@ module gekko_cpu
     wire        pref_next_hit = !(dma_snoop_en && (dma_snoop_addr[24:3] == pref_next_dw)) &&
                                 !cache_inval_all && is_mem1_pa(ic_pref_pa) && (ic_pref_pa[13:2] != 12'hFFF) &&
                                 !irq_take_ext && !irq_take_dec &&
-                                ic_valid[pref_next_ix] && (ic_tag[pref_next_ix[11:3]] == ic_pref_pa[24:14]);
+                                ic_lv_a && ic_wmask_a[pref_next_ix[2:0]] && (ic_tag_a == ic_pref_pa[24:14]);
     wire        pref_usable   = ic_pref_valid && !cache_inval_all && !irq_take_ext && !irq_take_dec &&
                                 !(dma_snoop_en && (dma_snoop_addr[24:3] == ic_pref_pa[24:3]));
 
@@ -593,7 +654,7 @@ module gekko_cpu
     wire        br_ic_hit     = !(dma_snoop_en && (dma_snoop_addr[24:3] == br_tr_w[24:3])) &&
                                 !cache_inval_all && !irq_take_ext && !irq_take_dec &&
                                 br_tr_w[32] && is_mem1_pa(br_tr_w[31:0]) &&
-                                ic_valid[br_ic_ix] && (ic_tag[br_tr_w[13:5]] == br_tr_w[24:14]);
+                                ic_lv_a && ic_wmask_a[br_tr_w[4:2]] && (ic_tag_a == br_tr_w[24:14]);
 
     // Exact-PA store-vs-I$ coherency guard for ST_MEM_WAIT store prefetch
     wire        st_hits_fetch_ic = is_mem1_pa(bus_addr) &&
@@ -617,6 +678,26 @@ module gekko_cpu
             xo9  == 9'd104  || xo9  == 9'd136  || xo9  == 9'd138  ||
             xo9  == 9'd200  || xo9  == 9'd202  || xo9  == 9'd232  || xo9  == 9'd234  ||
             xo9  == 9'd266));
+
+    // Time-multiplexed single CPU read port into u_ic_meta (zero multi-port LUTRAM duplication!)
+    always_comb begin
+        if (state == ST_FETCH_WAIT) begin
+            ic_raddr_a = bus_addr[13:5];
+        end else if (state == ST_IC_CHK) begin
+            ic_raddr_a = seq_ic_ix[11:3];
+        end else if (state == ST_EXEC) begin
+            if ((is_simple_alu_op || (br_is_op && !br_taken_c)) && pref_usable)
+                ic_raddr_a = pref_next_ix[11:3];
+            else if (is_simple_alu_op)
+                ic_raddr_a = seq_ic_ix[11:3];
+            else if (br_is_op)
+                ic_raddr_a = br_tr_w[13:5];
+            else
+                ic_raddr_a = fetch_tr_w[13:5];
+        end else begin
+            ic_raddr_a = fetch_tr_w[13:5];
+        end
+    end
 
     // Floating-Point & Paired-Singles instruction decode for MSR[FP] (bit 13) -> 0x0800 FP Unavailable Exception
     wire is_fp_insn =
@@ -964,7 +1045,7 @@ module gekko_cpu
             bus_cached       <= 1'b1;
             cache_inval_en   <= 1'b0;
             cache_inval_addr <= 25'd0;
-            ic_valid         <= 4096'd0;
+            ic_line_valid    <= 512'd0;
             ic_pa_r          <= 32'd0;
             ic_cached_r      <= 1'b0;
             ic_fill_cancel   <= 1'b0;
@@ -1073,19 +1154,15 @@ module gekko_cpu
 
             // Tag-checked 1-cycle L1 I-Cache coherency (zero tag-blind evictions!)
             if (cache_inval_all) begin
-                ic_valid       <= 4096'd0;
+                ic_line_valid  <= 512'd0;
                 ic_fill_cancel <= 1'b1;
                 ic_pref_valid  <= 1'b0;
             end else if (dma_snoop_en) begin
-                if (snoop_ic_tag_hit) begin
-                    ic_valid[{dma_snoop_addr[13:3], 1'b0}] <= 1'b0;
-                    ic_valid[{dma_snoop_addr[13:3], 1'b1}] <= 1'b0;
-                end
                 if (state == ST_FETCH_WAIT && (dma_snoop_addr[24:3] == bus_addr[24:3]))
                     ic_fill_cancel <= 1'b1;
-            end
-            if (store_ic_tag_hit) begin
-                ic_valid[bus_addr[13:2]] <= 1'b0;
+                // Simultaneous DMA snoop + CPU store: safely clear store's 32B line valid bit
+                if (store_ic_active)
+                    ic_line_valid[bus_addr[13:5]] <= 1'b0;
             end
 
             // Free-running Timebase & Decrementer @ exact 40.5 MHz (81 MHz / TB_CLK_DIV)
@@ -1167,12 +1244,8 @@ module gekko_cpu
                         insn     <= bus_rdata;
                         dbg_insn <= bus_rdata;
                         fpr_rd_idx <= bus_rdata[25:21]; // Pre-index FPR for stfs/stfd
-                        if (bus_cached && is_mem1_pa(bus_addr) && !ic_fill_cancel &&
-                            !(dma_snoop_en && (dma_snoop_addr[24:3] == bus_addr[24:3]))) begin
-                            if (ic_tag[bus_addr[13:5]] == bus_addr[24:14])
-                                ic_valid[bus_addr[13:2]] <= 1'b1;
-                            else
-                                ic_valid[{bus_addr[13:5], 3'd0} +: 8] <= (8'd1 << bus_addr[4:2]);
+                        if (ic_fill_ok) begin
+                            ic_line_valid[bus_addr[13:5]] <= 1'b1;
                         end
                         state    <= ST_EXEC;
                     end
@@ -1697,14 +1770,14 @@ module gekko_cpu
                                         10'd275: sprg[3]  <= val_rs;
                                         10'd284: tb[31:0] <= val_rs;
                                         10'd285: tb[63:32]<= val_rs;
-                                        10'd528: begin ibat_u[0]<= val_rs; ic_valid <= 4096'd0; end
-                                        10'd529: begin ibat_l[0]<= val_rs; ic_valid <= 4096'd0; end
-                                        10'd530: begin ibat_u[1]<= val_rs; ic_valid <= 4096'd0; end
-                                        10'd531: begin ibat_l[1]<= val_rs; ic_valid <= 4096'd0; end
-                                        10'd532: begin ibat_u[2]<= val_rs; ic_valid <= 4096'd0; end
-                                        10'd533: begin ibat_l[2]<= val_rs; ic_valid <= 4096'd0; end
-                                        10'd534: begin ibat_u[3]<= val_rs; ic_valid <= 4096'd0; end
-                                        10'd535: begin ibat_l[3]<= val_rs; ic_valid <= 4096'd0; end
+                                        10'd528: begin ibat_u[0]<= val_rs; ic_line_valid <= 512'd0; end
+                                        10'd529: begin ibat_l[0]<= val_rs; ic_line_valid <= 512'd0; end
+                                        10'd530: begin ibat_u[1]<= val_rs; ic_line_valid <= 512'd0; end
+                                        10'd531: begin ibat_l[1]<= val_rs; ic_line_valid <= 512'd0; end
+                                        10'd532: begin ibat_u[2]<= val_rs; ic_line_valid <= 512'd0; end
+                                        10'd533: begin ibat_l[2]<= val_rs; ic_line_valid <= 512'd0; end
+                                        10'd534: begin ibat_u[3]<= val_rs; ic_line_valid <= 512'd0; end
+                                        10'd535: begin ibat_l[3]<= val_rs; ic_line_valid <= 512'd0; end
                                         10'd536: dbat_u[0]<= val_rs; 10'd537: dbat_l[0]<= val_rs;
                                         10'd538: dbat_u[1]<= val_rs; 10'd539: dbat_l[1]<= val_rs;
                                         10'd540: dbat_u[2]<= val_rs; 10'd541: dbat_l[2]<= val_rs;
@@ -1748,7 +1821,7 @@ module gekko_cpu
                                         10'd956: mmcr1    <= val_rs;
                                         10'd957: pmc3     <= val_rs;
                                         10'd958: pmc4     <= val_rs;
-                                        10'd1008: begin hid0 <= val_rs; if (val_rs[11]) ic_valid <= 4096'd0; end
+                                        10'd1008: begin hid0 <= val_rs; if (val_rs[11]) ic_line_valid <= 512'd0; end
                                         10'd1010: iabr    <= val_rs;
                                         10'd1013: dabr    <= val_rs;
                                         10'd1017: l2cr    <= val_rs;
@@ -1770,7 +1843,7 @@ module gekko_cpu
                                     tr_res           = translate_ea(ea_calc, 1'b0, msr[4], dbat_u[0], dbat_l[0], dbat_u[1], dbat_l[1], dbat_u[2], dbat_l[2], dbat_u[3], dbat_l[3]);
                                     cache_inval_en   <= 1'b1;
                                     cache_inval_addr <= tr_res[24:0];
-                                    ic_valid[{tr_res[13:5], 3'd0} +: 8] <= 8'd0;
+                                    ic_line_valid[tr_res[13:5]] <= 1'b0;
                                 end
 
                                 10'd210: sr[insn[19:16]] <= val_rs;   // mtsr

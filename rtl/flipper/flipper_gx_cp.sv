@@ -9,6 +9,24 @@
 //   - Backwards-compatible legacy 9-byte direct-screen mode when VCD has not been programmed
 `timescale 1ns / 1ps
 
+// Dedicated reset-free 16-entry packed-vector Distributed LUTRAM for 5-plane S-H clipper
+module gx_sh_poly_ram #(
+    parameter int WIDTH = 665
+) (
+    input  logic             clk,
+    input  logic             we,
+    input  logic [3:0]       waddr,
+    input  logic [WIDTH-1:0] wdata,
+    input  logic [3:0]       raddr,
+    output logic [WIDTH-1:0] rdata
+);
+    (* ram_style = "distributed" *) logic [WIDTH-1:0] mem [0:15];
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+    end
+    assign rdata = mem[raddr];
+endmodule
+
 module flipper_gx_cp
     import gc_types_pkg::*;
 (
@@ -424,7 +442,7 @@ module flipper_gx_cp
     logic        q2_pend;
 
     // Compact 5-Plane Sutherland-Hodgman Polygon Buffer (16x gx_vtx_out_t distributed RAM, 2 banks x 8 verts)
-    (* ram_style = "distributed" *) gx_vtx_out_t sh_poly [0:15];
+    localparam int SH_VTX_W = $bits(gx_vtx_out_t);
     logic        sh_bank;
     logic [3:0]  sh_in_cnt, sh_out_cnt, sh_idx;
     logic [2:0]  sh_plane;
@@ -508,10 +526,13 @@ module flipper_gx_cp
         endcase
     end
 
-    always_ff @(posedge clk) begin
-        if (sh_we) sh_poly[sh_waddr] <= sh_wdata;
-    end
-    assign sh_rdata = sh_poly[sh_raddr];
+    logic [SH_VTX_W-1:0] sh_wdata_bits, sh_rdata_bits;
+    assign sh_wdata_bits = sh_wdata;
+    assign sh_rdata      = gx_vtx_out_t'(sh_rdata_bits);
+    gx_sh_poly_ram #(.WIDTH(SH_VTX_W)) u_sh_poly (
+        .clk(clk), .we(sh_we), .waddr(sh_waddr), .wdata(sh_wdata_bits),
+        .raddr(sh_raddr), .rdata(sh_rdata_bits)
+    );
 
     assign tri_valid = tri_vreg;
     assign tri_out   = tri_reg;

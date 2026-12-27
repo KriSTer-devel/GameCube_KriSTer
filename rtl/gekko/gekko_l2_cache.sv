@@ -52,6 +52,28 @@ module l2_uram_bank #(
     end
 endmodule
 
+// Dedicated reset-free 512 x 15-bit Distributed LUTRAM for L1 D-Cache metadata ({tag[10:0], wmask[3:0]})
+module l1_meta_ram (
+    input  logic        clk,
+    input  logic        we,
+    input  logic [8:0]  waddr,
+    input  logic [14:0] wdata,
+    input  logic [8:0]  raddr_a,
+    output logic [14:0] rdata_a,
+    input  logic [8:0]  raddr_b,
+    output logic [14:0] rdata_b,
+    input  logic [8:0]  raddr_c,
+    output logic [14:0] rdata_c
+);
+    (* ram_style = "distributed" *) logic [14:0] mem [0:511];
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+    end
+    assign rdata_a = mem[raddr_a];
+    assign rdata_b = mem[raddr_b];
+    assign rdata_c = mem[raddr_c];
+endmodule
+
 module gekko_l2_cache (
     input  logic        clk,
     input  logic        rst_n,
@@ -109,21 +131,44 @@ module gekko_l2_cache (
         .clk(clk), .en(l1_en), .we(l1_we), .addr(l1_addr), .wdata(l1_wdata), .rdata(l1_rdata)
     );
 
-    (* ram_style = "distributed" *) logic [10:0] l1_tag [0:511];
-    logic [2047:0] l1_valid;
+    logic [511:0] l1_line_valid;
+    logic [14:0]  l1_meta_a, l1_meta_b, l1_meta_c;
+
     wire l1_tag_we_l2 = (st == L2_RD_CHK) && !req_snoop_hit_r && u_rdata[71] && (u_rdata[70:64] == req_addr_r[24:18]) &&
-                        !(snoop_inval_en && (snoop_inval_addr[24:3] == req_addr_r[24:3])) &&
+                        !(snoop_inval_en && (snoop_inval_addr[24:5] == req_addr_r[24:5])) &&
                         !(cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]));
     wire l1_tag_we_mi = (st == L2_MI_WAIT) && mi_burst_valid && req_fill_r &&
                         !(snoop_inval_en && (snoop_inval_addr[24:5] == req_addr_r[24:5])) &&
                         !(cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]));
-    always_ff @(posedge clk) begin
-        if (l1_tag_we_l2 || l1_tag_we_mi) l1_tag[req_addr_r[13:5]] <= req_addr_r[24:14];
-    end
+    wire l1_meta_we   = l1_tag_we_l2 || l1_tag_we_mi;
+
+    wire [3:0] l1_l2_wmask = (l1_line_valid[req_addr_r[13:5]] && (l1_meta_c[14:4] == req_addr_r[24:14]))
+                             ? (l1_meta_c[3:0] | (4'd1 << req_addr_r[4:3]))
+                             : (4'd1 << req_addr_r[4:3]);
+    wire [3:0] l1_mi_wmask = (mi_burst_idx == 2'd0) ? 4'b0001 :
+                             (mi_burst_idx == 2'd1) ? 4'b0011 :
+                             (mi_burst_idx == 2'd2) ? 4'b0111 : 4'b1111;
+    wire [14:0] l1_meta_wdata = {req_addr_r[24:14], l1_tag_we_l2 ? l1_l2_wmask : l1_mi_wmask};
+
+    l1_meta_ram u_l1_meta (
+        .clk     (clk),
+        .we      (l1_meta_we),
+        .waddr   (req_addr_r[13:5]),
+        .wdata   (l1_meta_wdata),
+        .raddr_a (cpu_addr[13:5]),
+        .rdata_a (l1_meta_a),
+        .raddr_b (snoop_inval_addr[13:5]),
+        .rdata_b (l1_meta_b),
+        .raddr_c (req_addr_r[13:5]),
+        .rdata_c (l1_meta_c)
+    );
 
     wire [10:0] cpu_l1_idx       = cpu_addr[13:3];
-    wire        l1_hit_now       = l1_valid[cpu_l1_idx] && (l1_tag[cpu_addr[13:5]] == cpu_addr[24:14]);
-    wire        snoop_l1_tag_hit = snoop_inval_en && (l1_tag[snoop_inval_addr[13:5]] == snoop_inval_addr[24:14]);
+    wire        l1_hit_now       = l1_line_valid[cpu_addr[13:5]] &&
+                                   (l1_meta_a[14:4] == cpu_addr[24:14]) &&
+                                   l1_meta_a[cpu_addr[4:3]];
+    wire        snoop_l1_tag_hit = snoop_inval_en && l1_line_valid[snoop_inval_addr[13:5]] &&
+                                   (l1_meta_b[14:4] == snoop_inval_addr[24:14]);
     wire        snoop_hits_cpu   = snoop_inval_en && (snoop_inval_addr[24:3] == cpu_addr[24:3]);
 
     // Pack right-aligned BE store data into 64-bit byte-invariant line + byte-enables
@@ -307,7 +352,7 @@ module gekko_l2_cache (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st                <= L2_IDLE;
-            l1_valid          <= 2048'd0;
+            l1_line_valid     <= 512'd0;
             u_en              <= 1'b0;
             u_we              <= 9'd0;
             u_idx             <= 15'd0;
@@ -389,7 +434,7 @@ module gekko_l2_cache (
             // Tag-checked 1-cycle L1 invalidation (zero tag-blind evictions!)
             if (di_inval_req) begin
                 logic [24:0] di_slots_w;
-                l1_valid <= 2048'd0;
+                l1_line_valid <= 512'd0;
                 if (st == L2_MI_WAIT) req_fill_r <= 1'b0;
                 if (st == L2_L1_RD || st == L2_RD_W1 || st == L2_RD_W2 || st == L2_RD_CHK)
                     req_snoop_hit_r <= 1'b1;
@@ -400,10 +445,10 @@ module gekko_l2_cache (
                 di_inv_pend <= 1'b1;
             end else begin
                 if (snoop_l1_tag_hit) begin
-                    l1_valid[snoop_inval_addr[13:3]] <= 1'b0;
+                    l1_line_valid[snoop_inval_addr[13:5]] <= 1'b0;
                 end
                 if (cpu_inval_en) begin
-                    l1_valid[{cpu_inval_addr[13:5], 2'd0} +: 4] <= 4'b0000;
+                    l1_line_valid[cpu_inval_addr[13:5]] <= 1'b0;
                 end
             end
 
@@ -425,7 +470,7 @@ module gekko_l2_cache (
             if (snoop_inval_en) begin
                 if (st == L2_MI_WAIT && (snoop_inval_addr[24:5] == req_addr_r[24:5])) begin
                     req_fill_r <= 1'b0;
-                    l1_valid[{req_addr_r[13:5], 2'd0} +: 4] <= 4'b0000;
+                    l1_line_valid[req_addr_r[13:5]] <= 1'b0;
                 end
                 if ((st == L2_L1_RD || st == L2_RD_W1 || st == L2_RD_W2 || st == L2_RD_CHK) &&
                     (snoop_inval_addr[24:3] == req_addr_r[24:3]))
@@ -434,7 +479,7 @@ module gekko_l2_cache (
             if (cpu_inval_en && (cpu_inval_addr[24:5] == req_addr_r[24:5])) begin
                 if (st == L2_MI_WAIT) begin
                     req_fill_r <= 1'b0;
-                    l1_valid[{req_addr_r[13:5], 2'd0} +: 4] <= 4'b0000;
+                    l1_line_valid[req_addr_r[13:5]] <= 1'b0;
                 end
                 if (st == L2_L1_RD || st == L2_RD_W1 || st == L2_RD_W2 || st == L2_RD_CHK)
                     req_snoop_hit_r <= 1'b1;
@@ -522,13 +567,12 @@ module gekko_l2_cache (
                                 req_snoop_hit_r <= 1'b0;
                                 if (cpu_we || !cpu_cached || spans_line) begin
                                     if (cpu_we) begin
-                                        if (l1_tag[cpu_addr[13:5]] == cpu_addr[24:14])
-                                            l1_valid[cpu_l1_idx] <= 1'b0;
+                                        if (l1_line_valid[cpu_addr[13:5]] && (l1_meta_a[14:4] == cpu_addr[24:14]))
+                                            l1_line_valid[cpu_addr[13:5]] <= 1'b0;
                                         if (spans_line) begin
                                             logic [24:0] nxt_pa;
                                             nxt_pa = cpu_addr + 25'd8;
-                                            if (l1_tag[nxt_pa[13:5]] == nxt_pa[24:14])
-                                                l1_valid[nxt_pa[13:3]] <= 1'b0;
+                                            l1_line_valid[nxt_pa[13:5]] <= 1'b0;
                                         end
                                         u_en    <= 1'b1;
                                         u_we    <= 9'b1_0000_0000;
@@ -602,10 +646,7 @@ module gekko_l2_cache (
                     if (!req_snoop_hit_r && u_rdata[71] && (u_rdata[70:64] == req_addr_r[24:18]) &&
                         !(snoop_inval_en && (snoop_inval_addr[24:3] == req_addr_r[24:3])) &&
                         !(cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]))) begin
-                        if (l1_tag[req_addr_r[13:5]] == req_addr_r[24:14])
-                            l1_valid[req_addr_r[13:3]] <= 1'b1;
-                        else
-                            l1_valid[{req_addr_r[13:5], 2'd0} +: 4] <= (4'd1 << req_addr_r[4:3]);
+                        l1_line_valid[req_addr_r[13:5]] <= 1'b1;
                         cpu_rdata <= unpack_be(req_addr_r[2:0], req_size_r, u_rdata[63:0]);
                         cpu_ready <= 1'b1;
                         st        <= L2_IDLE;
@@ -629,10 +670,7 @@ module gekko_l2_cache (
                         u_we    <= 9'b1_1111_1111;
                         u_idx   <= {req_addr_r[17:5], mi_burst_idx};
                         u_wdata <= {1'b1, req_addr_r[24:18], mi_rdata64};
-                        if (mi_burst_idx == 2'd0)
-                            l1_valid[{req_addr_r[13:5], 2'd0} +: 4] <= 4'b0001;
-                        else
-                            l1_valid[{req_addr_r[13:5], mi_burst_idx}] <= 1'b1;
+                        l1_line_valid[req_addr_r[13:5]] <= 1'b1;
                     end
                     if (mi_ready) begin
                         mi_req    <= 1'b0;
