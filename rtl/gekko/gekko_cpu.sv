@@ -3261,7 +3261,23 @@ module gekko_cpu
                 // TB_CLK_DIV==3 is the 135 MHz preset (integer /3 would be 45.0 MHz).
                 // Fractional pattern 3,3,4 averages 10/3 clocks per tick = exact 40.5 MHz.
                 // 81 MHz /2 and 162 MHz /4 stay exact integer dividers.
-                if (TB_CLK_DIV == 3) begin
+                // TB_CLK_DIV==108 is the 108 MHz preset: pattern 3,3,2 averages 8/3 clocks per tick = exact 40.5 MHz.
+                if (TB_CLK_DIV == 108) begin
+                    if ((tb_frac_ph == 2'd2 && tb_div_cnt >= 4'd1) ||
+                        (tb_frac_ph != 2'd2 && tb_div_cnt >= 4'd2)) begin
+                        tb_div_cnt <= 4'd0;
+                        tb_frac_ph <= (tb_frac_ph == 2'd2) ? 2'd0 : (tb_frac_ph + 2'd1);
+                        tb <= tb + 64'd1;
+                        if (dec == 32'd0) begin
+                            dec         <= 32'hFFFF_FFFF;
+                            dec_pending <= 1'b1;
+                        end else begin
+                            dec <= dec - 32'd1;
+                        end
+                    end else begin
+                        tb_div_cnt <= tb_div_cnt + 4'd1;
+                    end
+                end else if (TB_CLK_DIV == 3) begin
                     if ((tb_frac_ph == 2'd2 && tb_div_cnt >= 4'd3) ||
                         (tb_frac_ph != 2'd2 && tb_div_cnt >= 4'd2)) begin
                         tb_div_cnt <= 4'd0;

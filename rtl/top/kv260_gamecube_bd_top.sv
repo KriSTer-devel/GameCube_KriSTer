@@ -15,6 +15,8 @@
 module kv260_gamecube_bd_top #(
     // Wave 2 S8: Parameterized synchronous clocking on u_mmcm_gc (VCO = 810.000 MHz = 100 / 5 * 40.500):
     //   GC_CLK_DIV = 10 ->  81.000 MHz (safe timing-proven default; VI=/3 exact, AI=1687.5/2531.25 exact, TB=/2=40.5 MHz exact)
+    //   GC_CLK_DIV =  7 -> 108.000 MHz (810 / 7.5; VI=/4 exact 27 MHz, AI=2250/3375 exact, AI_FRAC_EN=0,
+    //                                   TB_CLK_DIV=108 selects the 8/3 fractional pattern = exact 40.5 MHz, RTC=108000000)
     //   GC_CLK_DIV =  6 -> 135.000 MHz (conservative -2LV target; VI=/5 exact, AI=2812.5 exact 48k / 4218.25 32k,
     //                                   TB=/3=45 MHz integer or override via GC_TB_DIV_OVERRIDE; exact 40.5 MHz needs 10/3 frac in gekko_cpu)
     //   GC_CLK_DIV =  5 -> 162.000 MHz (full native Flipper target; VI=/6 exact, AI=3375 exact 48k / 5063 32k, TB=/4=40.5 MHz exact!)
@@ -212,21 +214,28 @@ module kv260_gamecube_bd_top #(
     // 1. Parameterized Synchronous Clocks & Reset Synchronizers (VCO = 810 MHz)
     // =========================================================================
     localparam real GC_CLKOUT0_DIV_F = (GC_CLK_DIV == 5) ? 5.000  :
-                                       (GC_CLK_DIV == 6) ? 6.000  : 10.000;
+                                       (GC_CLK_DIV == 6) ? 6.000  :
+                                       (GC_CLK_DIV == 7) ? 7.500  : 10.000;
     localparam int  GC_CLK_MHZ       = (GC_CLK_DIV == 5) ? 162    :
-                                       (GC_CLK_DIV == 6) ? 135    : 81;
+                                       (GC_CLK_DIV == 6) ? 135    :
+                                       (GC_CLK_DIV == 7) ? 108    : 81;
     localparam int  GC_VI_PIX_DIV    = (GC_CLK_DIV == 5) ? 6      :
-                                       (GC_CLK_DIV == 6) ? 5      : 3;
+                                       (GC_CLK_DIV == 6) ? 5      :
+                                       (GC_CLK_DIV == 7) ? 4      : 3;
     localparam int  GC_AI_DIV_48KHZ  = (GC_CLK_DIV == 5) ? 3375   :
-                                       (GC_CLK_DIV == 6) ? 2812   : 1687;
+                                       (GC_CLK_DIV == 6) ? 2812   :
+                                       (GC_CLK_DIV == 7) ? 2250   : 1687;
     localparam int  GC_AI_DIV_32KHZ  = (GC_CLK_DIV == 5) ? 5063   :
-                                       (GC_CLK_DIV == 6) ? 4218   : 2531;
-    localparam bit  GC_AI_FRAC_EN    = (GC_CLK_DIV == 5) ? 1'b0   : 1'b1;
+                                       (GC_CLK_DIV == 6) ? 4218   :
+                                       (GC_CLK_DIV == 7) ? 3375   : 2531;
+    localparam bit  GC_AI_FRAC_EN    = ((GC_CLK_DIV == 5) || (GC_CLK_DIV == 7)) ? 1'b0 : 1'b1;
     localparam int  GC_TB_CLK_DIV    = (GC_TB_DIV_OVERRIDE > 0) ? GC_TB_DIV_OVERRIDE :
                                        (GC_CLK_DIV == 5) ? 4      :
-                                       (GC_CLK_DIV == 6) ? 3      : 2;
+                                       (GC_CLK_DIV == 6) ? 3      :
+                                       (GC_CLK_DIV == 7) ? 108    : 2;
     localparam int  GC_RTC_CLK_DIV   = (GC_CLK_DIV == 5) ? 162_000_000 :
-                                       (GC_CLK_DIV == 6) ? 135_000_000 : 81_000_000;
+                                       (GC_CLK_DIV == 6) ? 135_000_000 :
+                                       (GC_CLK_DIV == 7) ? 108_000_000 : 81_000_000;
 
     wire clk_gc, clk_dp, clk_aud;
     wire locked_gc, locked_dp;

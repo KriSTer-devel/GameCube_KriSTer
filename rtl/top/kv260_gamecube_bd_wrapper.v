@@ -10,7 +10,7 @@ module kv260_gamecube_bd_wrapper (
     input  wire        pl_resetn,
 
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk_gc_out CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_mem:m_axi_gx:m_axi_dma, ASSOCIATED_RESET rst_gc_n_out, FREQ_HZ 135000000" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_mem:m_axi_gx:m_axi_dma, ASSOCIATED_RESET rst_gc_n_out, FREQ_HZ 108000000" *)
     output wire        clk_gc_out,
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 rst_gc_n_out RST" *)
     (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
@@ -247,8 +247,8 @@ module kv260_gamecube_bd_wrapper (
     assign m_axi_dma_awqos  = 4'd0;
     assign m_axi_dma_arqos  = 4'd0;
 
-    // Wave 2 full-chip 135 MHz build: GC_CLK_DIV=6 -> MMCM CLKOUT0 = 810/6 = 135.000 MHz.
-    kv260_gamecube_bd_top #(.GC_CLK_DIV(6)) u_top (
+    // Wave 2 full-chip 108 MHz build: GC_CLK_DIV=7 -> MMCM CLKOUT0 = 810/7.5 = 108.000 MHz.
+    kv260_gamecube_bd_top #(.GC_CLK_DIV(7)) u_top (
         .pl_clk0                (pl_clk0),
         .pl_clk1                (pl_clk1),
         .pl_resetn              (pl_resetn),
