@@ -133,7 +133,9 @@ module tb_phase12_unit
         .fpr_wr_en(fpu_wr_en), .fpr_wr_mode(2'd1), .fpr_wr_idx(fpu_wr_idx), .fpr_wr_data(fpu_wr_data),
         .fpr_rd_idx(5'd0), .fpr_rd_ps0(fpu_rd_ps0), .fpr_rd_ps0_f32(fpu_rd_ps0_f32), .fpr_rd_ps1_f32(fpu_rd_ps1_f32),
         .resp_valid(fpu_resp_v), .resp_cr_we(fpu_cr_we), .resp_cr_field(fpu_cr_field),
-        .resp_cr_val(fpu_cr_val), .fpscr_out(fpu_fpscr)
+        .resp_cr_val(fpu_cr_val), .fpscr_out(fpu_fpscr),
+        .fpu_can_accept_pipe(), .fpu_can_accept_nonpipe(),
+        .fpu_pipe_busy(), .fpu_pending_mask()
     );
 
     logic [7:0] st;
