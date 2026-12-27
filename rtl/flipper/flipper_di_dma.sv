@@ -147,7 +147,7 @@ module flipper_di_dma (
                 case (mmio_off[5:2])
                     4'h0: begin // 0x00 DISR
                         if (mmio_wdata[6]) disr[6] <= 1'b0;
-                        if (mmio_wdata[4]) disr[4] <= 1'b0;
+                        if (mmio_wdata[4] && !(di_inval_wait && cache_inval_done) && !(inq_active && dma_req && dma_ready && inq_word_idx == 3'd7)) disr[4] <= 1'b0;
                         if (mmio_wdata[2]) disr[2] <= 1'b0;
                         disr[5] <= mmio_wdata[5];
                         disr[3] <= mmio_wdata[3];

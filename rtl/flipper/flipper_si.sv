@@ -1,6 +1,11 @@
 // flipper_si.sv — Flipper Serial Interface (0xCC00_6400)
 // 4 GameCube Controller Joybus Channels (OUTBUF/INBUFH/INBUFL), SI_POLL, SI_COMCSR,
 // SI_SR, SI_EXILK, and 128-byte SI_IO RAM (0x80..0xFF).
+// Phase 11: Verified against Dolphin SI.cpp / SI_Device.h / SI_DeviceGCController.cpp:
+//   - Joybus 0x00/0xFF returns SI_GC_CONTROLLER (0x0900_0000), not SI_DANCEMAT (0x0900_0300)
+//   - Reading either INBUFH or INBUFL clears channel RDST and updates RDSTINT
+//   - Disconnected channels 1..3 set ERRSTAT|ERRLATCH and NOREP on VBlank/SI_SR.WR poll
+//   - Hardware RDSTINT/TCINT set takes priority over same-cycle W1C clear
 `timescale 1ns / 1ps
 
 module flipper_si (
@@ -41,6 +46,7 @@ module flipper_si (
     logic [31:0] si_io [0:31]; // 128 bytes = 32 words
 
     // Standard GameCube Controller State Packed into INBUFH/INBUFL (Mode 3)
+    // [31]=ERRSTAT(0), [30]=ERRLATCH(0), [29:16]=buttons|PAD_USE_ORIGIN(0x0080), [15:8]=SX, [7:0]=SY
     wire [31:0] pad0_word_h = {(pad0_buttons | 16'h0080) & 16'h3FFF, pad0_stick_x, pad0_stick_y};
     wire [31:0] pad0_word_l = {pad0_cstick_x, pad0_cstick_y, pad0_trig_l, pad0_trig_r};
 
@@ -64,25 +70,18 @@ module flipper_si (
             si_sr     <= 32'd0;
             si_exilk  <= 32'd0;
         end else begin
-            // Automatic VBlank Poll of Enabled Channels
-            if (vblank_pulse && si_poll[7] && pad0_connected) begin
-                inbufh[0] <= pad0_word_h;
-                inbufl[0] <= pad0_word_l;
-                si_sr[29] <= 1'b1; // Ch0 RDST
-                si_comcsr[28] <= 1'b1; // RDSTINT
-            end
-
-            // Reading INBUFH clears RDST for that channel and clears RDSTINT when all read
+            // 1. Reading INBUFH or INBUFL clears RDST for that channel and updates RDSTINT (Dolphin SI.cpp)
             if (mmio_req && !mmio_we) begin
                 case (mmio_off[7:2])
-                    6'h01: begin si_sr[29] <= 1'b0; if (!(si_sr[21]|si_sr[13]|si_sr[5])) si_comcsr[28] <= 1'b0; end
-                    6'h04: begin si_sr[21] <= 1'b0; if (!(si_sr[29]|si_sr[13]|si_sr[5])) si_comcsr[28] <= 1'b0; end
-                    6'h07: begin si_sr[13] <= 1'b0; if (!(si_sr[29]|si_sr[21]|si_sr[5])) si_comcsr[28] <= 1'b0; end
-                    6'h0A: begin si_sr[5]  <= 1'b0; if (!(si_sr[29]|si_sr[21]|si_sr[13])) si_comcsr[28] <= 1'b0; end
+                    6'h01, 6'h02: begin si_sr[29] <= 1'b0; if (!(si_sr[21]|si_sr[13]|si_sr[5])) si_comcsr[28] <= 1'b0; end
+                    6'h04, 6'h05: begin si_sr[21] <= 1'b0; if (!(si_sr[29]|si_sr[13]|si_sr[5])) si_comcsr[28] <= 1'b0; end
+                    6'h07, 6'h08: begin si_sr[13] <= 1'b0; if (!(si_sr[29]|si_sr[21]|si_sr[5])) si_comcsr[28] <= 1'b0; end
+                    6'h0A, 6'h0B: begin si_sr[5]  <= 1'b0; if (!(si_sr[29]|si_sr[21]|si_sr[13])) si_comcsr[28] <= 1'b0; end
                     default: ;
                 endcase
             end
 
+            // 2. CPU MMIO Writes (processed before VBlank poll so hardware events are never lost)
             if (mmio_req && mmio_we) begin
                 if (mmio_off[7]) begin
                     // 0x80..0xFF SI_IO buffer
@@ -106,14 +105,14 @@ module flipper_si (
                                 if (cmd_ch == 2'd0 && pad0_connected) begin
                                     si_comcsr[29] <= 1'b0; // Clear COMERR
                                     case (joy_cmd)
-                                        8'h00, 8'hFF: begin // ID / Reset -> Standard GC Pad 0x090000
-                                            si_io[0] <= 32'h0900_0300;
+                                        8'h00, 8'hFF: begin // ID / Reset -> SI_GC_CONTROLLER (0x09000000)
+                                            si_io[0] <= 32'h0900_0000;
                                         end
                                         8'h40: begin // Poll Pad State
                                             si_io[0] <= pad0_word_h;
                                             si_io[1] <= pad0_word_l;
                                         end
-                                        8'h41, 8'h42: begin // Origins / Calibrate
+                                        8'h41, 8'h42: begin // Origins / Calibrate (10-byte SOrigin)
                                             si_io[0] <= 32'h0080_8080;
                                             si_io[1] <= 32'h8080_0000;
                                             si_io[2] <= 32'h0000_0000;
@@ -128,26 +127,50 @@ module flipper_si (
                             end
                         end
                         6'h0E: begin // 0x38 SI_SR
-                            if (mmio_wdata[31]) begin
-                                // Copy all out buffers -> refresh pad0 poll immediately
-                                si_sr[28] <= 1'b0; si_sr[20] <= 1'b0; si_sr[12] <= 1'b0; si_sr[4] <= 1'b0;
-                                if (pad0_connected) begin
-                                    inbufh[0] <= pad0_word_h;
-                                    inbufl[0] <= pad0_word_l;
-                                    si_sr[29] <= 1'b1;
-                                    si_comcsr[28] <= 1'b1;
-                                end
-                            end
-                            // W1C error bits [3:0] per channel
+                            // W1C error bits [3:0] per channel first
                             si_sr[27:24] <= si_sr[27:24] & ~mmio_wdata[27:24];
                             si_sr[19:16] <= si_sr[19:16] & ~mmio_wdata[19:16];
                             si_sr[11:8]  <= si_sr[11:8]  & ~mmio_wdata[11:8];
                             si_sr[3:0]   <= si_sr[3:0]   & ~mmio_wdata[3:0];
+                            if (mmio_wdata[31]) begin
+                                // Copy all out buffers -> refresh enabled channels immediately
+                                si_sr[28] <= 1'b0; si_sr[20] <= 1'b0; si_sr[12] <= 1'b0; si_sr[4] <= 1'b0;
+                                if (pad0_connected) begin
+                                    inbufh[0]     <= pad0_word_h;
+                                    inbufl[0]     <= pad0_word_l;
+                                    si_sr[29]     <= 1'b1;
+                                    si_comcsr[28] <= 1'b1;
+                                end else begin
+                                    inbufh[0][31:30] <= 2'b11;
+                                    si_sr[27]        <= 1'b1;
+                                end
+                                if (si_poll[6]) begin inbufh[1][31:30] <= 2'b11; si_sr[19] <= 1'b1; end
+                                if (si_poll[5]) begin inbufh[2][31:30] <= 2'b11; si_sr[11] <= 1'b1; end
+                                if (si_poll[4]) begin inbufh[3][31:30] <= 2'b11; si_sr[3]  <= 1'b1; end
+                            end
                         end
                         6'h0F: si_exilk <= mmio_wdata;
                         default: ;
                     endcase
                 end
+            end
+
+            // 3. Automatic VBlank Poll of Enabled Channels (highest priority so RDSTINT is never dropped)
+            if (vblank_pulse) begin
+                if (si_poll[7]) begin
+                    if (pad0_connected) begin
+                        inbufh[0]     <= pad0_word_h;
+                        inbufl[0]     <= pad0_word_l;
+                        si_sr[29]     <= 1'b1; // Ch0 RDST
+                        si_comcsr[28] <= 1'b1; // RDSTINT
+                    end else begin
+                        inbufh[0][31:30] <= 2'b11;
+                        si_sr[27]        <= 1'b1; // Ch0 NOREP
+                    end
+                end
+                if (si_poll[6]) begin inbufh[1][31:30] <= 2'b11; si_sr[19] <= 1'b1; end
+                if (si_poll[5]) begin inbufh[2][31:30] <= 2'b11; si_sr[11] <= 1'b1; end
+                if (si_poll[4]) begin inbufh[3][31:30] <= 2'b11; si_sr[3]  <= 1'b1; end
             end
         end
     end

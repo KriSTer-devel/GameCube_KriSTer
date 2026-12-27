@@ -492,10 +492,48 @@ module flipper_gx_tev (
     logic [7:0]         aa_r, ab_r, ac_r;
     logic [23:0]        cenv_r, aenv_r;
 
-    wire signed [11:0] next_r = tev_stage_calc(ca_rgb_r[23:16], cb_rgb_r[23:16], cc_rgb_r[23:16], cd_r_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
-    wire signed [11:0] next_g = tev_stage_calc(ca_rgb_r[15:8],  cb_rgb_r[15:8],  cc_rgb_r[15:8],  cd_g_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
-    wire signed [11:0] next_b = tev_stage_calc(ca_rgb_r[7:0],   cb_rgb_r[7:0],   cc_rgb_r[7:0],   cd_b_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
-    wire signed [11:0] next_a = tev_stage_calc(aa_r, ab_r, ac_r, ad_s_r, aenv_r[18], aenv_r[17:16], aenv_r[21:20], aenv_r[19]);
+    // Authentic Flipper TEV Compare Mode (bias==3): scale_m selects R8(0), GR16(1), BGR24(2), RGB8(3)
+    wire cmp_r8    = cenv_r[18] ? (ca_rgb_r[23:16] == cb_rgb_r[23:16]) : (ca_rgb_r[23:16] > cb_rgb_r[23:16]);
+    wire cmp_gr16  = cenv_r[18] ? ({ca_rgb_r[15:8], ca_rgb_r[23:16]} == {cb_rgb_r[15:8], cb_rgb_r[23:16]})
+                                : ({ca_rgb_r[15:8], ca_rgb_r[23:16]} >  {cb_rgb_r[15:8], cb_rgb_r[23:16]});
+    wire cmp_bgr24 = cenv_r[18] ? ({ca_rgb_r[7:0], ca_rgb_r[15:8], ca_rgb_r[23:16]} == {cb_rgb_r[7:0], cb_rgb_r[15:8], cb_rgb_r[23:16]})
+                                : ({ca_rgb_r[7:0], ca_rgb_r[15:8], ca_rgb_r[23:16]} >  {cb_rgb_r[7:0], cb_rgb_r[15:8], cb_rgb_r[23:16]});
+    wire cmp_g8    = cenv_r[18] ? (ca_rgb_r[15:8] == cb_rgb_r[15:8]) : (ca_rgb_r[15:8] > cb_rgb_r[15:8]);
+    wire cmp_b8    = cenv_r[18] ? (ca_rgb_r[7:0]  == cb_rgb_r[7:0])  : (ca_rgb_r[7:0]  > cb_rgb_r[7:0]);
+    wire cmp_res_r = (cenv_r[21:20] == 2'd0) ? cmp_r8 : (cenv_r[21:20] == 2'd1) ? cmp_gr16 : (cenv_r[21:20] == 2'd2) ? cmp_bgr24 : cmp_r8;
+    wire cmp_res_g = (cenv_r[21:20] == 2'd0) ? cmp_r8 : (cenv_r[21:20] == 2'd1) ? cmp_gr16 : (cenv_r[21:20] == 2'd2) ? cmp_bgr24 : cmp_g8;
+    wire cmp_res_b = (cenv_r[21:20] == 2'd0) ? cmp_r8 : (cenv_r[21:20] == 2'd1) ? cmp_gr16 : (cenv_r[21:20] == 2'd2) ? cmp_bgr24 : cmp_b8;
+    wire cmp_a_res = (aenv_r[21:20] == 2'd0) ? (aenv_r[18] ? (ca_rgb_r[23:16] == cb_rgb_r[23:16]) : (ca_rgb_r[23:16] > cb_rgb_r[23:16])) :
+                     (aenv_r[21:20] == 2'd1) ? (aenv_r[18] ? ({ca_rgb_r[15:8], ca_rgb_r[23:16]} == {cb_rgb_r[15:8], cb_rgb_r[23:16]})
+                                                           : ({ca_rgb_r[15:8], ca_rgb_r[23:16]} >  {cb_rgb_r[15:8], cb_rgb_r[23:16]})) :
+                     (aenv_r[21:20] == 2'd2) ? (aenv_r[18] ? ({ca_rgb_r[7:0], ca_rgb_r[15:8], ca_rgb_r[23:16]} == {cb_rgb_r[7:0], cb_rgb_r[15:8], cb_rgb_r[23:16]})
+                                                           : ({ca_rgb_r[7:0], ca_rgb_r[15:8], ca_rgb_r[23:16]} >  {cb_rgb_r[7:0], cb_rgb_r[15:8], cb_rgb_r[23:16]})) :
+                                               (aenv_r[18] ? (aa_r == ab_r) : (aa_r > ab_r));
+
+    function automatic logic signed [11:0] tev_cmp_clamp(input logic signed [11:0] d, input logic [7:0] c, input logic pass, input logic do_clamp);
+        logic signed [13:0] sum_v;
+        begin
+            sum_v = $signed({{2{d[11]}}, d}) + (pass ? $signed({6'd0, c}) : 14'sd0);
+            if (do_clamp) begin
+                if (sum_v < 14'sd0)        tev_cmp_clamp = 12'sd0;
+                else if (sum_v > 14'sd255) tev_cmp_clamp = 12'sd255;
+                else                       tev_cmp_clamp = sum_v[11:0];
+            end else begin
+                if (sum_v < -14'sd1024)    tev_cmp_clamp = -12'sd1024;
+                else if (sum_v > 14'sd1023) tev_cmp_clamp = 12'sd1023;
+                else                        tev_cmp_clamp = sum_v[11:0];
+            end
+        end
+    endfunction
+
+    wire signed [11:0] next_r = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_r_r, cc_rgb_r[23:16], cmp_res_r, cenv_r[19])
+                                                       : tev_stage_calc(ca_rgb_r[23:16], cb_rgb_r[23:16], cc_rgb_r[23:16], cd_r_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+    wire signed [11:0] next_g = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_g_r, cc_rgb_r[15:8],  cmp_res_g, cenv_r[19])
+                                                       : tev_stage_calc(ca_rgb_r[15:8],  cb_rgb_r[15:8],  cc_rgb_r[15:8],  cd_g_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+    wire signed [11:0] next_b = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_b_r, cc_rgb_r[7:0],   cmp_res_b, cenv_r[19])
+                                                       : tev_stage_calc(ca_rgb_r[7:0],   cb_rgb_r[7:0],   cc_rgb_r[7:0],   cd_b_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+    wire signed [11:0] next_a = (aenv_r[17:16] == 2'd3) ? tev_cmp_clamp(ad_s_r, ac_r,            cmp_a_res, aenv_r[19])
+                                                       : tev_stage_calc(aa_r, ab_r, ac_r, ad_s_r, aenv_r[18], aenv_r[17:16], aenv_r[21:20], aenv_r[19]);
 
     // INDTEX 2x3 Matrix Multiply (DSP48E2)
     logic [1:0] ind_m;

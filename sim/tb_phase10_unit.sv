@@ -225,7 +225,7 @@ module tb_phase10_unit
                     step <= 8'd42;
                 end
                 8'd42: begin
-                    if (cap_id == 32'h0900_0300 && cap_orig0 == 32'h0080_8080 &&
+                    if (cap_id == 32'h0900_0000 && cap_orig0 == 32'h0080_8080 &&
                         cap_start == 32'h1080_8080 && cap_a == 32'h0180_8080) begin
                         $display("[PASS] T4: SI Pad ID=%08x ORIG=%08x START=%08x A=%08x", cap_id, cap_orig0, cap_start, cap_a);
                         pass_cnt <= pass_cnt + 8'd1;

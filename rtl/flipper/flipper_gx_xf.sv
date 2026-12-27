@@ -51,20 +51,23 @@ module flipper_gx_xf
     // -------------------------------------------------------------------------
     // XF Matrix RAMs & Registers
     // -------------------------------------------------------------------------
-    (* ram_style = "block" *) logic [31:0] xf_ram [0:511];
+    (* ram_style = "block" *) logic [31:0] xf_ram [0:1023];
     initial begin
-        for (int k = 0; k < 512; k = k + 1) xf_ram[k] = 32'd0;
+        for (int k = 0; k < 1024; k = k + 1) xf_ram[k] = 32'd0;
         xf_ram[0]   = 32'h3F80_0000; xf_ram[5]   = 32'h3F80_0000; xf_ram[10]  = 32'h3F80_0000;
         xf_ram[240] = 32'h3F80_0000; xf_ram[245] = 32'h3F80_0000; xf_ram[250] = 32'h3F80_0000;
         xf_ram[256] = 32'h3F80_0000; xf_ram[260] = 32'h3F80_0000; xf_ram[264] = 32'h3F80_0000;
+        xf_ram[756] = 32'h3F80_0000; xf_ram[761] = 32'h3F80_0000; xf_ram[766] = 32'h3F80_0000;
     end
     wire        xf_ram_we    = xf_we && ((xf_addr < 16'h0100) ||
                                          (xf_addr >= 16'h0400 && xf_addr < 16'h0480) ||
+                                         (xf_addr >= 16'h0500 && xf_addr < 16'h0600) ||
                                          (xf_addr >= 16'h0600 && xf_addr < 16'h0680));
-    wire [8:0]  xf_ram_waddr = (xf_addr < 16'h0100) ? {1'b0, xf_addr[7:0]} :
-                               (xf_addr < 16'h0500) ? {2'b10, xf_addr[6:0]} :
-                                                       {2'b11, xf_addr[6:0]};
-    logic [8:0]  xf_ram_raddr;
+    wire [9:0]  xf_ram_waddr = (xf_addr < 16'h0100) ? {2'b00, xf_addr[7:0]} :
+                               (xf_addr < 16'h0500) ? {3'b010, xf_addr[6:0]} :
+                               (xf_addr < 16'h0600) ? {2'b10, xf_addr[7:0]} :
+                                                       {3'b011, xf_addr[6:0]};
+    logic [9:0]  xf_ram_raddr;
     logic [31:0] xf_ram_q;
     always_ff @(posedge clk) begin
         if (xf_ram_we)
@@ -82,7 +85,9 @@ module flipper_gx_xf
     logic [31:0] vp_wd, vp_ht, vp_zrange, vp_xorig, vp_yorig, vp_zfar;
     logic [31:0] proj_p [0:5];
     logic        proj_ortho; // 0 = Perspective, 1 = Orthographic
-    logic [31:0] xf_texmtx_info [0:7];
+    logic [31:0] xf_texmtx_info  [0:7];
+    logic [31:0] xf_postmtx_info [0:7];
+    logic        xf_dualtex_en;
     logic        xf_vp_loaded;
 
     // BP SU_SSIZE0..7 / SU_TSIZE0..7 texture scale (BP 0x30..0x3F)
@@ -116,10 +121,12 @@ module flipper_gx_xf
             proj_p[2]       <= 32'h3F80_0000;
             proj_p[4]       <= 32'h3F80_0000;
             proj_ortho      <= 1'b1;
+            xf_dualtex_en <= 1'b0;
             for (i = 0; i < 8; i = i + 1) begin
-                xf_texmtx_info[i] <= {21'd0, 4'(5 + i), 7'd0}; // src=TEXi (XF sourcerow 5..12 = TEX0..TEX7), form=AB11
-                su_ssize_m1[i]    <= 16'd63;
-                su_tsize_m1[i]    <= 16'd63;
+                xf_texmtx_info[i]  <= {21'd0, 4'(5 + i), 7'd0}; // src=TEXi (XF sourcerow 5..12 = TEX0..TEX7), form=AB11
+                xf_postmtx_info[i] <= 32'd61;                   // GX_PTIDENTITY
+                su_ssize_m1[i]     <= 16'd63;
+                su_tsize_m1[i]     <= 16'd63;
             end
             su_scale_valid  <= 8'd0;
             xf_vp_loaded    <= 1'b0;
@@ -135,6 +142,7 @@ module flipper_gx_xf
                     16'h100F: xf_col1_ctrl    <= xf_wdata;
                     16'h1010: xf_alp0_ctrl    <= xf_wdata;
                     16'h1011: xf_alp1_ctrl    <= xf_wdata;
+                    16'h1012: xf_dualtex_en   <= xf_wdata[0];
                     16'h1018: xf_mtx_idx_a    <= xf_wdata;
                     16'h1019: xf_mtx_idx_b    <= xf_wdata;
                     16'h101A: begin vp_wd     <= xf_wdata; xf_vp_loaded <= 1'b1; end
@@ -154,6 +162,9 @@ module flipper_gx_xf
                     16'h1040, 16'h1041, 16'h1042, 16'h1043,
                     16'h1044, 16'h1045, 16'h1046, 16'h1047:
                         xf_texmtx_info[xf_addr[2:0]] <= xf_wdata;
+                    16'h1050, 16'h1051, 16'h1052, 16'h1053,
+                    16'h1054, 16'h1055, 16'h1056, 16'h1057:
+                        xf_postmtx_info[xf_addr[2:0]] <= xf_wdata;
                     default: ;
                 endcase
             end
@@ -448,7 +459,7 @@ module flipper_gx_xf
     // -------------------------------------------------------------------------
     // Micro-Sequenced Vertex Transform, Lighting, Multi-TexGen & Near-Plane Clipper
     // -------------------------------------------------------------------------
-    typedef enum logic [6:0] {
+    typedef enum logic [7:0] {
         X_IDLE,
         X_MV_PRE,
         // ModelView 3x4 (pos * pos_mtx)
@@ -465,8 +476,12 @@ module flipper_gx_xf
         X_NDC_Y, X_VP_Y0, X_VP_Y1,
         X_NDC_Z, X_VP_Z0, X_VP_Z1, X_VP_Z2,
         // Multi-TexCoord0..7 transform + scale loop
-        X_TC_START, X_TC_U0, X_TC_U1, X_TC_U2, X_TC_U2B, X_TC_U2C, X_TC_U3, X_TC_US,
-        X_TC_V0, X_TC_V1, X_TC_V2, X_TC_V2B, X_TC_V2C, X_TC_V3, X_TC_VS,
+        X_TC_START, X_TC_P_PRE,
+        X_TC_U0, X_TC_U1, X_TC_U2, X_TC_U2B, X_TC_U2C, X_TC_U3, X_TC_U4,
+        X_TC_V0, X_TC_V1, X_TC_V2, X_TC_V2B, X_TC_V2C, X_TC_V3, X_TC_V4,
+        X_TC_Q0, X_TC_Q1, X_TC_Q2, X_TC_Q2B, X_TC_Q2C, X_TC_Q3, X_TC_Q4,
+        X_TC_DIV_Q, X_TC_DIV_U, X_TC_DIV_V,
+        X_TC_US, X_TC_VS,
         // Normal transform & Dual-Channel Lighting (COLOR0 + COLOR1 + Distance Atten)
         X_NRM_X1, X_NRM_X2, X_NRM_X3,
         X_NRM_Y0, X_NRM_Y1, X_NRM_Y2, X_NRM_Y3, X_NRM_Y4,
@@ -502,7 +517,9 @@ module flipper_gx_xf
     logic [8:0]  cl_tq8;
 
     // Working registers
-    logic [7:0]  pm_base, tm_base;
+    logic [7:0]  pm_base, tm_base, ptm_base;
+    logic [31:0] tq_f, inv_q;
+    logic        tc_proj, tc_dual, tc_in_post;
     logic [6:0]  nm_base;
     logic [31:0] acc, tmp;
     logic [31:0] vx, vy, vz;
@@ -562,46 +579,53 @@ module flipper_gx_xf
     endfunction
 
     // Single-Port Synchronous BRAM Read-Address Lookahead
+    wire [1:0] tc_bank = tc_in_post ? 2'b10 : 2'b00;
+    wire [7:0] tc_base = tc_in_post ? ptm_base : tm_base;
     always_comb begin
-        xf_ram_raddr = 9'd0;
+        xf_ram_raddr = 10'd0;
         case (xst)
-            X_IDLE:        xf_ram_raddr = {1'b0, vtx_in.pos_mtx, 2'b00};
-            X_MV_X0:       xf_ram_raddr = {1'b0, pm_base + 8'd1};
-            X_MV_X2:       xf_ram_raddr = {1'b0, pm_base + 8'd2};
-            X_MV_X4:       xf_ram_raddr = {1'b0, pm_base + 8'd3};
-            X_MV_X5:       xf_ram_raddr = {1'b0, pm_base + 8'd4};
-            X_MV_Y0:       xf_ram_raddr = {1'b0, pm_base + 8'd5};
-            X_MV_Y2:       xf_ram_raddr = {1'b0, pm_base + 8'd6};
-            X_MV_Y4:       xf_ram_raddr = {1'b0, pm_base + 8'd7};
-            X_MV_Y5:       xf_ram_raddr = {1'b0, pm_base + 8'd8};
-            X_MV_Z0:       xf_ram_raddr = {1'b0, pm_base + 8'd9};
-            X_MV_Z2:       xf_ram_raddr = {1'b0, pm_base + 8'd10};
-            X_MV_Z4:       xf_ram_raddr = {1'b0, pm_base + 8'd11};
-            X_TC_START:    xf_ram_raddr = {1'b0, vin.tex_mtx[tc_idx], 2'b00};
-            X_TC_U1:       xf_ram_raddr = {1'b0, tm_base + 8'd1};
-            X_TC_U2B:      xf_ram_raddr = {1'b0, tm_base + 8'd2};
-            X_TC_U3:       xf_ram_raddr = {1'b0, tm_base + 8'd3};
-            X_TC_US:       xf_ram_raddr = {1'b0, tm_base + 8'd4};
-            X_TC_V1:       xf_ram_raddr = {1'b0, tm_base + 8'd5};
-            X_TC_V2B:      xf_ram_raddr = {1'b0, tm_base + 8'd6};
-            X_TC_V3:       xf_ram_raddr = {1'b0, tm_base + 8'd7};
-            X_TC_VS:       xf_ram_raddr = {2'b10, nm_base};
-            X_NRM_X1:      xf_ram_raddr = {2'b10, nm_base + 7'd1};
-            X_NRM_X3:      xf_ram_raddr = {2'b10, nm_base + 7'd2};
-            X_NRM_Y1:      xf_ram_raddr = {2'b10, nm_base + 7'd3};
-            X_NRM_Y2:      xf_ram_raddr = {2'b10, nm_base + 7'd4};
-            X_NRM_Y4:      xf_ram_raddr = {2'b10, nm_base + 7'd5};
-            X_NRM_Z1:      xf_ram_raddr = {2'b10, nm_base + 7'd6};
-            X_NRM_Z2:      xf_ram_raddr = {2'b10, nm_base + 7'd7};
-            X_NRM_Z4:      xf_ram_raddr = {2'b10, nm_base + 7'd8};
-            X_LGT_CHECK:   xf_ram_raddr = (cur_col_ctrl[10:9] == 2'b01) ? {2'b11, l_idx, 4'd13} : {2'b11, l_idx, 4'd10};
-            X_LGT_LOAD0:   xf_ram_raddr = l_is_spec ? {2'b11, l_idx, 4'd14} : {2'b11, l_idx, 4'd11};
-            X_LGT_LOAD1:   xf_ram_raddr = l_is_spec ? {2'b11, l_idx, 4'd15} : {2'b11, l_idx, 4'd12};
-            X_LGT_LOAD2:   xf_ram_raddr = {2'b11, l_idx, 4'd3};
-            X_LGT_RSQ5:    xf_ram_raddr = {2'b11, l_idx, 4'd7}; // k0
-            X_LGT_ATT_K0:  xf_ram_raddr = {2'b11, l_idx, 4'd8}; // k1
-            X_LGT_ATT_K1:  xf_ram_raddr = {2'b11, l_idx, 4'd9}; // k2
-            default:       xf_ram_raddr = 9'd0;
+            X_IDLE:        xf_ram_raddr = {2'b00, vtx_in.pos_mtx, 2'b00};
+            X_MV_X0:       xf_ram_raddr = {2'b00, pm_base + 8'd1};
+            X_MV_X2:       xf_ram_raddr = {2'b00, pm_base + 8'd2};
+            X_MV_X4:       xf_ram_raddr = {2'b00, pm_base + 8'd3};
+            X_MV_X5:       xf_ram_raddr = {2'b00, pm_base + 8'd4};
+            X_MV_Y0:       xf_ram_raddr = {2'b00, pm_base + 8'd5};
+            X_MV_Y2:       xf_ram_raddr = {2'b00, pm_base + 8'd6};
+            X_MV_Y4:       xf_ram_raddr = {2'b00, pm_base + 8'd7};
+            X_MV_Y5:       xf_ram_raddr = {2'b00, pm_base + 8'd8};
+            X_MV_Z0:       xf_ram_raddr = {2'b00, pm_base + 8'd9};
+            X_MV_Z2:       xf_ram_raddr = {2'b00, pm_base + 8'd10};
+            X_MV_Z4:       xf_ram_raddr = {2'b00, pm_base + 8'd11};
+            X_TC_START:    xf_ram_raddr = {2'b00, vin.tex_mtx[tc_idx], 2'b00};
+            X_TC_P_PRE:    xf_ram_raddr = {2'b10, ptm_base};
+            X_TC_U1:       xf_ram_raddr = {tc_bank, tc_base + 8'd1};
+            X_TC_U2B:      xf_ram_raddr = {tc_bank, tc_base + 8'd2};
+            X_TC_U3:       xf_ram_raddr = {tc_bank, tc_base + 8'd3};
+            X_TC_U4:       xf_ram_raddr = {tc_bank, tc_base + 8'd4};
+            X_TC_V1:       xf_ram_raddr = {tc_bank, tc_base + 8'd5};
+            X_TC_V2B:      xf_ram_raddr = {tc_bank, tc_base + 8'd6};
+            X_TC_V3:       xf_ram_raddr = {tc_bank, tc_base + 8'd7};
+            X_TC_V4:       xf_ram_raddr = {tc_bank, tc_base + 8'd8};
+            X_TC_Q1:       xf_ram_raddr = {tc_bank, tc_base + 8'd9};
+            X_TC_Q2B:      xf_ram_raddr = {tc_bank, tc_base + 8'd10};
+            X_TC_Q3:       xf_ram_raddr = {tc_bank, tc_base + 8'd11};
+            X_TC_VS:       xf_ram_raddr = {3'b010, nm_base};
+            X_NRM_X1:      xf_ram_raddr = {3'b010, nm_base + 7'd1};
+            X_NRM_X3:      xf_ram_raddr = {3'b010, nm_base + 7'd2};
+            X_NRM_Y1:      xf_ram_raddr = {3'b010, nm_base + 7'd3};
+            X_NRM_Y2:      xf_ram_raddr = {3'b010, nm_base + 7'd4};
+            X_NRM_Y4:      xf_ram_raddr = {3'b010, nm_base + 7'd5};
+            X_NRM_Z1:      xf_ram_raddr = {3'b010, nm_base + 7'd6};
+            X_NRM_Z2:      xf_ram_raddr = {3'b010, nm_base + 7'd7};
+            X_NRM_Z4:      xf_ram_raddr = {3'b010, nm_base + 7'd8};
+            X_LGT_CHECK:   xf_ram_raddr = (cur_col_ctrl[10:9] == 2'b01) ? {3'b011, l_idx, 4'd13} : {3'b011, l_idx, 4'd10};
+            X_LGT_LOAD0:   xf_ram_raddr = l_is_spec ? {3'b011, l_idx, 4'd14} : {3'b011, l_idx, 4'd11};
+            X_LGT_LOAD1:   xf_ram_raddr = l_is_spec ? {3'b011, l_idx, 4'd15} : {3'b011, l_idx, 4'd12};
+            X_LGT_LOAD2:   xf_ram_raddr = {3'b011, l_idx, 4'd3};
+            X_LGT_RSQ5:    xf_ram_raddr = {3'b011, l_idx, 4'd7}; // k0
+            X_LGT_ATT_K0:  xf_ram_raddr = {3'b011, l_idx, 4'd8}; // k1
+            X_LGT_ATT_K1:  xf_ram_raddr = {3'b011, l_idx, 4'd9}; // k2
+            default:       xf_ram_raddr = 10'd0;
         endcase
     end
 
@@ -829,41 +853,26 @@ module flipper_gx_xf
                     end
                 end
 
-                // ---- Multi-TexCoord0..7 Transform + Scale Loop ----
+                // ---- Multi-TexCoord0..7 Transform + STQ + DualTex + Scale Loop (Dolphin TransformUnit.cpp) ----
                 X_TC_START: begin
-                    if (tc_idx == 3'd0 && !proj_ortho) begin
-                        if (!fp_done) begin
-                            // Wait for sz_f addition from X_VP_Z2
-                        end else begin
-                            sz_f <= fp_res;
-                            tm_base   <= {vin.tex_mtx[0], 2'b00};
-                            u_sc_i     = su_scale_valid[0] ? (su_ssize_m1[0] + 16'd1) : {5'd0, map_width[0]};
-                            v_sc_i     = su_scale_valid[0] ? (su_tsize_m1[0] + 16'd1) : {5'd0, map_height[0]};
-                            u_scale_f <= u16_to_fp32(u_sc_i);
-                            v_scale_f <= u16_to_fp32(v_sc_i);
-                            tc_src_sel = xf_texmtx_info[0][10:7];
-                            tc_vs_scaled <= 1'b0;
-                            case (tc_src_sel)
-                                4'd0: begin tc_src_u <= vx;        tc_src_v <= vy;        tc_src_z <= xf_texmtx_info[0][2] ? vz        : 32'h3F80_0000; end
-                                4'd1: begin tc_src_u <= vin.nrm_x; tc_src_v <= vin.nrm_y; tc_src_z <= xf_texmtx_info[0][2] ? vin.nrm_z : 32'h3F80_0000; end
-                                default: begin
-                                    tc_src_u <= vin.tex_u[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : 3'd0];
-                                    tc_src_v <= vin.tex_v[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : 3'd0];
-                                    tc_src_z <= 32'h3F80_0000;
-                                end
-                            endcase
-                            xst <= X_TC_U0;
-                        end
+                    if (tc_idx == 3'd0 && !proj_ortho && !fp_done) begin
+                        // Wait for sz_f addition from X_VP_Z2
                     end else begin
+                        if (tc_idx == 3'd0 && !proj_ortho) sz_f <= fp_res;
+                        tm_base      <= {vin.tex_mtx[tc_idx], 2'b00};
+                        ptm_base     <= {xf_postmtx_info[tc_idx][5:0], 2'b00};
+                        tc_proj      <= xf_texmtx_info[tc_idx][1];
+                        tc_dual      <= xf_dualtex_en && (xf_postmtx_info[tc_idx][5:0] != 6'd61);
+                        tc_in_post   <= 1'b0;
                         tc_vs_scaled <= 1'b0;
-                        tm_base   <= {vin.tex_mtx[tc_idx], 2'b00};
-                        u_sc_i     = su_scale_valid[tc_idx] ? (su_ssize_m1[tc_idx] + 16'd1) : {5'd0, map_width[tc_idx]};
-                        v_sc_i     = su_scale_valid[tc_idx] ? (su_tsize_m1[tc_idx] + 16'd1) : {5'd0, map_height[tc_idx]};
-                        u_scale_f <= u16_to_fp32(u_sc_i);
-                        v_scale_f <= u16_to_fp32(v_sc_i);
-                        tc_src_sel = xf_texmtx_info[tc_idx][10:7];
+                        u_sc_i        = su_scale_valid[tc_idx] ? (su_ssize_m1[tc_idx] + 16'd1) : {5'd0, map_width[tc_idx]};
+                        v_sc_i        = su_scale_valid[tc_idx] ? (su_tsize_m1[tc_idx] + 16'd1) : {5'd0, map_height[tc_idx]};
+                        u_scale_f    <= u16_to_fp32(u_sc_i);
+                        v_scale_f    <= u16_to_fp32(v_sc_i);
+                        tc_src_sel    = xf_texmtx_info[tc_idx][10:7];
                         case (tc_src_sel)
-                            4'd0: begin tc_src_u <= vx;        tc_src_v <= vy;        tc_src_z <= xf_texmtx_info[tc_idx][2] ? vz        : 32'h3F80_0000; end
+                            // Dolphin TransformUnit.cpp: SourceRow::Geom uses object-space vin.x/y/z (NOT view-space vx/vy/vz!)
+                            4'd0: begin tc_src_u <= vin.pos_x; tc_src_v <= vin.pos_y; tc_src_z <= xf_texmtx_info[tc_idx][2] ? vin.pos_z : 32'h3F80_0000; end
                             4'd1: begin tc_src_u <= vin.nrm_x; tc_src_v <= vin.nrm_y; tc_src_z <= xf_texmtx_info[tc_idx][2] ? vin.nrm_z : 32'h3F80_0000; end
                             default: begin
                                 tc_src_u <= vin.tex_u[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : tc_idx];
@@ -875,10 +884,23 @@ module flipper_gx_xf
                     end
                 end
 
+                // 1-cycle BRAM lookahead for DualTex post-matrix [ptm_base + 0]
+                X_TC_P_PRE: begin
+                    xst <= X_TC_U0;
+                end
+
                 X_TC_U0: begin
-                    if (vin.tex_mtx[tc_idx] == 6'd60) begin
-                        fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= tc_src_u; fp_b <= u_scale_f;
-                        xst      <= X_TC_US;
+                    if (!tc_in_post && (vin.tex_mtx[tc_idx] == 6'd60)) begin
+                        tu_f <= tc_src_u;
+                        tv_f <= tc_src_v;
+                        tq_f <= tc_src_z;
+                        if (tc_dual) begin
+                            tc_in_post <= 1'b1;
+                            xst        <= X_TC_P_PRE;
+                        end else begin
+                            fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= tc_src_u; fp_b <= u_scale_f;
+                            xst      <= X_TC_US;
+                        end
                     end else begin
                         fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= xf_ram_q; fp_b <= tc_src_u;
                         xst      <= X_TC_U1;
@@ -888,46 +910,93 @@ module flipper_gx_xf
                 X_TC_U2:  if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_TC_U2B; end
                 X_TC_U2B: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=tc_src_z; xst<=X_TC_U2C; end
                 X_TC_U2C: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_TC_U3; end
-                X_TC_U3:  if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_TC_V0; end
-                X_TC_V0:  if (fp_done) begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=fp_res; fp_b<=u_scale_f; xst<=X_TC_US; end
+                X_TC_U3:  if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_TC_U4; end
+                X_TC_U4:  if (fp_done) begin tu_f <= fp_res; xst <= X_TC_V0; end
 
-                X_TC_US: if (fp_done) begin
-                    tu_f <= fp_res;
-                    if (vin.tex_mtx[tc_idx] == 6'd60) begin
-                        fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=tc_src_v; fp_b<=v_scale_f; xst<=X_TC_VS;
-                    end else begin
-                        fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=tc_src_u; xst<=X_TC_V1;
-                    end
-                end
+                X_TC_V0:  begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=tc_src_u; xst<=X_TC_V1; end
                 X_TC_V1:  if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=tc_src_v; xst<=X_TC_V2; end
                 X_TC_V2:  if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_TC_V2B; end
                 X_TC_V2B: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=tc_src_z; xst<=X_TC_V2C; end
                 X_TC_V2C: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_TC_V3; end
-                X_TC_V3:  if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_TC_VS; end
+                X_TC_V3:  if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_TC_V4; end
+                X_TC_V4:  if (fp_done) begin
+                    tv_f <= fp_res;
+                    if (tc_proj || tc_in_post) begin
+                        xst <= X_TC_Q0;
+                    end else if (tc_dual) begin
+                        tc_in_post <= 1'b1;
+                        tc_src_u   <= tu_f;
+                        tc_src_v   <= fp_res;
+                        tc_src_z   <= 32'h3F80_0000;
+                        xst        <= X_TC_P_PRE;
+                    end else begin
+                        fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= tu_f; fp_b <= u_scale_f;
+                        xst      <= X_TC_US;
+                    end
+                end
+
+                // Row 2 (Q) for STQ projective texgen or DualTex 3x4 post-transform matrix
+                X_TC_Q0:  begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=tc_src_u; xst<=X_TC_Q1; end
+                X_TC_Q1:  if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=tc_src_v; xst<=X_TC_Q2; end
+                X_TC_Q2:  if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_TC_Q2B; end
+                X_TC_Q2B: if (fp_done) begin acc <= fp_res; fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=xf_ram_q; fp_b<=tc_src_z; xst<=X_TC_Q2C; end
+                X_TC_Q2C: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=acc; fp_b<=fp_res; xst<=X_TC_Q3; end
+                X_TC_Q3:  if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=fp_res; fp_b<=xf_ram_q; xst<=X_TC_Q4; end
+                X_TC_Q4:  if (fp_done) begin
+                    tq_f <= fp_res;
+                    if (tc_dual && !tc_in_post) begin
+                        tc_in_post <= 1'b1;
+                        tc_src_u   <= tu_f;
+                        tc_src_v   <= tv_f;
+                        tc_src_z   <= fp_res;
+                        xst        <= X_TC_P_PRE;
+                    end else if (fp_res[30:23] == 8'd0) begin
+                        inv_q    <= 32'h3F00_0000;
+                        fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= tu_f; fp_b <= 32'h3F00_0000;
+                        xst      <= X_TC_DIV_U;
+                    end else begin
+                        fp_start <= 1; fp_op <= FP_OP_RCP; fp_a <= fp_res;
+                        xst      <= X_TC_DIV_Q;
+                    end
+                end
+                X_TC_DIV_Q: if (fp_done) begin
+                    inv_q    <= fp_res;
+                    fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= tu_f; fp_b <= fp_res;
+                    xst      <= X_TC_DIV_U;
+                end
+                X_TC_DIV_U: if (fp_done) begin
+                    tu_f     <= fp_res;
+                    fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= tv_f; fp_b <= inv_q;
+                    xst      <= X_TC_DIV_V;
+                end
+                X_TC_DIV_V: if (fp_done) begin
+                    tv_f     <= fp_res;
+                    fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= tu_f; fp_b <= u_scale_f;
+                    xst      <= X_TC_US;
+                end
+
+                X_TC_US: if (fp_done) begin
+                    tu_f     <= fp_res;
+                    fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= tv_f; fp_b <= v_scale_f;
+                    xst      <= X_TC_VS;
+                end
 
                 X_TC_VS: if (fp_done) begin
-                    // Dedicated flag so non-identity tex_mtx always scales V by v_scale_f!
-                    if (vin.tex_mtx[tc_idx] != 6'd60 && !tc_vs_scaled) begin
-                        tc_vs_scaled <= 1'b1;
-                        fp_start     <= 1; fp_op <= FP_OP_MUL; fp_a <= fp_res; fp_b <= v_scale_f;
+                    fx_u = fp32_to_fixed(tu_f,   4'd4);
+                    fx_v = fp32_to_fixed(fp_res, 4'd4);
+                    vout_reg.u[tc_idx] <= fx_u[15:0];
+                    vout_reg.v[tc_idx] <= fx_v[15:0];
+                    if ({1'b0, tc_idx} + 4'd1 < active_texgens) begin
+                        tc_idx <= tc_idx + 3'd1;
+                        xst    <= X_TC_START;
                     end else begin
-                        tc_vs_scaled <= 1'b0;
-                        fx_u = fp32_to_fixed(tu_f,   4'd4);
-                        fx_v = fp32_to_fixed(fp_res, 4'd4);
-                        vout_reg.u[tc_idx] <= fx_u[15:0];
-                        vout_reg.v[tc_idx] <= fx_v[15:0];
-                        if ({1'b0, tc_idx} + 4'd1 < active_texgens) begin
-                            tc_idx <= tc_idx + 3'd1;
-                            xst    <= X_TC_START;
+                        lit0_r <= 11'd255; lit0_g <= 11'd255; lit0_b <= 11'd255;
+                        lit1_r <= 11'd255; lit1_g <= 11'd255; lit1_b <= 11'd255;
+                        if (!xf_col0_ctrl[1] && !xf_col1_ctrl[1]) begin
+                            xst <= X_EMIT;
                         end else begin
-                            lit0_r <= 11'd255; lit0_g <= 11'd255; lit0_b <= 11'd255;
-                            lit1_r <= 11'd255; lit1_g <= 11'd255; lit1_b <= 11'd255;
-                            if (!xf_col0_ctrl[1] && !xf_col1_ctrl[1]) begin
-                                xst <= X_EMIT;
-                            end else begin
-                                fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= xf_ram_q; fp_b <= vin.nrm_x;
-                                xst      <= X_NRM_X1;
-                            end
+                            fp_start <= 1; fp_op <= FP_OP_MUL; fp_a <= xf_ram_q; fp_b <= vin.nrm_x;
+                            xst      <= X_NRM_X1;
                         end
                     end
                 end
@@ -1108,16 +1177,21 @@ module flipper_gx_xf
                 end
 
                 X_EMIT: begin
+                    logic [7:0] out_r0, out_g0, out_b0, out_a0;
+                    logic [7:0] out_r1, out_g1, out_b1, out_a1;
+                    logic [7:0] amb0_a_v, amb1_a_v;
+                    logic [15:0] su_k, sv_k;
+                    logic [23:0] srtg_u, srtg_v;
                     fx_x = fp32_to_fixed(sx_f, 4'd0);
                     fx_y = fp32_to_fixed(sy_f, 4'd0);
                     fx_z = fp32_to_fixed(sz_f, 4'd0);
 
-                    if (fx_x < -26'sd2048)     vout_reg.x <= -16'sd2048;
-                    else if (fx_x > 26'sd2047) vout_reg.x <=  16'sd2047;
+                    if (fx_x < -26'sd8192)     vout_reg.x <= -16'sd8192;
+                    else if (fx_x > 26'sd8191) vout_reg.x <=  16'sd8191;
                     else                       vout_reg.x <= fx_x[15:0];
 
-                    if (fx_y < -26'sd2048)     vout_reg.y <= -16'sd2048;
-                    else if (fx_y > 26'sd2047) vout_reg.y <=  16'sd2047;
+                    if (fx_y < -26'sd8192)     vout_reg.y <= -16'sd8192;
+                    else if (fx_y > 26'sd8191) vout_reg.y <=  16'sd8191;
                     else                       vout_reg.y <= fx_y[15:0];
 
                     if (fx_z < 26'sd0)              vout_reg.z <= 24'h00_0000;
@@ -1131,23 +1205,42 @@ module flipper_gx_xf
                     vout_reg.inv_w   <= inv_w;
                     vout_reg.clip_in <= clip_in_reg;
 
-                    // Modulate Material0 * Lit0 -> COLOR0 (RAS0)
-                    fin_lr = (lit0_r > 11'd255) ? 8'd255 : lit0_r[7:0];
-                    fin_lg = (lit0_g > 11'd255) ? 8'd255 : lit0_g[7:0];
-                    fin_lb = (lit0_b > 11'd255) ? 8'd255 : lit0_b[7:0];
-                    vout_reg.r <= 8'((16'(mat0_r) * (16'(fin_lr) + 16'd1)) >> 8);
-                    vout_reg.g <= 8'((16'(mat0_g) * (16'(fin_lg) + 16'd1)) >> 8);
-                    vout_reg.b <= 8'((16'(mat0_b) * (16'(fin_lb) + 16'd1)) >> 8);
-                    vout_reg.a <= mat0_a;
+                    fin_lr   = (lit0_r > 11'd255) ? 8'd255 : lit0_r[7:0];
+                    fin_lg   = (lit0_g > 11'd255) ? 8'd255 : lit0_g[7:0];
+                    fin_lb   = (lit0_b > 11'd255) ? 8'd255 : lit0_b[7:0];
+                    amb0_a_v = xf_alp0_ctrl[6] ? vin.a : xf_amb0[7:0];
+                    out_r0   = 8'((16'(mat0_r) * (16'(fin_lr) + 16'd1)) >> 8);
+                    out_g0   = 8'((16'(mat0_g) * (16'(fin_lg) + 16'd1)) >> 8);
+                    out_b0   = 8'((16'(mat0_b) * (16'(fin_lb) + 16'd1)) >> 8);
+                    out_a0   = xf_alp0_ctrl[1] ? 8'((16'(mat0_a) * (16'(amb0_a_v) + 16'd1)) >> 8) : mat0_a;
+                    vout_reg.r <= out_r0; vout_reg.g <= out_g0; vout_reg.b <= out_b0; vout_reg.a <= out_a0;
 
-                    // Modulate Material1 * Lit1 -> COLOR1 (RAS1)
-                    fin_lr = (lit1_r > 11'd255) ? 8'd255 : lit1_r[7:0];
-                    fin_lg = (lit1_g > 11'd255) ? 8'd255 : lit1_g[7:0];
-                    fin_lb = (lit1_b > 11'd255) ? 8'd255 : lit1_b[7:0];
-                    vout_reg.r1 <= 8'((16'(mat1_r) * (16'(fin_lr) + 16'd1)) >> 8);
-                    vout_reg.g1 <= 8'((16'(mat1_g) * (16'(fin_lg) + 16'd1)) >> 8);
-                    vout_reg.b1 <= 8'((16'(mat1_b) * (16'(fin_lb) + 16'd1)) >> 8);
-                    vout_reg.a1 <= mat1_a;
+                    fin_lr   = (lit1_r > 11'd255) ? 8'd255 : lit1_r[7:0];
+                    fin_lg   = (lit1_g > 11'd255) ? 8'd255 : lit1_g[7:0];
+                    fin_lb   = (lit1_b > 11'd255) ? 8'd255 : lit1_b[7:0];
+                    amb1_a_v = xf_alp1_ctrl[6] ? vin.a1 : xf_amb1[7:0];
+                    out_r1   = 8'((16'(mat1_r) * (16'(fin_lr) + 16'd1)) >> 8);
+                    out_g1   = 8'((16'(mat1_g) * (16'(fin_lg) + 16'd1)) >> 8);
+                    out_b1   = 8'((16'(mat1_b) * (16'(fin_lb) + 16'd1)) >> 8);
+                    out_a1   = xf_alp1_ctrl[1] ? 8'((16'(mat1_a) * (16'(amb1_a_v) + 16'd1)) >> 8) : mat1_a;
+                    vout_reg.r1 <= out_r1; vout_reg.g1 <= out_g1; vout_reg.b1 <= out_b1; vout_reg.a1 <= out_a1;
+
+                    // GX_TG_SRTG (texgentype == 2: Color0, 3: Color1) -> Q12.4 texcoords from lit RAS color!
+                    for (int k = 0; k < 8; k = k + 1) begin
+                        if (xf_texmtx_info[k][6:4] == 3'd2 || xf_texmtx_info[k][6:4] == 3'd3) begin
+                            su_k = su_scale_valid[k] ? (su_ssize_m1[k] + 16'd1) : {5'd0, map_width[k]};
+                            sv_k = su_scale_valid[k] ? (su_tsize_m1[k] + 16'd1) : {5'd0, map_height[k]};
+                            if (xf_texmtx_info[k][6:4] == 3'd2) begin
+                                srtg_u = (24'(out_r0) * 24'(su_k)) >> 4;
+                                srtg_v = (24'(out_g0) * 24'(sv_k)) >> 4;
+                            end else begin
+                                srtg_u = (24'(out_r1) * 24'(su_k)) >> 4;
+                                srtg_v = (24'(out_g1) * 24'(sv_k)) >> 4;
+                            end
+                            vout_reg.u[k] <= srtg_u[15:0];
+                            vout_reg.v[k] <= srtg_v[15:0];
+                        end
+                    end
 
                     vout_valid_reg <= 1'b1;
                     xst            <= X_IDLE;

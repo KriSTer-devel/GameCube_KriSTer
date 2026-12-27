@@ -429,7 +429,7 @@ module flipper_dsp (
             end
 
             // CPU MMIO Reads (side effect: reading 0x06 DSP_MAILBOX_L clears dsp_mbox_valid!)
-            if (mmio_req && !mmio_we && (mmio_off[6:1] == 6'h03)) begin
+            if (mmio_req && !mmio_we && (mmio_off[6:1] == 6'h03) && !core_dsp_mbox_wr_lo) begin
                 dsp_mbox_valid <= 1'b0;
             end
 
@@ -453,11 +453,11 @@ module flipper_dsp (
                         end
                         if (mmio_wdata[1]) csr_piint <= 1'b1; // Set by CPU, cleared by DSP ack or reset
                         csr_halt      <= mmio_wdata[2];
-                        if (mmio_wdata[3]) csr_aidint <= 1'b0; // W1C
+                        if (mmio_wdata[3] && !(aid_active && aid_dma_req && aid_dma_ready && aid_word_in_blk == 3'd7 && ai_dma_blocks_rem <= 15'd1)) csr_aidint <= 1'b0; // W1C
                         csr_aidintmsk <= mmio_wdata[4];
-                        if (mmio_wdata[5]) csr_arint  <= 1'b0; // W1C
+                        if (mmio_wdata[5] && !(ar_st == AR_WRITE && ar_dma_ready && ar_bytes_rem <= 25'd4) && !(ar_st == AR_IDLE && ar_start_trigger && ar_cnt[24:0] == 25'd0)) csr_arint  <= 1'b0; // W1C
                         csr_arintmsk  <= mmio_wdata[6];
-                        if (mmio_wdata[7]) csr_dspint <= 1'b0; // W1C
+                        if (mmio_wdata[7] && !core_irq_pulse) csr_dspint <= 1'b0; // W1C
                         csr_dspintmsk <= mmio_wdata[8];
                         csr_resetv    <= mmio_wdata[10];
                         if (mmio_wdata[11]) begin
