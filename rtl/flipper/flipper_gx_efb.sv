@@ -594,6 +594,7 @@ module flipper_gx_efb
     // -------------------------------------------------------------------------
     typedef enum logic [5:0] {
         ST_IDLE,
+        ST_TRI_AREA,
         ST_TRI_SETUP,
         ST_TRI_SETUP2,
         ST_TRI_RCP1,
@@ -603,7 +604,9 @@ module flipper_gx_efb
         ST_TRI_STEP,
         ST_TRI_INTERP,
         ST_TRI_PERSP0,
+        ST_TRI_PERSP0B,
         ST_TRI_PERSP1,
+        ST_TRI_PERSP2,
         ST_TRI_ZREAD_W1,
         ST_TRI_TC_LOOP,
         ST_TRI_ZREAD_W2,
@@ -715,6 +718,7 @@ module flipper_gx_efb
     logic [16:0]        p0_q16, p1_q16, p2_q16;
     logic [15:0]        w0_q_r, w1_q_r, r0_r;
     logic [16:0]        qr_r;
+    logic [15:0]        q_norm_r;
     logic [3:0]         lz_r;
     logic [2:0]         tc_i;
 
@@ -755,6 +759,7 @@ module flipper_gx_efb
 
     // Combinational temporaries
     logic signed [31:0] a2_tmp;
+    logic signed [31:0] a2_r;
     logic signed [15:0] bx0, by0, bx1, by1;
     logic [31:0]        abs_area;
     logic signed [31:0] e0_t, e1_t, e2_t;
@@ -772,6 +777,7 @@ module flipper_gx_efb
     logic [15:0]        w0_t, w1_t, w2_t, q_pix_t, q_norm_t, r0_t;
     (* use_dsp = "yes" *) logic [31:0] qr_m, r1_m, p0_m, p1_m;
     logic [15:0]        r1_t;
+    logic [15:0]        r1_hold;
     logic [31:0]        p0_sh, p1_sh;
     logic [16:0]        p0_t, p1_t;
     logic [23:0]        c_pix0, c_pix1;
@@ -949,7 +955,7 @@ module flipper_gx_efb
                         vr2 <= tri_in.r2; vg2 <= tri_in.g2; vb2 <= tri_in.b2; va2 <= tri_in.a2;
                         vr2_1 <= tri_in.r2_1; vg2_1 <= tri_in.g2_1; vb2_1 <= tri_in.b2_1; va2_1 <= tri_in.a2_1;
                         vu2 <= tri_in.u2; vv2 <= tri_in.v2;
-                        st  <= ST_TRI_SETUP;
+                        st  <= ST_TRI_AREA;
                     end
                 end
 
@@ -962,7 +968,8 @@ module flipper_gx_efb
                 end
 
                 // Stage 1 of Pipelined Triangle Setup: Area, Cull, Scissor BBox, Register Edge Vectors (kills #1 path!)
-                ST_TRI_SETUP: begin
+                // Stage 0 of Triangle Setup: signed area only (registered), so cull/bbox/state decode start from a2_r
+                ST_TRI_AREA: begin
                     begin
                         (* use_dsp = "yes" *) logic signed [31:0] a2_dsp;
                         logic signed [31:0] s_dx10, s_dy20, s_dy10, s_dx20;
@@ -971,8 +978,13 @@ module flipper_gx_efb
                         s_dy10 = $signed({{16{vy1[15]}}, vy1}) - $signed({{16{vy0[15]}}, vy0});
                         s_dx20 = $signed({{16{vx2[15]}}, vx2}) - $signed({{16{vx0[15]}}, vx0});
                         a2_dsp = (s_dx10 * s_dy20) - (s_dy10 * s_dx20);
-                        a2_tmp = a2_dsp;
+                        a2_r   <= a2_dsp;
                     end
+                    st <= ST_TRI_SETUP;
+                end
+
+                ST_TRI_SETUP: begin
+                    a2_tmp = a2_r;
                     area2 <= a2_tmp;
                     max_e = vinvw0[30:23];
                     if (vinvw1[30:23] > max_e) max_e = vinvw1[30:23];
@@ -1307,16 +1319,27 @@ module flipper_gx_efb
                     w0_q_r   <= w0_t;
                     w1_q_r   <= w1_t;
                     r0_r     <= r0_t;
-                    qr_r     <= qr_m[31:15];
-                    st       <= ST_TRI_PERSP1;
+                    q_norm_r <= q_norm_t;
+                    st       <= ST_TRI_PERSP0B;
+                end
+
+                // Perspective-Correct 1/w Stage 0B: registered q_norm * r0 (breaks the 2-DSP + CLZ chain)
+                ST_TRI_PERSP0B: begin
+                    qr_m = q_norm_r * r0_r;
+                    qr_r <= qr_m[31:15];
+                    st   <= ST_TRI_PERSP1;
                 end
 
                 // Perspective-Correct 1/w Stage 1: Newton-Raphson r1 = r0*(2 - q*r0), derive perspective weights p0..p2
                 ST_TRI_PERSP1: begin
                     r1_m  = r0_r * (17'd65536 - qr_r);
-                    r1_t  = r1_m[30:15];
-                    p0_m  = w0_q_r * r1_t;
-                    p1_m  = w1_q_r * r1_t;
+                    r1_hold <= r1_m[30:15];
+                    st      <= ST_TRI_PERSP2;
+                end
+
+                ST_TRI_PERSP2: begin
+                    p0_m  = w0_q_r * r1_hold;
+                    p1_m  = w1_q_r * r1_hold;
                     p0_sh = (p0_m << lz_r) >> 14;
                     p1_sh = (p1_m << lz_r) >> 14;
                     p0_t  = (p0_sh > 32'd65536) ? 17'd65536 : p0_sh[16:0];

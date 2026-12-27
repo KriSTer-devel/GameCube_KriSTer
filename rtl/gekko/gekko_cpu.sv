@@ -472,6 +472,7 @@ module gekko_cpu
     );
 
     logic [511:0] ic_valid_w0, ic_valid_w1, ic_lru;
+    logic [511:0] ic_valid_w0_q, ic_valid_w1_q, ic_lru_q;
 
     // -------------------------------------------------------------------------
     // 32 KB 2-Way Write-Back Write-Allocate L1 Data Cache (8 RAMB36E2 + 2 RAMB18E2)
@@ -508,6 +509,606 @@ module gekko_cpu
     logic [511:0] dc_valid_w0, dc_valid_w1;
     logic [511:0] dc_dirty_w0, dc_dirty_w1;
     logic [511:0] dc_lru;
+    logic [511:0] dc_valid_w0_q, dc_valid_w1_q, dc_dirty_w0_q, dc_dirty_w1_q, dc_lru_q;
+    // Metadata write logs keep 512-bit valid/dirty/LRU updates out of the giant FSM cone.
+    integer md_cnt_ic_valid_w0;
+    logic [2:0] md_n_ic_valid_w0;
+    logic       md_clr_ic_valid_w0 [0:5];
+    logic [8:0] md_addr_ic_valid_w0 [0:5];
+    logic       md_dat_ic_valid_w0 [0:5];
+    integer md_cnt_ic_valid_w1;
+    logic [2:0] md_n_ic_valid_w1;
+    logic       md_clr_ic_valid_w1 [0:5];
+    logic [8:0] md_addr_ic_valid_w1 [0:5];
+    logic       md_dat_ic_valid_w1 [0:5];
+    integer md_cnt_ic_lru;
+    logic [2:0] md_n_ic_lru;
+    logic       md_clr_ic_lru [0:5];
+    logic [8:0] md_addr_ic_lru [0:5];
+    logic       md_dat_ic_lru [0:5];
+    integer md_cnt_dc_valid_w0;
+    logic [2:0] md_n_dc_valid_w0;
+    logic       md_clr_dc_valid_w0 [0:5];
+    logic [8:0] md_addr_dc_valid_w0 [0:5];
+    logic       md_dat_dc_valid_w0 [0:5];
+    integer md_cnt_dc_valid_w1;
+    logic [2:0] md_n_dc_valid_w1;
+    logic       md_clr_dc_valid_w1 [0:5];
+    logic [8:0] md_addr_dc_valid_w1 [0:5];
+    logic       md_dat_dc_valid_w1 [0:5];
+    integer md_cnt_dc_dirty_w0;
+    logic [2:0] md_n_dc_dirty_w0;
+    logic       md_clr_dc_dirty_w0 [0:5];
+    logic [8:0] md_addr_dc_dirty_w0 [0:5];
+    logic       md_dat_dc_dirty_w0 [0:5];
+    integer md_cnt_dc_dirty_w1;
+    logic [2:0] md_n_dc_dirty_w1;
+    logic       md_clr_dc_dirty_w1 [0:5];
+    logic [8:0] md_addr_dc_dirty_w1 [0:5];
+    logic       md_dat_dc_dirty_w1 [0:5];
+    integer md_cnt_dc_lru;
+    logic [2:0] md_n_dc_lru;
+    logic       md_clr_dc_lru [0:5];
+    logic [8:0] md_addr_dc_lru [0:5];
+    logic       md_dat_dc_lru [0:5];
+    // Deferred metadata writes: a posedge distributed RAM takes one write per cycle, so log
+    // entries beyond the committed one wait in a small queue and stay forwarded on reads.
+    logic [1:0] dq_n_ic_valid_w0;
+    logic dq_clr_ic_valid_w0 [0:2];
+    logic [8:0] dq_addr_ic_valid_w0 [0:2];
+    logic dq_dat_ic_valid_w0 [0:2];
+    wire cmt_v_ic_valid_w0 = (dq_n_ic_valid_w0 != 2'd0) || (md_n_ic_valid_w0 != 3'd0);
+    wire cmt_clr_ic_valid_w0 = (dq_n_ic_valid_w0 != 2'd0) ? dq_clr_ic_valid_w0[0] : md_clr_ic_valid_w0[0];
+    wire [8:0] cmt_addr_ic_valid_w0 = (dq_n_ic_valid_w0 != 2'd0) ? dq_addr_ic_valid_w0[0] : md_addr_ic_valid_w0[0];
+    wire cmt_dat_ic_valid_w0 = (dq_n_ic_valid_w0 != 2'd0) ? dq_dat_ic_valid_w0[0] : md_dat_ic_valid_w0[0];
+    logic [1:0] dq_n_ic_valid_w1;
+    logic dq_clr_ic_valid_w1 [0:2];
+    logic [8:0] dq_addr_ic_valid_w1 [0:2];
+    logic dq_dat_ic_valid_w1 [0:2];
+    wire cmt_v_ic_valid_w1 = (dq_n_ic_valid_w1 != 2'd0) || (md_n_ic_valid_w1 != 3'd0);
+    wire cmt_clr_ic_valid_w1 = (dq_n_ic_valid_w1 != 2'd0) ? dq_clr_ic_valid_w1[0] : md_clr_ic_valid_w1[0];
+    wire [8:0] cmt_addr_ic_valid_w1 = (dq_n_ic_valid_w1 != 2'd0) ? dq_addr_ic_valid_w1[0] : md_addr_ic_valid_w1[0];
+    wire cmt_dat_ic_valid_w1 = (dq_n_ic_valid_w1 != 2'd0) ? dq_dat_ic_valid_w1[0] : md_dat_ic_valid_w1[0];
+    logic [1:0] dq_n_dc_valid_w0;
+    logic dq_clr_dc_valid_w0 [0:2];
+    logic [8:0] dq_addr_dc_valid_w0 [0:2];
+    logic dq_dat_dc_valid_w0 [0:2];
+    wire cmt_v_dc_valid_w0 = (dq_n_dc_valid_w0 != 2'd0) || (md_n_dc_valid_w0 != 3'd0);
+    wire cmt_clr_dc_valid_w0 = (dq_n_dc_valid_w0 != 2'd0) ? dq_clr_dc_valid_w0[0] : md_clr_dc_valid_w0[0];
+    wire [8:0] cmt_addr_dc_valid_w0 = (dq_n_dc_valid_w0 != 2'd0) ? dq_addr_dc_valid_w0[0] : md_addr_dc_valid_w0[0];
+    wire cmt_dat_dc_valid_w0 = (dq_n_dc_valid_w0 != 2'd0) ? dq_dat_dc_valid_w0[0] : md_dat_dc_valid_w0[0];
+    logic [1:0] dq_n_dc_valid_w1;
+    logic dq_clr_dc_valid_w1 [0:2];
+    logic [8:0] dq_addr_dc_valid_w1 [0:2];
+    logic dq_dat_dc_valid_w1 [0:2];
+    wire cmt_v_dc_valid_w1 = (dq_n_dc_valid_w1 != 2'd0) || (md_n_dc_valid_w1 != 3'd0);
+    wire cmt_clr_dc_valid_w1 = (dq_n_dc_valid_w1 != 2'd0) ? dq_clr_dc_valid_w1[0] : md_clr_dc_valid_w1[0];
+    wire [8:0] cmt_addr_dc_valid_w1 = (dq_n_dc_valid_w1 != 2'd0) ? dq_addr_dc_valid_w1[0] : md_addr_dc_valid_w1[0];
+    wire cmt_dat_dc_valid_w1 = (dq_n_dc_valid_w1 != 2'd0) ? dq_dat_dc_valid_w1[0] : md_dat_dc_valid_w1[0];
+    logic [1:0] dq_n_ic_lru;
+    logic dq_clr_ic_lru [0:2];
+    logic [8:0] dq_addr_ic_lru [0:2];
+    logic dq_dat_ic_lru [0:2];
+    wire cmt_v_ic_lru = (dq_n_ic_lru != 2'd0) || (md_n_ic_lru != 3'd0);
+    wire cmt_clr_ic_lru = (dq_n_ic_lru != 2'd0) ? dq_clr_ic_lru[0] : md_clr_ic_lru[0];
+    wire [8:0] cmt_addr_ic_lru = (dq_n_ic_lru != 2'd0) ? dq_addr_ic_lru[0] : md_addr_ic_lru[0];
+    wire cmt_dat_ic_lru = (dq_n_ic_lru != 2'd0) ? dq_dat_ic_lru[0] : md_dat_ic_lru[0];
+    logic [1:0] dq_n_dc_lru;
+    logic dq_clr_dc_lru [0:2];
+    logic [8:0] dq_addr_dc_lru [0:2];
+    logic dq_dat_dc_lru [0:2];
+    wire cmt_v_dc_lru = (dq_n_dc_lru != 2'd0) || (md_n_dc_lru != 3'd0);
+    wire cmt_clr_dc_lru = (dq_n_dc_lru != 2'd0) ? dq_clr_dc_lru[0] : md_clr_dc_lru[0];
+    wire [8:0] cmt_addr_dc_lru = (dq_n_dc_lru != 2'd0) ? dq_addr_dc_lru[0] : md_addr_dc_lru[0];
+    wire cmt_dat_dc_lru = (dq_n_dc_lru != 2'd0) ? dq_dat_dc_lru[0] : md_dat_dc_lru[0];
+    logic [1:0] dq_n_dc_dirty_w0;
+    logic dq_clr_dc_dirty_w0 [0:2];
+    logic [8:0] dq_addr_dc_dirty_w0 [0:2];
+    logic dq_dat_dc_dirty_w0 [0:2];
+    wire cmt_v_dc_dirty_w0 = (dq_n_dc_dirty_w0 != 2'd0) || (md_n_dc_dirty_w0 != 3'd0);
+    wire cmt_clr_dc_dirty_w0 = (dq_n_dc_dirty_w0 != 2'd0) ? dq_clr_dc_dirty_w0[0] : md_clr_dc_dirty_w0[0];
+    wire [8:0] cmt_addr_dc_dirty_w0 = (dq_n_dc_dirty_w0 != 2'd0) ? dq_addr_dc_dirty_w0[0] : md_addr_dc_dirty_w0[0];
+    wire cmt_dat_dc_dirty_w0 = (dq_n_dc_dirty_w0 != 2'd0) ? dq_dat_dc_dirty_w0[0] : md_dat_dc_dirty_w0[0];
+    logic [1:0] dq_n_dc_dirty_w1;
+    logic dq_clr_dc_dirty_w1 [0:2];
+    logic [8:0] dq_addr_dc_dirty_w1 [0:2];
+    logic dq_dat_dc_dirty_w1 [0:2];
+    wire cmt_v_dc_dirty_w1 = (dq_n_dc_dirty_w1 != 2'd0) || (md_n_dc_dirty_w1 != 3'd0);
+    wire cmt_clr_dc_dirty_w1 = (dq_n_dc_dirty_w1 != 2'd0) ? dq_clr_dc_dirty_w1[0] : md_clr_dc_dirty_w1[0];
+    wire [8:0] cmt_addr_dc_dirty_w1 = (dq_n_dc_dirty_w1 != 2'd0) ? dq_addr_dc_dirty_w1[0] : md_addr_dc_dirty_w1[0];
+    wire cmt_dat_dc_dirty_w1 = (dq_n_dc_dirty_w1 != 2'd0) ? dq_dat_dc_dirty_w1[0] : md_dat_dc_dirty_w1[0];
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dq_n_ic_valid_w0 <= 2'd0;
+            dq_n_ic_valid_w1 <= 2'd0;
+            dq_n_dc_valid_w0 <= 2'd0;
+            dq_n_dc_valid_w1 <= 2'd0;
+            dq_n_ic_lru <= 2'd0;
+            dq_n_dc_lru <= 2'd0;
+            dq_n_dc_dirty_w0 <= 2'd0;
+            dq_n_dc_dirty_w1 <= 2'd0;
+        end else begin
+            begin
+                integer dn;
+                dn = 0;
+                if (dq_n_ic_valid_w0 != 2'd0) begin
+                    for (int q = 1; q < 3; q = q + 1) begin
+                        if (q < dq_n_ic_valid_w0) begin
+                            dq_clr_ic_valid_w0[dn] <= dq_clr_ic_valid_w0[q]; dq_addr_ic_valid_w0[dn] <= dq_addr_ic_valid_w0[q]; dq_dat_ic_valid_w0[dn] <= dq_dat_ic_valid_w0[q];
+                            dn = dn + 1;
+                        end
+                    end
+                    for (int q = 0; q < 6; q = q + 1) begin
+                        if (q < md_n_ic_valid_w0) begin
+                            dq_clr_ic_valid_w0[dn] <= md_clr_ic_valid_w0[q]; dq_addr_ic_valid_w0[dn] <= md_addr_ic_valid_w0[q]; dq_dat_ic_valid_w0[dn] <= md_dat_ic_valid_w0[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end else begin
+                    for (int q = 1; q < 6; q = q + 1) begin
+                        if (q < md_n_ic_valid_w0) begin
+                            dq_clr_ic_valid_w0[dn] <= md_clr_ic_valid_w0[q]; dq_addr_ic_valid_w0[dn] <= md_addr_ic_valid_w0[q]; dq_dat_ic_valid_w0[dn] <= md_dat_ic_valid_w0[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end
+                dq_n_ic_valid_w0 <= dn[1:0];
+            end
+            begin
+                integer dn;
+                dn = 0;
+                if (dq_n_ic_valid_w1 != 2'd0) begin
+                    for (int q = 1; q < 3; q = q + 1) begin
+                        if (q < dq_n_ic_valid_w1) begin
+                            dq_clr_ic_valid_w1[dn] <= dq_clr_ic_valid_w1[q]; dq_addr_ic_valid_w1[dn] <= dq_addr_ic_valid_w1[q]; dq_dat_ic_valid_w1[dn] <= dq_dat_ic_valid_w1[q];
+                            dn = dn + 1;
+                        end
+                    end
+                    for (int q = 0; q < 6; q = q + 1) begin
+                        if (q < md_n_ic_valid_w1) begin
+                            dq_clr_ic_valid_w1[dn] <= md_clr_ic_valid_w1[q]; dq_addr_ic_valid_w1[dn] <= md_addr_ic_valid_w1[q]; dq_dat_ic_valid_w1[dn] <= md_dat_ic_valid_w1[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end else begin
+                    for (int q = 1; q < 6; q = q + 1) begin
+                        if (q < md_n_ic_valid_w1) begin
+                            dq_clr_ic_valid_w1[dn] <= md_clr_ic_valid_w1[q]; dq_addr_ic_valid_w1[dn] <= md_addr_ic_valid_w1[q]; dq_dat_ic_valid_w1[dn] <= md_dat_ic_valid_w1[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end
+                dq_n_ic_valid_w1 <= dn[1:0];
+            end
+            begin
+                integer dn;
+                dn = 0;
+                if (dq_n_dc_valid_w0 != 2'd0) begin
+                    for (int q = 1; q < 3; q = q + 1) begin
+                        if (q < dq_n_dc_valid_w0) begin
+                            dq_clr_dc_valid_w0[dn] <= dq_clr_dc_valid_w0[q]; dq_addr_dc_valid_w0[dn] <= dq_addr_dc_valid_w0[q]; dq_dat_dc_valid_w0[dn] <= dq_dat_dc_valid_w0[q];
+                            dn = dn + 1;
+                        end
+                    end
+                    for (int q = 0; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_valid_w0) begin
+                            dq_clr_dc_valid_w0[dn] <= md_clr_dc_valid_w0[q]; dq_addr_dc_valid_w0[dn] <= md_addr_dc_valid_w0[q]; dq_dat_dc_valid_w0[dn] <= md_dat_dc_valid_w0[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end else begin
+                    for (int q = 1; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_valid_w0) begin
+                            dq_clr_dc_valid_w0[dn] <= md_clr_dc_valid_w0[q]; dq_addr_dc_valid_w0[dn] <= md_addr_dc_valid_w0[q]; dq_dat_dc_valid_w0[dn] <= md_dat_dc_valid_w0[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end
+                dq_n_dc_valid_w0 <= dn[1:0];
+            end
+            begin
+                integer dn;
+                dn = 0;
+                if (dq_n_dc_valid_w1 != 2'd0) begin
+                    for (int q = 1; q < 3; q = q + 1) begin
+                        if (q < dq_n_dc_valid_w1) begin
+                            dq_clr_dc_valid_w1[dn] <= dq_clr_dc_valid_w1[q]; dq_addr_dc_valid_w1[dn] <= dq_addr_dc_valid_w1[q]; dq_dat_dc_valid_w1[dn] <= dq_dat_dc_valid_w1[q];
+                            dn = dn + 1;
+                        end
+                    end
+                    for (int q = 0; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_valid_w1) begin
+                            dq_clr_dc_valid_w1[dn] <= md_clr_dc_valid_w1[q]; dq_addr_dc_valid_w1[dn] <= md_addr_dc_valid_w1[q]; dq_dat_dc_valid_w1[dn] <= md_dat_dc_valid_w1[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end else begin
+                    for (int q = 1; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_valid_w1) begin
+                            dq_clr_dc_valid_w1[dn] <= md_clr_dc_valid_w1[q]; dq_addr_dc_valid_w1[dn] <= md_addr_dc_valid_w1[q]; dq_dat_dc_valid_w1[dn] <= md_dat_dc_valid_w1[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end
+                dq_n_dc_valid_w1 <= dn[1:0];
+            end
+            begin
+                integer dn;
+                dn = 0;
+                if (dq_n_ic_lru != 2'd0) begin
+                    for (int q = 1; q < 3; q = q + 1) begin
+                        if (q < dq_n_ic_lru) begin
+                            dq_clr_ic_lru[dn] <= dq_clr_ic_lru[q]; dq_addr_ic_lru[dn] <= dq_addr_ic_lru[q]; dq_dat_ic_lru[dn] <= dq_dat_ic_lru[q];
+                            dn = dn + 1;
+                        end
+                    end
+                    for (int q = 0; q < 6; q = q + 1) begin
+                        if (q < md_n_ic_lru) begin
+                            dq_clr_ic_lru[dn] <= md_clr_ic_lru[q]; dq_addr_ic_lru[dn] <= md_addr_ic_lru[q]; dq_dat_ic_lru[dn] <= md_dat_ic_lru[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end else begin
+                    for (int q = 1; q < 6; q = q + 1) begin
+                        if (q < md_n_ic_lru) begin
+                            dq_clr_ic_lru[dn] <= md_clr_ic_lru[q]; dq_addr_ic_lru[dn] <= md_addr_ic_lru[q]; dq_dat_ic_lru[dn] <= md_dat_ic_lru[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end
+                dq_n_ic_lru <= dn[1:0];
+            end
+            begin
+                integer dn;
+                dn = 0;
+                if (dq_n_dc_lru != 2'd0) begin
+                    for (int q = 1; q < 3; q = q + 1) begin
+                        if (q < dq_n_dc_lru) begin
+                            dq_clr_dc_lru[dn] <= dq_clr_dc_lru[q]; dq_addr_dc_lru[dn] <= dq_addr_dc_lru[q]; dq_dat_dc_lru[dn] <= dq_dat_dc_lru[q];
+                            dn = dn + 1;
+                        end
+                    end
+                    for (int q = 0; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_lru) begin
+                            dq_clr_dc_lru[dn] <= md_clr_dc_lru[q]; dq_addr_dc_lru[dn] <= md_addr_dc_lru[q]; dq_dat_dc_lru[dn] <= md_dat_dc_lru[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end else begin
+                    for (int q = 1; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_lru) begin
+                            dq_clr_dc_lru[dn] <= md_clr_dc_lru[q]; dq_addr_dc_lru[dn] <= md_addr_dc_lru[q]; dq_dat_dc_lru[dn] <= md_dat_dc_lru[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end
+                dq_n_dc_lru <= dn[1:0];
+            end
+            begin
+                integer dn;
+                dn = 0;
+                if (dq_n_dc_dirty_w0 != 2'd0) begin
+                    for (int q = 1; q < 3; q = q + 1) begin
+                        if (q < dq_n_dc_dirty_w0) begin
+                            dq_clr_dc_dirty_w0[dn] <= dq_clr_dc_dirty_w0[q]; dq_addr_dc_dirty_w0[dn] <= dq_addr_dc_dirty_w0[q]; dq_dat_dc_dirty_w0[dn] <= dq_dat_dc_dirty_w0[q];
+                            dn = dn + 1;
+                        end
+                    end
+                    for (int q = 0; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_dirty_w0) begin
+                            dq_clr_dc_dirty_w0[dn] <= md_clr_dc_dirty_w0[q]; dq_addr_dc_dirty_w0[dn] <= md_addr_dc_dirty_w0[q]; dq_dat_dc_dirty_w0[dn] <= md_dat_dc_dirty_w0[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end else begin
+                    for (int q = 1; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_dirty_w0) begin
+                            dq_clr_dc_dirty_w0[dn] <= md_clr_dc_dirty_w0[q]; dq_addr_dc_dirty_w0[dn] <= md_addr_dc_dirty_w0[q]; dq_dat_dc_dirty_w0[dn] <= md_dat_dc_dirty_w0[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end
+                dq_n_dc_dirty_w0 <= dn[1:0];
+            end
+            begin
+                integer dn;
+                dn = 0;
+                if (dq_n_dc_dirty_w1 != 2'd0) begin
+                    for (int q = 1; q < 3; q = q + 1) begin
+                        if (q < dq_n_dc_dirty_w1) begin
+                            dq_clr_dc_dirty_w1[dn] <= dq_clr_dc_dirty_w1[q]; dq_addr_dc_dirty_w1[dn] <= dq_addr_dc_dirty_w1[q]; dq_dat_dc_dirty_w1[dn] <= dq_dat_dc_dirty_w1[q];
+                            dn = dn + 1;
+                        end
+                    end
+                    for (int q = 0; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_dirty_w1) begin
+                            dq_clr_dc_dirty_w1[dn] <= md_clr_dc_dirty_w1[q]; dq_addr_dc_dirty_w1[dn] <= md_addr_dc_dirty_w1[q]; dq_dat_dc_dirty_w1[dn] <= md_dat_dc_dirty_w1[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end else begin
+                    for (int q = 1; q < 6; q = q + 1) begin
+                        if (q < md_n_dc_dirty_w1) begin
+                            dq_clr_dc_dirty_w1[dn] <= md_clr_dc_dirty_w1[q]; dq_addr_dc_dirty_w1[dn] <= md_addr_dc_dirty_w1[q]; dq_dat_dc_dirty_w1[dn] <= md_dat_dc_dirty_w1[q];
+                            dn = dn + 1;
+                        end
+                    end
+                end
+                dq_n_dc_dirty_w1 <= dn[1:0];
+            end
+        end
+    end
+
+    // Epoch-tagged posedge distributed-RAM valid bits: clear-all = epoch bump.
+    // Epoch regs are not reset (INIT=1); each reset entry bumps the epoch so stale tags never match.
+    logic [7:0] ic_valid_w0_epoch;
+    logic [7:0] ic_valid_w1_epoch;
+    logic [7:0] dc_valid_w0_epoch;
+    logic [7:0] dc_valid_w1_epoch;
+    logic       meta_rst_seen;
+    logic [8:0] meta_init_cnt;
+    logic       meta_init_done;
+    initial begin
+        meta_rst_seen = 1'b0; meta_init_cnt = 9'd0; meta_init_done = 1'b1;
+        ic_valid_w0_epoch = 8'd1;
+        ic_valid_w1_epoch = 8'd1;
+        dc_valid_w0_epoch = 8'd1;
+        dc_valid_w1_epoch = 8'd1;
+    end
+    wire meta_wrap_req = meta_init_done && (
+        ((ic_valid_w0_epoch == 8'hFF) && cmt_v_ic_valid_w0 && cmt_clr_ic_valid_w0) ||
+        ((ic_valid_w1_epoch == 8'hFF) && cmt_v_ic_valid_w1 && cmt_clr_ic_valid_w1) ||
+        ((dc_valid_w0_epoch == 8'hFF) && cmt_v_dc_valid_w0 && cmt_clr_dc_valid_w0) ||
+        ((dc_valid_w1_epoch == 8'hFF) && cmt_v_dc_valid_w1 && cmt_clr_dc_valid_w1));
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            if (!meta_rst_seen) begin
+                meta_rst_seen <= 1'b1;
+                ic_valid_w0_epoch <= (ic_valid_w0_epoch == 8'hFF) ? 8'd1 : (ic_valid_w0_epoch + 8'd1);
+                ic_valid_w1_epoch <= (ic_valid_w1_epoch == 8'hFF) ? 8'd1 : (ic_valid_w1_epoch + 8'd1);
+                dc_valid_w0_epoch <= (dc_valid_w0_epoch == 8'hFF) ? 8'd1 : (dc_valid_w0_epoch + 8'd1);
+                dc_valid_w1_epoch <= (dc_valid_w1_epoch == 8'hFF) ? 8'd1 : (dc_valid_w1_epoch + 8'd1);
+                if ((ic_valid_w0_epoch == 8'hFF) || (ic_valid_w1_epoch == 8'hFF) || (dc_valid_w0_epoch == 8'hFF) || (dc_valid_w1_epoch == 8'hFF)) begin
+                    meta_init_done <= 1'b0;
+                    meta_init_cnt  <= 9'd0;
+                end
+            end
+        end else begin
+            meta_rst_seen <= 1'b0;
+            if (!meta_init_done) begin
+                meta_init_cnt <= meta_init_cnt + 9'd1;
+                if (meta_init_cnt == 9'd511) meta_init_done <= 1'b1;
+            end else if (meta_wrap_req) begin
+                meta_init_done <= 1'b0;
+                meta_init_cnt  <= 9'd0;
+                ic_valid_w0_epoch <= 8'd1;
+                ic_valid_w1_epoch <= 8'd1;
+                dc_valid_w0_epoch <= 8'd1;
+                dc_valid_w1_epoch <= 8'd1;
+            end else begin
+                if (cmt_v_ic_valid_w0 && cmt_clr_ic_valid_w0 && (ic_valid_w0_epoch != 8'hFF))
+                    ic_valid_w0_epoch <= ic_valid_w0_epoch + 8'd1;
+                if (cmt_v_ic_valid_w1 && cmt_clr_ic_valid_w1 && (ic_valid_w1_epoch != 8'hFF))
+                    ic_valid_w1_epoch <= ic_valid_w1_epoch + 8'd1;
+                if (cmt_v_dc_valid_w0 && cmt_clr_dc_valid_w0 && (dc_valid_w0_epoch != 8'hFF))
+                    dc_valid_w0_epoch <= dc_valid_w0_epoch + 8'd1;
+                if (cmt_v_dc_valid_w1 && cmt_clr_dc_valid_w1 && (dc_valid_w1_epoch != 8'hFF))
+                    dc_valid_w1_epoch <= dc_valid_w1_epoch + 8'd1;
+            end
+        end
+    end
+
+    function automatic logic ic_valid_w0_rd(input logic [8:0] a);
+        logic v;
+        begin
+            v = meta_init_done && (ic_valid_w0_mem[a] == ic_valid_w0_epoch);
+            for (int q = 0; q < 3; q = q + 1) begin
+                if (q < dq_n_ic_valid_w0) begin
+                    if (dq_clr_ic_valid_w0[q]) v = 1'b0;
+                    else if (dq_addr_ic_valid_w0[q] == a) v = dq_dat_ic_valid_w0[q];
+                end
+            end
+            for (int q = 0; q < 6; q = q + 1) begin
+                if (q < md_n_ic_valid_w0) begin
+                    if (md_clr_ic_valid_w0[q]) v = 1'b0;
+                    else if (md_addr_ic_valid_w0[q] == a) v = md_dat_ic_valid_w0[q];
+                end
+            end
+            ic_valid_w0_rd = v;
+        end
+    endfunction
+
+    function automatic logic ic_valid_w1_rd(input logic [8:0] a);
+        logic v;
+        begin
+            v = meta_init_done && (ic_valid_w1_mem[a] == ic_valid_w1_epoch);
+            for (int q = 0; q < 3; q = q + 1) begin
+                if (q < dq_n_ic_valid_w1) begin
+                    if (dq_clr_ic_valid_w1[q]) v = 1'b0;
+                    else if (dq_addr_ic_valid_w1[q] == a) v = dq_dat_ic_valid_w1[q];
+                end
+            end
+            for (int q = 0; q < 6; q = q + 1) begin
+                if (q < md_n_ic_valid_w1) begin
+                    if (md_clr_ic_valid_w1[q]) v = 1'b0;
+                    else if (md_addr_ic_valid_w1[q] == a) v = md_dat_ic_valid_w1[q];
+                end
+            end
+            ic_valid_w1_rd = v;
+        end
+    endfunction
+
+    function automatic logic dc_valid_w0_rd(input logic [8:0] a);
+        logic v;
+        begin
+            v = meta_init_done && (dc_valid_w0_mem[a] == dc_valid_w0_epoch);
+            for (int q = 0; q < 3; q = q + 1) begin
+                if (q < dq_n_dc_valid_w0) begin
+                    if (dq_clr_dc_valid_w0[q]) v = 1'b0;
+                    else if (dq_addr_dc_valid_w0[q] == a) v = dq_dat_dc_valid_w0[q];
+                end
+            end
+            for (int q = 0; q < 6; q = q + 1) begin
+                if (q < md_n_dc_valid_w0) begin
+                    if (md_clr_dc_valid_w0[q]) v = 1'b0;
+                    else if (md_addr_dc_valid_w0[q] == a) v = md_dat_dc_valid_w0[q];
+                end
+            end
+            dc_valid_w0_rd = v;
+        end
+    endfunction
+
+    function automatic logic dc_valid_w1_rd(input logic [8:0] a);
+        logic v;
+        begin
+            v = meta_init_done && (dc_valid_w1_mem[a] == dc_valid_w1_epoch);
+            for (int q = 0; q < 3; q = q + 1) begin
+                if (q < dq_n_dc_valid_w1) begin
+                    if (dq_clr_dc_valid_w1[q]) v = 1'b0;
+                    else if (dq_addr_dc_valid_w1[q] == a) v = dq_dat_dc_valid_w1[q];
+                end
+            end
+            for (int q = 0; q < 6; q = q + 1) begin
+                if (q < md_n_dc_valid_w1) begin
+                    if (md_clr_dc_valid_w1[q]) v = 1'b0;
+                    else if (md_addr_dc_valid_w1[q] == a) v = md_dat_dc_valid_w1[q];
+                end
+            end
+            dc_valid_w1_rd = v;
+        end
+    endfunction
+
+    function automatic logic ic_lru_rd(input logic [8:0] a);
+        logic v;
+        begin
+            v = ic_lru_mem[a];
+            for (int q = 0; q < 3; q = q + 1) begin
+                if ((q < dq_n_ic_lru) && (dq_addr_ic_lru[q] == a)) v = dq_dat_ic_lru[q];
+            end
+            for (int q = 0; q < 6; q = q + 1) begin
+                if ((q < md_n_ic_lru) && (md_addr_ic_lru[q] == a)) v = md_dat_ic_lru[q];
+            end
+            ic_lru_rd = v;
+        end
+    endfunction
+
+    function automatic logic dc_lru_rd(input logic [8:0] a);
+        logic v;
+        begin
+            v = dc_lru_mem[a];
+            for (int q = 0; q < 3; q = q + 1) begin
+                if ((q < dq_n_dc_lru) && (dq_addr_dc_lru[q] == a)) v = dq_dat_dc_lru[q];
+            end
+            for (int q = 0; q < 6; q = q + 1) begin
+                if ((q < md_n_dc_lru) && (md_addr_dc_lru[q] == a)) v = md_dat_dc_lru[q];
+            end
+            dc_lru_rd = v;
+        end
+    endfunction
+
+    // Storage applies the previous cycle log. Views forward that log so reads match original NBA timing.
+    (* ram_style = "distributed" *) logic [7:0] ic_valid_w0_mem [0:511];
+    initial begin
+        for (int ii = 0; ii < 512; ii = ii + 1) ic_valid_w0_mem[ii] = 8'd0;
+    end
+    always_ff @(posedge clk) begin
+        if (!meta_init_done)
+            ic_valid_w0_mem[meta_init_cnt] <= 8'd0;
+        else if (cmt_v_ic_valid_w0 && !cmt_clr_ic_valid_w0)
+            ic_valid_w0_mem[cmt_addr_ic_valid_w0] <= cmt_dat_ic_valid_w0 ? ic_valid_w0_epoch : (ic_valid_w0_epoch - 8'd1);
+    end
+    (* ram_style = "distributed" *) logic [7:0] ic_valid_w1_mem [0:511];
+    initial begin
+        for (int ii = 0; ii < 512; ii = ii + 1) ic_valid_w1_mem[ii] = 8'd0;
+    end
+    always_ff @(posedge clk) begin
+        if (!meta_init_done)
+            ic_valid_w1_mem[meta_init_cnt] <= 8'd0;
+        else if (cmt_v_ic_valid_w1 && !cmt_clr_ic_valid_w1)
+            ic_valid_w1_mem[cmt_addr_ic_valid_w1] <= cmt_dat_ic_valid_w1 ? ic_valid_w1_epoch : (ic_valid_w1_epoch - 8'd1);
+    end
+    (* ram_style = "distributed" *) logic ic_lru_mem [0:511];
+    initial begin
+        for (int ii = 0; ii < 512; ii = ii + 1) ic_lru_mem[ii] = 1'b0;
+    end
+    always_ff @(posedge clk) begin
+        if (!meta_init_done)
+            ic_lru_mem[meta_init_cnt] <= 1'b0;
+        else if (cmt_v_ic_lru)
+            ic_lru_mem[cmt_addr_ic_lru] <= cmt_dat_ic_lru;
+    end
+    (* ram_style = "distributed" *) logic [7:0] dc_valid_w0_mem [0:511];
+    initial begin
+        for (int ii = 0; ii < 512; ii = ii + 1) dc_valid_w0_mem[ii] = 8'd0;
+    end
+    always_ff @(posedge clk) begin
+        if (!meta_init_done)
+            dc_valid_w0_mem[meta_init_cnt] <= 8'd0;
+        else if (cmt_v_dc_valid_w0 && !cmt_clr_dc_valid_w0)
+            dc_valid_w0_mem[cmt_addr_dc_valid_w0] <= cmt_dat_dc_valid_w0 ? dc_valid_w0_epoch : (dc_valid_w0_epoch - 8'd1);
+    end
+    (* ram_style = "distributed" *) logic [7:0] dc_valid_w1_mem [0:511];
+    initial begin
+        for (int ii = 0; ii < 512; ii = ii + 1) dc_valid_w1_mem[ii] = 8'd0;
+    end
+    always_ff @(posedge clk) begin
+        if (!meta_init_done)
+            dc_valid_w1_mem[meta_init_cnt] <= 8'd0;
+        else if (cmt_v_dc_valid_w1 && !cmt_clr_dc_valid_w1)
+            dc_valid_w1_mem[cmt_addr_dc_valid_w1] <= cmt_dat_dc_valid_w1 ? dc_valid_w1_epoch : (dc_valid_w1_epoch - 8'd1);
+    end
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) dc_dirty_w0_q <= 512'd0;
+        else if (!meta_init_done) dc_dirty_w0_q <= 512'd0;
+        else begin
+            for (int mk = 0; mk < 6; mk = mk + 1) begin
+                if (mk < md_n_dc_dirty_w0) begin
+                    if (md_clr_dc_dirty_w0[mk]) dc_dirty_w0_q <= 512'd0;
+                    else dc_dirty_w0_q[md_addr_dc_dirty_w0[mk]] <= md_dat_dc_dirty_w0[mk];
+                end
+            end
+        end
+    end
+    always_comb begin
+        dc_dirty_w0 = dc_dirty_w0_q;
+        for (int q = 0; q < 6; q = q + 1) begin
+            if (q < md_n_dc_dirty_w0) begin
+                if (md_clr_dc_dirty_w0[q]) dc_dirty_w0 = 512'd0;
+                else dc_dirty_w0[md_addr_dc_dirty_w0[q]] = md_dat_dc_dirty_w0[q];
+            end
+        end
+    end
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) dc_dirty_w1_q <= 512'd0;
+        else if (!meta_init_done) dc_dirty_w1_q <= 512'd0;
+        else begin
+            for (int mk = 0; mk < 6; mk = mk + 1) begin
+                if (mk < md_n_dc_dirty_w1) begin
+                    if (md_clr_dc_dirty_w1[mk]) dc_dirty_w1_q <= 512'd0;
+                    else dc_dirty_w1_q[md_addr_dc_dirty_w1[mk]] <= md_dat_dc_dirty_w1[mk];
+                end
+            end
+        end
+    end
+    always_comb begin
+        dc_dirty_w1 = dc_dirty_w1_q;
+        for (int q = 0; q < 6; q = q + 1) begin
+            if (q < md_n_dc_dirty_w1) begin
+                if (md_clr_dc_dirty_w1[q]) dc_dirty_w1 = 512'd0;
+                else dc_dirty_w1[md_addr_dc_dirty_w1[q]] = md_dat_dc_dirty_w1[q];
+            end
+        end
+    end
+    (* ram_style = "distributed" *) logic dc_lru_mem [0:511];
+    initial begin
+        for (int ii = 0; ii < 512; ii = ii + 1) dc_lru_mem[ii] = 1'b0;
+    end
+    always_ff @(posedge clk) begin
+        if (!meta_init_done)
+            dc_lru_mem[meta_init_cnt] <= 1'b0;
+        else if (cmt_v_dc_lru)
+            dc_lru_mem[cmt_addr_dc_lru] <= cmt_dat_dc_lru;
+    end
 
     // 1-Entry Store-to-Load Forwarding Bypass for SDP BRAM simultaneous Port A write / Port B read
     logic        st_fwd_v;
@@ -828,14 +1429,14 @@ module gekko_cpu
                               (snp_issue_v && (snp_issue_pa == if_pa[24:5])) ||
                               (snp_chk_v   && (snp_chk_pa   == if_pa[24:5]));
     wire        if_ic_elig  = if_cached && is_mem1_pa(if_pa) && !if_snp_coll;
-    wire        if_hit_w0   = if_ic_elig && ic_valid_w0[if_pa[13:5]] && (ic_t_a_rd0 == if_pa[24:14]);
-    wire        if_hit_w1   = if_ic_elig && ic_valid_w1[if_pa[13:5]] && (ic_t_a_rd1 == if_pa[24:14]);
+    wire        if_hit_w0   = if_ic_elig && ic_valid_w0_rd(if_pa[13:5]) && (ic_t_a_rd0 == if_pa[24:14]);
+    wire        if_hit_w1   = if_ic_elig && ic_valid_w1_rd(if_pa[13:5]) && (ic_t_a_rd1 == if_pa[24:14]);
     wire        if_ic_hit   = if_hit_w0 || if_hit_w1;
     wire [63:0] if_hit_dw64 = if_hit_w0 ? ic_d_rdata0 : ic_d_rdata1;
     wire [31:0] if_hit_insn = if_pa[2] ? if_hit_dw64[63:32] : if_hit_dw64[31:0];
 
     wire        fe_blocked  = id_stall || ex_stall || mem_stall;
-    wire        if_can_run  = rst_clr_done && cpu_enable && !dbg_halted && !irq_drain && !(mem_v && mem_is_halt);
+    wire        if_can_run  = rst_clr_done && meta_init_done && !meta_wrap_req && cpu_enable && !dbg_halted && !irq_drain && !(mem_v && mem_is_halt);
     wire        if_feeding  = if_can_run && !ex_flush_fe && !fe_blocked && !ic_miss_active;
 
     // I$ Data & Tag BRAM Port A control
@@ -2024,8 +2625,8 @@ module gekko_cpu
                                (snp_issue_v && !snp_issue_ic_only && (snp_issue_pa == mem_pa[24:5])) ||
                                (snp_chk_v   && !snp_chk_ic_only   && (snp_chk_pa   == mem_pa[24:5]));
     wire        mem_dc_elig  = mem_is_mem1_cached && !mem_snp_coll;
-    wire        mem_hit_w0   = mem_dc_elig && dc_valid_w0[mem_pa[13:5]] && (dc_t_a_rd0 == mem_pa[24:14]);
-    wire        mem_hit_w1   = mem_dc_elig && dc_valid_w1[mem_pa[13:5]] && (dc_t_a_rd1 == mem_pa[24:14]);
+    wire        mem_hit_w0   = mem_dc_elig && dc_valid_w0_rd(mem_pa[13:5]) && (dc_t_a_rd0 == mem_pa[24:14]);
+    wire        mem_hit_w1   = mem_dc_elig && dc_valid_w1_rd(mem_pa[13:5]) && (dc_t_a_rd1 == mem_pa[24:14]);
     wire        mem_dc_hit   = mem_hit_w0 || mem_hit_w1;
     wire        mem_hit_way  = mem_hit_w0 ? 1'b0 : 1'b1;
 
@@ -2066,8 +2667,8 @@ module gekko_cpu
                           !(mem_is_fp && mem_is_fp64);
 
     // Uncached store tag-check hit against L1 D$ (prevents stale L1 D$ on 0xC0xx uncached writes)
-    wire unc_st_hit_w0 = is_mem1_pa(mem_pa) && dc_valid_w0[mem_pa[13:5]] && (dc_t_a_rd0 == mem_pa[24:14]);
-    wire unc_st_hit_w1 = is_mem1_pa(mem_pa) && dc_valid_w1[mem_pa[13:5]] && (dc_t_a_rd1 == mem_pa[24:14]);
+    wire unc_st_hit_w0 = is_mem1_pa(mem_pa) && dc_valid_w0_rd(mem_pa[13:5]) && (dc_t_a_rd0 == mem_pa[24:14]);
+    wire unc_st_hit_w1 = is_mem1_pa(mem_pa) && dc_valid_w1_rd(mem_pa[13:5]) && (dc_t_a_rd1 == mem_pa[24:14]);
 
     // Cache op fast 1-cycle completion in MM_IDLE
     wire wb_inval_l2_busy    = (bus_owner == BO_WB) && wb_buf_inval_l2[wb_buf_head];
@@ -2170,8 +2771,8 @@ module gekko_cpu
     wire multi_snp_coll = cache_inval_all ||
                           (snp_issue_v && !snp_issue_ic_only && (snp_issue_pa == multi_pa[24:5])) ||
                           (snp_chk_v   && !snp_chk_ic_only   && (snp_chk_pa   == multi_pa[24:5]));
-    wire multi_hit_w0   = !multi_snp_coll && dc_valid_w0[multi_pa[13:5]] && (dc_t_a_rd0 == multi_pa[24:14]);
-    wire multi_hit_w1   = !multi_snp_coll && dc_valid_w1[multi_pa[13:5]] && (dc_t_a_rd1 == multi_pa[24:14]);
+    wire multi_hit_w0   = !multi_snp_coll && dc_valid_w0_rd(multi_pa[13:5]) && (dc_t_a_rd0 == multi_pa[24:14]);
+    wire multi_hit_w1   = !multi_snp_coll && dc_valid_w1_rd(multi_pa[13:5]) && (dc_t_a_rd1 == multi_pa[24:14]);
     wire multi_dc_hit   = multi_hit_w0 || multi_hit_w1;
     wire multi_hit_way  = multi_hit_w0 ? 1'b0 : 1'b1;
 
@@ -2489,9 +3090,6 @@ module gekko_cpu
             reserve_valid <= 1'b0;
             reserve_addr  <= 32'd0;
 
-            ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; ic_lru <= 512'd0;
-            dc_valid_w0 <= 512'd0; dc_valid_w1 <= 512'd0;
-            dc_dirty_w0 <= 512'd0; dc_dirty_w1 <= 512'd0; dc_lru <= 512'd0;
             st_fwd_v    <= 1'b0;   st_fwd_pa <= 22'd0; st_fwd_be <= 8'd0; st_fwd_data <= 64'd0;
 
             snp_hold_v <= 1'b0; snp_hold_ic_only <= 1'b0; snp_hold_pa <= 20'd0;
@@ -2596,7 +3194,32 @@ module gekko_cpu
             dbg_insn    <= 32'd0;
             dbg_retired <= 1'b0;
             dbg_halted  <= 1'b0;
+            md_n_ic_valid_w0 <= 3'd0;
+            md_n_ic_valid_w1 <= 3'd0;
+            md_n_ic_lru <= 3'd0;
+            md_n_dc_valid_w0 <= 3'd0;
+            md_n_dc_valid_w1 <= 3'd0;
+            md_n_dc_dirty_w0 <= 3'd0;
+            md_n_dc_dirty_w1 <= 3'd0;
+            md_n_dc_lru <= 3'd0;
         end else begin
+            // Default: no metadata updates this cycle. Later log appends override these NBAs.
+            md_cnt_ic_valid_w0 = 0;
+            md_n_ic_valid_w0 <= 3'd0;
+            md_cnt_ic_valid_w1 = 0;
+            md_n_ic_valid_w1 <= 3'd0;
+            md_cnt_ic_lru = 0;
+            md_n_ic_lru <= 3'd0;
+            md_cnt_dc_valid_w0 = 0;
+            md_n_dc_valid_w0 <= 3'd0;
+            md_cnt_dc_valid_w1 = 0;
+            md_n_dc_valid_w1 <= 3'd0;
+            md_cnt_dc_dirty_w0 = 0;
+            md_n_dc_dirty_w0 <= 3'd0;
+            md_cnt_dc_dirty_w1 = 0;
+            md_n_dc_dirty_w1 <= 3'd0;
+            md_cnt_dc_lru = 0;
+            md_n_dc_lru <= 3'd0;
             // Default 1-cycle pulse clears
             dbg_retired     <= 1'b0;
             wgp_wr_en       <= 1'b0;
@@ -2688,29 +3311,29 @@ module gekko_cpu
             snp_chk_pa      <= snp_issue_pa;
 
             if (cache_inval_all) begin
-                ic_valid_w0    <= 512'd0;
-                ic_valid_w1    <= 512'd0;
-                dc_valid_w0    <= 512'd0;
-                dc_valid_w1    <= 512'd0;
-                dc_dirty_w0    <= 512'd0;
-                dc_dirty_w1    <= 512'd0;
+                md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1;
+                md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1;
+                md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b1; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= 9'd0; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1;
+                md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b1; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= 9'd0; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1;
+                md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b1; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 9'd0; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1;
+                md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b1; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 9'd0; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1;
                 ic_fill_cancel <= 1'b1;
                 dc_fill_cancel <= 1'b1;
                 reserve_valid  <= 1'b0;
             end else begin
                 if (snp_chk_v) begin
-                    if (ic_valid_w0[snp_chk_pa[13:5]] && (ic_t_b_rd0 == snp_chk_pa[24:14]))
-                        ic_valid_w0[snp_chk_pa[13:5]] <= 1'b0;
-                    if (ic_valid_w1[snp_chk_pa[13:5]] && (ic_t_b_rd1 == snp_chk_pa[24:14]))
-                        ic_valid_w1[snp_chk_pa[13:5]] <= 1'b0;
+                    if (ic_valid_w0_rd(snp_chk_pa[13:5]) && (ic_t_b_rd0 == snp_chk_pa[24:14]))
+                        md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= snp_chk_pa[13:5]; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1;
+                    if (ic_valid_w1_rd(snp_chk_pa[13:5]) && (ic_t_b_rd1 == snp_chk_pa[24:14]))
+                        md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= snp_chk_pa[13:5]; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1;
                     if (!snp_chk_ic_only) begin
-                        if (dc_valid_w0[snp_chk_pa[13:5]] && (dc_t_b_rd0 == snp_chk_pa[24:14])) begin
-                            dc_valid_w0[snp_chk_pa[13:5]] <= 1'b0;
-                            dc_dirty_w0[snp_chk_pa[13:5]] <= 1'b0;
+                        if (dc_valid_w0_rd(snp_chk_pa[13:5]) && (dc_t_b_rd0 == snp_chk_pa[24:14])) begin
+                            md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= snp_chk_pa[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1;
+                            md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= snp_chk_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1;
                         end
-                        if (dc_valid_w1[snp_chk_pa[13:5]] && (dc_t_b_rd1 == snp_chk_pa[24:14])) begin
-                            dc_valid_w1[snp_chk_pa[13:5]] <= 1'b0;
-                            dc_dirty_w1[snp_chk_pa[13:5]] <= 1'b0;
+                        if (dc_valid_w1_rd(snp_chk_pa[13:5]) && (dc_t_b_rd1 == snp_chk_pa[24:14])) begin
+                            md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= snp_chk_pa[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1;
+                            md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= snp_chk_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1;
                         end
                         if (reserve_valid && (reserve_addr[24:5] == snp_chk_pa))
                             reserve_valid <= 1'b0;
@@ -2726,17 +3349,17 @@ module gekko_cpu
             // Track burst beats during active I$ / D$ fills & invalidate victim before overwrite
             if (ic_burst_wr_now) begin
                 ic_fill_seen[ic_burst_idx] <= 1'b1;
-                if (ic_fill_way == 1'b0) ic_valid_w0[ic_fill_pa[13:5]] <= 1'b0;
-                else                     ic_valid_w1[ic_fill_pa[13:5]] <= 1'b0;
+                if (ic_fill_way == 1'b0) begin md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= ic_fill_pa[13:5]; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; end
+                else                     begin md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= ic_fill_pa[13:5]; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
             end
             if (dc_burst_wr_now) begin
                 dc_fill_seen[ic_burst_idx] <= 1'b1;
                 if (dc_fill_way == 1'b0) begin
-                    dc_valid_w0[dc_fill_pa[13:5]] <= 1'b0;
-                    dc_dirty_w0[dc_fill_pa[13:5]] <= 1'b0;
+                    md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= dc_fill_pa[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1;
+                    md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= dc_fill_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1;
                 end else begin
-                    dc_valid_w1[dc_fill_pa[13:5]] <= 1'b0;
-                    dc_dirty_w1[dc_fill_pa[13:5]] <= 1'b0;
+                    md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= dc_fill_pa[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1;
+                    md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= dc_fill_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1;
                 end
             end
 
@@ -2785,8 +3408,8 @@ module gekko_cpu
                             bus_wdata  <= mm_dc_bus_wdata;
                         end else if (ic_miss_req && !ex_flush_fe && !irq_drain && !irq_pending) begin
                             bus_owner      <= BO_IC_MISS;
-                            ic_fill_way    <= !ic_valid_w0[ic_miss_pa[13:5]] ? 1'b0 :
-                                              (!ic_valid_w1[ic_miss_pa[13:5]] ? 1'b1 : ic_lru[ic_miss_pa[13:5]]);
+                            ic_fill_way    <= !ic_valid_w0_rd(ic_miss_pa[13:5]) ? 1'b0 :
+                                              (!ic_valid_w1_rd(ic_miss_pa[13:5]) ? 1'b1 : ic_lru_rd(ic_miss_pa[13:5]));
                             ic_fill_pa     <= ic_miss_pa;
                             ic_fill_cached <= ic_miss_cached;
                             ic_fill_cancel <= 1'b0;
@@ -2846,9 +3469,9 @@ module gekko_cpu
                             bus_req   <= 1'b0;
                             bus_owner <= BO_IDLE;
                             if (ic_fill_commit) begin
-                                if (ic_fill_way == 1'b0) ic_valid_w0[ic_fill_pa[13:5]] <= 1'b1;
-                                else                     ic_valid_w1[ic_fill_pa[13:5]] <= 1'b1;
-                                ic_lru[ic_fill_pa[13:5]] <= ~ic_fill_way;
+                                if (ic_fill_way == 1'b0) begin md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= ic_fill_pa[13:5]; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; end
+                                else                     begin md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= ic_fill_pa[13:5]; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
+                                md_clr_ic_lru[md_cnt_ic_lru] <= 1'b0; md_addr_ic_lru[md_cnt_ic_lru] <= ic_fill_pa[13:5]; md_dat_ic_lru[md_cnt_ic_lru] <= ~ic_fill_way; md_n_ic_lru <= md_cnt_ic_lru[2:0] + 3'd1; md_cnt_ic_lru = md_cnt_ic_lru + 1;
                             end
                             ic_miss_active <= 1'b0;
                             if (!ic_miss_flushed && !ex_flush_fe && !irq_drain && !irq_pending) begin
@@ -2878,13 +3501,13 @@ module gekko_cpu
                             bus_owner     <= BO_IDLE;
                             if (dc_fill_commit) begin
                                 if (dc_fill_way == 1'b0) begin
-                                    dc_valid_w0[dc_fill_pa[13:5]] <= 1'b1;
-                                    dc_dirty_w0[dc_fill_pa[13:5]] <= 1'b0;
+                                    md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= dc_fill_pa[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b1; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1;
+                                    md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= dc_fill_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1;
                                 end else begin
-                                    dc_valid_w1[dc_fill_pa[13:5]] <= 1'b1;
-                                    dc_dirty_w1[dc_fill_pa[13:5]] <= 1'b0;
+                                    md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= dc_fill_pa[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b1; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1;
+                                    md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= dc_fill_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1;
                                 end
-                                dc_lru[dc_fill_pa[13:5]] <= ~dc_fill_way;
+                                md_clr_dc_lru[md_cnt_dc_lru] <= 1'b0; md_addr_dc_lru[md_cnt_dc_lru] <= dc_fill_pa[13:5]; md_dat_dc_lru[md_cnt_dc_lru] <= ~dc_fill_way; md_n_dc_lru <= md_cnt_dc_lru[2:0] + 3'd1; md_cnt_dc_lru = md_cnt_dc_lru + 1;
                             end
                         end
                     end
@@ -2991,7 +3614,7 @@ module gekko_cpu
                                         end
                                     end else if (mem_is_mem1_cached && !mem_spans_dw && !(mem_is_fp && mem_is_fp64 && !mem_fast_fp64_ld)) begin
                                         if (mem_dc_hit) begin
-                                            dc_lru[mem_pa[13:5]] <= ~mem_hit_way;
+                                            md_clr_dc_lru[md_cnt_dc_lru] <= 1'b0; md_addr_dc_lru[md_cnt_dc_lru] <= mem_pa[13:5]; md_dat_dc_lru[md_cnt_dc_lru] <= ~mem_hit_way; md_n_dc_lru <= md_cnt_dc_lru[2:0] + 3'd1; md_cnt_dc_lru = md_cnt_dc_lru + 1;
                                             if (mem_fast_fp64_ld) begin
                                                 logic [31:0] w0, w1;
                                                 w0 = {mem_dc_dw64[7:0],   mem_dc_dw64[15:8],  mem_dc_dw64[23:16], mem_dc_dw64[31:24]};
@@ -3036,10 +3659,10 @@ module gekko_cpu
                                             // L1 D$ Miss -> choose victim way; evict if dirty, else fill!
                                             logic vway, vdirty;
                                             logic [10:0] vtag;
-                                            vway   = !dc_valid_w0[mem_pa[13:5]] ? 1'b0 :
-                                                     (!dc_valid_w1[mem_pa[13:5]] ? 1'b1 : dc_lru[mem_pa[13:5]]);
-                                            vdirty = vway ? (dc_valid_w1[mem_pa[13:5]] && dc_dirty_w1[mem_pa[13:5]])
-                                                          : (dc_valid_w0[mem_pa[13:5]] && dc_dirty_w0[mem_pa[13:5]]);
+                                            vway   = !dc_valid_w0_rd(mem_pa[13:5]) ? 1'b0 :
+                                                     (!dc_valid_w1_rd(mem_pa[13:5]) ? 1'b1 : dc_lru_rd(mem_pa[13:5]));
+                                            vdirty = vway ? (dc_valid_w1_rd(mem_pa[13:5]) && dc_dirty_w1[mem_pa[13:5]])
+                                                          : (dc_valid_w0_rd(mem_pa[13:5]) && dc_dirty_w0[mem_pa[13:5]]);
                                             vtag   = vway ? dc_t_a_rd1 : dc_t_a_rd0;
                                             mm_way             <= vway;
                                             mm_redo_from_multi <= 1'b0;
@@ -3064,7 +3687,7 @@ module gekko_cpu
                                         if (mem_is_mem1_cached && mem_dc_hit && !mem_spans_dw) begin
                                             // Cached 2-element lfd / psq_l(W=0) that isn't 8B aligned or is quantized:
                                             // Element 0 already hit L1 D$ right here! Preserve original mem_ea for update!
-                                            dc_lru[mem_pa[13:5]] <= ~mem_hit_way;
+                                            md_clr_dc_lru[md_cnt_dc_lru] <= 1'b0; md_addr_dc_lru[md_cnt_dc_lru] <= mem_pa[13:5]; md_dat_dc_lru[md_cnt_dc_lru] <= ~mem_hit_way; md_n_dc_lru <= md_cnt_dc_lru[2:0] + 3'd1; md_cnt_dc_lru = md_cnt_dc_lru + 1;
                                             mem_hi_word          <= mem_is_psq ? deq_out_f32 : mem_ld_raw32;
                                             mem_pa               <= mem_pa + {29'd0, mem_sz};
                                             mm_split_hi          <= 1'b1;
@@ -3074,10 +3697,10 @@ module gekko_cpu
                                             // Missed on element 0 of cached 2-element lfd / psq_l -> fill line!
                                             logic vway, vdirty;
                                             logic [10:0] vtag;
-                                            vway   = !dc_valid_w0[mem_pa[13:5]] ? 1'b0 :
-                                                     (!dc_valid_w1[mem_pa[13:5]] ? 1'b1 : dc_lru[mem_pa[13:5]]);
-                                            vdirty = vway ? (dc_valid_w1[mem_pa[13:5]] && dc_dirty_w1[mem_pa[13:5]])
-                                                          : (dc_valid_w0[mem_pa[13:5]] && dc_dirty_w0[mem_pa[13:5]]);
+                                            vway   = !dc_valid_w0_rd(mem_pa[13:5]) ? 1'b0 :
+                                                     (!dc_valid_w1_rd(mem_pa[13:5]) ? 1'b1 : dc_lru_rd(mem_pa[13:5]));
+                                            vdirty = vway ? (dc_valid_w1_rd(mem_pa[13:5]) && dc_dirty_w1[mem_pa[13:5]])
+                                                          : (dc_valid_w0_rd(mem_pa[13:5]) && dc_dirty_w0[mem_pa[13:5]]);
                                             vtag   = vway ? dc_t_a_rd1 : dc_t_a_rd0;
                                             mm_way             <= vway;
                                             mm_redo_from_multi <= 1'b0;
@@ -3131,9 +3754,9 @@ module gekko_cpu
                                     end else if (mem_is_mem1_cached && !mem_spans_dw && !(mem_is_fp && mem_is_fp64 && !mem_fast_fp64_st)) begin
                                         if (mem_dc_hit) begin
                                             // 1-CYCLE WRITE-BACK L1 D$ STORE HIT (Zero HP0 stall!)
-                                            if (mem_hit_way == 1'b0) dc_dirty_w0[mem_pa[13:5]] <= 1'b1;
-                                            else                     dc_dirty_w1[mem_pa[13:5]] <= 1'b1;
-                                            dc_lru[mem_pa[13:5]] <= ~mem_hit_way;
+                                            if (mem_hit_way == 1'b0) begin md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= mem_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b1; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1; end
+                                            else                     begin md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= mem_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b1; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1; end
+                                            md_clr_dc_lru[md_cnt_dc_lru] <= 1'b0; md_addr_dc_lru[md_cnt_dc_lru] <= mem_pa[13:5]; md_dat_dc_lru[md_cnt_dc_lru] <= ~mem_hit_way; md_n_dc_lru <= md_cnt_dc_lru[2:0] + 3'd1; md_cnt_dc_lru = md_cnt_dc_lru + 1;
                                             st_fwd_v    <= 1'b1;
                                             st_fwd_pa   <= mem_pa[24:3];
                                             st_fwd_be   <= mem_fast_fp64_st ? 8'hFF       : st_pack_32[71:64];
@@ -3148,10 +3771,10 @@ module gekko_cpu
                                             // Write-Allocate Miss -> evict dirty victim to WB buffer, fill 32B line, then redo store!
                                             logic vway, vdirty;
                                             logic [10:0] vtag;
-                                            vway   = !dc_valid_w0[mem_pa[13:5]] ? 1'b0 :
-                                                     (!dc_valid_w1[mem_pa[13:5]] ? 1'b1 : dc_lru[mem_pa[13:5]]);
-                                            vdirty = vway ? (dc_valid_w1[mem_pa[13:5]] && dc_dirty_w1[mem_pa[13:5]])
-                                                          : (dc_valid_w0[mem_pa[13:5]] && dc_dirty_w0[mem_pa[13:5]]);
+                                            vway   = !dc_valid_w0_rd(mem_pa[13:5]) ? 1'b0 :
+                                                     (!dc_valid_w1_rd(mem_pa[13:5]) ? 1'b1 : dc_lru_rd(mem_pa[13:5]));
+                                            vdirty = vway ? (dc_valid_w1_rd(mem_pa[13:5]) && dc_dirty_w1[mem_pa[13:5]])
+                                                          : (dc_valid_w0_rd(mem_pa[13:5]) && dc_dirty_w0[mem_pa[13:5]]);
                                             vtag   = vway ? dc_t_a_rd1 : dc_t_a_rd0;
                                             mm_way             <= vway;
                                             mm_redo_from_multi <= 1'b0;
@@ -3175,9 +3798,9 @@ module gekko_cpu
                                         // Cached 2-element stfd / psq_st(W=0) split into element 0 + element 1 through L1 D$!
                                         if (mem_dc_hit) begin
                                             // Element 0 written into L1 D$ combinationally by mem_split_dc_st0 right now!
-                                            if (mem_hit_way == 1'b0) dc_dirty_w0[mem_pa[13:5]] <= 1'b1;
-                                            else                     dc_dirty_w1[mem_pa[13:5]] <= 1'b1;
-                                            dc_lru[mem_pa[13:5]] <= ~mem_hit_way;
+                                            if (mem_hit_way == 1'b0) begin md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= mem_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b1; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1; end
+                                            else                     begin md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= mem_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b1; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1; end
+                                            md_clr_dc_lru[md_cnt_dc_lru] <= 1'b0; md_addr_dc_lru[md_cnt_dc_lru] <= mem_pa[13:5]; md_dat_dc_lru[md_cnt_dc_lru] <= ~mem_hit_way; md_n_dc_lru <= md_cnt_dc_lru[2:0] + 3'd1; md_cnt_dc_lru = md_cnt_dc_lru + 1;
                                             st_fwd_v    <= 1'b1;
                                             st_fwd_pa   <= mem_pa[24:3];
                                             st_fwd_be   <= st_pack_32[71:64];
@@ -3191,10 +3814,10 @@ module gekko_cpu
                                         end else begin
                                             logic vway, vdirty;
                                             logic [10:0] vtag;
-                                            vway   = !dc_valid_w0[mem_pa[13:5]] ? 1'b0 :
-                                                     (!dc_valid_w1[mem_pa[13:5]] ? 1'b1 : dc_lru[mem_pa[13:5]]);
-                                            vdirty = vway ? (dc_valid_w1[mem_pa[13:5]] && dc_dirty_w1[mem_pa[13:5]])
-                                                          : (dc_valid_w0[mem_pa[13:5]] && dc_dirty_w0[mem_pa[13:5]]);
+                                            vway   = !dc_valid_w0_rd(mem_pa[13:5]) ? 1'b0 :
+                                                     (!dc_valid_w1_rd(mem_pa[13:5]) ? 1'b1 : dc_lru_rd(mem_pa[13:5]));
+                                            vdirty = vway ? (dc_valid_w1_rd(mem_pa[13:5]) && dc_dirty_w1[mem_pa[13:5]])
+                                                          : (dc_valid_w0_rd(mem_pa[13:5]) && dc_dirty_w0[mem_pa[13:5]]);
                                             vtag   = vway ? dc_t_a_rd1 : dc_t_a_rd0;
                                             mm_way             <= vway;
                                             mm_redo_from_multi <= 1'b0;
@@ -3217,12 +3840,12 @@ module gekko_cpu
                                     end else begin
                                         // Uncached / MMIO / EFB / spans_dw store -> bus
                                         if (unc_st_hit_w0) begin
-                                            dc_valid_w0[mem_pa[13:5]] <= 1'b0;
-                                            dc_dirty_w0[mem_pa[13:5]] <= 1'b0;
+                                            md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= mem_pa[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1;
+                                            md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= mem_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1;
                                         end
                                         if (unc_st_hit_w1) begin
-                                            dc_valid_w1[mem_pa[13:5]] <= 1'b0;
-                                            dc_dirty_w1[mem_pa[13:5]] <= 1'b0;
+                                            md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= mem_pa[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1;
+                                            md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= mem_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1;
                                         end
                                         mm_dc_bus_req    <= 1'b1;
                                         mm_dc_bus_we     <= 1'b1;
@@ -3259,8 +3882,8 @@ module gekko_cpu
                                                 mm_st <= MM_SYNC_WAIT;
                                             end else begin
                                                 if (mem_is_mem1_cached && mem_dc_hit) begin
-                                                    if (mem_hit_way == 1'b0) dc_valid_w0[mem_pa[13:5]] <= 1'b0;
-                                                    else                     dc_valid_w1[mem_pa[13:5]] <= 1'b0;
+                                                    if (mem_hit_way == 1'b0) begin md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= mem_pa[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1; end
+                                                    else                     begin md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= mem_pa[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1; end
                                                 end
                                                 cache_inval_en   <= 1'b1;
                                                 cache_inval_addr <= mem_pa[24:0];
@@ -3270,11 +3893,11 @@ module gekko_cpu
                                         3'd2: begin // dcbi: invalidate WITHOUT writing back dirty data!
                                             if (mem_is_mem1_cached && mem_dc_hit) begin
                                                 if (mem_hit_way == 1'b0) begin
-                                                    dc_valid_w0[mem_pa[13:5]] <= 1'b0;
-                                                    dc_dirty_w0[mem_pa[13:5]] <= 1'b0;
+                                                    md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= mem_pa[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1;
+                                                    md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= mem_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1;
                                                 end else begin
-                                                    dc_valid_w1[mem_pa[13:5]] <= 1'b0;
-                                                    dc_dirty_w1[mem_pa[13:5]] <= 1'b0;
+                                                    md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= mem_pa[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1;
+                                                    md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= mem_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1;
                                                 end
                                             end
                                             if (wb_inval_l2_busy || wb_cam_hit(mem_pa[24:5], wb_buf_v[0], wb_buf_pa[0], wb_buf_v[1], wb_buf_pa[1])) begin
@@ -3304,10 +3927,10 @@ module gekko_cpu
                                                 end else begin
                                                     logic vway, vdirty;
                                                     logic [10:0] vtag;
-                                                    vway   = !dc_valid_w0[mem_pa[13:5]] ? 1'b0 :
-                                                             (!dc_valid_w1[mem_pa[13:5]] ? 1'b1 : dc_lru[mem_pa[13:5]]);
-                                                    vdirty = vway ? (dc_valid_w1[mem_pa[13:5]] && dc_dirty_w1[mem_pa[13:5]])
-                                                                  : (dc_valid_w0[mem_pa[13:5]] && dc_dirty_w0[mem_pa[13:5]]);
+                                                    vway   = !dc_valid_w0_rd(mem_pa[13:5]) ? 1'b0 :
+                                                             (!dc_valid_w1_rd(mem_pa[13:5]) ? 1'b1 : dc_lru_rd(mem_pa[13:5]));
+                                                    vdirty = vway ? (dc_valid_w1_rd(mem_pa[13:5]) && dc_dirty_w1[mem_pa[13:5]])
+                                                                  : (dc_valid_w0_rd(mem_pa[13:5]) && dc_dirty_w0[mem_pa[13:5]]);
                                                     vtag   = vway ? dc_t_a_rd1 : dc_t_a_rd0;
                                                     mm_way <= vway;
                                                     if (vdirty) begin
@@ -3419,8 +4042,8 @@ module gekko_cpu
                                 wb_buf_data[wb_buf_tail][3]  <= mm_way ? dc_d_rdata1 : dc_d_rdata0;
                                 wb_buf_tail <= ~wb_buf_tail;
                                 wb_push_now  = 1'b1;
-                                if (mm_way == 1'b0) dc_dirty_w0[mm_evict_pa[13:5]] <= 1'b0;
-                                else                dc_dirty_w1[mm_evict_pa[13:5]] <= 1'b0;
+                                if (mm_way == 1'b0) begin md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= mm_evict_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1; end
+                                else                begin md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= mm_evict_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1; end
                                 if (mm_after_evict == 2'd1) begin
                                     mm_beat <= 3'd0;
                                     mm_st   <= MM_DCBZ_ZERO;
@@ -3457,11 +4080,11 @@ module gekko_cpu
                                 wb_buf_tail <= ~wb_buf_tail;
                                 wb_push_now  = 1'b1;
                                 if (mm_way == 1'b0) begin
-                                    dc_dirty_w0[mm_evict_pa[13:5]] <= 1'b0;
-                                    if (mm_evict_inval_l2) dc_valid_w0[mm_evict_pa[13:5]] <= 1'b0;
+                                    md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= mm_evict_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1;
+                                    if (mm_evict_inval_l2) begin md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= mm_evict_pa[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1; end
                                 end else begin
-                                    dc_dirty_w1[mm_evict_pa[13:5]] <= 1'b0;
-                                    if (mm_evict_inval_l2) dc_valid_w1[mm_evict_pa[13:5]] <= 1'b0;
+                                    md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= mm_evict_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1;
+                                    if (mm_evict_inval_l2) begin md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= mm_evict_pa[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1; end
                                 end
                                 wb_v    <= 1'b1;
                                 wb_pc   <= mem_pc;
@@ -3498,7 +4121,7 @@ module gekko_cpu
                     // ---------------------------------------------------------
                     MM_DC_SPLIT_HI: begin
                         if (mem_dc_hit) begin
-                            dc_lru[mem_pa[13:5]] <= ~mem_hit_way;
+                            md_clr_dc_lru[md_cnt_dc_lru] <= 1'b0; md_addr_dc_lru[md_cnt_dc_lru] <= mem_pa[13:5]; md_dat_dc_lru[md_cnt_dc_lru] <= ~mem_hit_way; md_n_dc_lru <= md_cnt_dc_lru[2:0] + 3'd1; md_cnt_dc_lru = md_cnt_dc_lru + 1;
                             if (mem_cls == CLS_LOAD) begin
                                 fpr_wr_en   <= 1'b1;
                                 fpr_wr_idx  <= mem_dst;
@@ -3506,8 +4129,8 @@ module gekko_cpu
                                 fpr_wr_data <= mem_is_psq ? {mem_hi_word, deq_out_f32} : {mem_hi_word, mem_ld_raw32};
                             end else begin
                                 // Store element 1 written combinationally by mem_split_dc_st1 right now!
-                                if (mem_hit_way == 1'b0) dc_dirty_w0[mem_pa[13:5]] <= 1'b1;
-                                else                     dc_dirty_w1[mem_pa[13:5]] <= 1'b1;
+                                if (mem_hit_way == 1'b0) begin md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= mem_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b1; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1; end
+                                else                     begin md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= mem_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b1; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1; end
                                 st_fwd_v    <= 1'b1;
                                 st_fwd_pa   <= mem_pa[24:3];
                                 st_fwd_be   <= st_pack_32[71:64];
@@ -3526,10 +4149,10 @@ module gekko_cpu
                             // Element 1 crossed a 32B cache-line boundary and missed!
                             logic vway, vdirty;
                             logic [10:0] vtag;
-                            vway   = !dc_valid_w0[mem_pa[13:5]] ? 1'b0 :
-                                     (!dc_valid_w1[mem_pa[13:5]] ? 1'b1 : dc_lru[mem_pa[13:5]]);
-                            vdirty = vway ? (dc_valid_w1[mem_pa[13:5]] && dc_dirty_w1[mem_pa[13:5]])
-                                          : (dc_valid_w0[mem_pa[13:5]] && dc_dirty_w0[mem_pa[13:5]]);
+                            vway   = !dc_valid_w0_rd(mem_pa[13:5]) ? 1'b0 :
+                                     (!dc_valid_w1_rd(mem_pa[13:5]) ? 1'b1 : dc_lru_rd(mem_pa[13:5]));
+                            vdirty = vway ? (dc_valid_w1_rd(mem_pa[13:5]) && dc_dirty_w1[mem_pa[13:5]])
+                                          : (dc_valid_w0_rd(mem_pa[13:5]) && dc_dirty_w0[mem_pa[13:5]]);
                             vtag   = vway ? dc_t_a_rd1 : dc_t_a_rd0;
                             mm_way             <= vway;
                             mm_redo_from_multi <= 1'b0;
@@ -3558,13 +4181,13 @@ module gekko_cpu
                         st_fwd_v <= 1'b0;
                         if (mm_beat[1:0] == 2'd3) begin
                             if (mm_way == 1'b0) begin
-                                dc_valid_w0[mem_pa[13:5]] <= 1'b1;
-                                dc_dirty_w0[mem_pa[13:5]] <= 1'b1;
+                                md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= mem_pa[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b1; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1;
+                                md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= mem_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b1; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1;
                             end else begin
-                                dc_valid_w1[mem_pa[13:5]] <= 1'b1;
-                                dc_dirty_w1[mem_pa[13:5]] <= 1'b1;
+                                md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= mem_pa[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b1; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1;
+                                md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= mem_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b1; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1;
                             end
-                            dc_lru[mem_pa[13:5]] <= ~mm_way;
+                            md_clr_dc_lru[md_cnt_dc_lru] <= 1'b0; md_addr_dc_lru[md_cnt_dc_lru] <= mem_pa[13:5]; md_dat_dc_lru[md_cnt_dc_lru] <= ~mm_way; md_n_dc_lru <= md_cnt_dc_lru[2:0] + 3'd1; md_cnt_dc_lru = md_cnt_dc_lru + 1;
                             wb_v    <= 1'b1;
                             wb_pc   <= mem_pc;
                             wb_insn <= mem_insn;
@@ -3901,11 +4524,11 @@ module gekko_cpu
                     MM_MULTI_DC_CHK: begin
                         if (multi_dc_hit) begin
                             logic [31:0] mw;
-                            dc_lru[multi_pa[13:5]] <= ~multi_hit_way;
+                            md_clr_dc_lru[md_cnt_dc_lru] <= 1'b0; md_addr_dc_lru[md_cnt_dc_lru] <= multi_pa[13:5]; md_dat_dc_lru[md_cnt_dc_lru] <= ~multi_hit_way; md_n_dc_lru <= md_cnt_dc_lru[2:0] + 3'd1; md_cnt_dc_lru = md_cnt_dc_lru + 1;
                             mw = unpack_be64(multi_pa[2:0], multi_st_sz, multi_dc_dw64);
                             if (!multi_is_load) begin
-                                if (multi_hit_way == 1'b0) dc_dirty_w0[multi_pa[13:5]] <= 1'b1;
-                                else                       dc_dirty_w1[multi_pa[13:5]] <= 1'b1;
+                                if (multi_hit_way == 1'b0) begin md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= multi_pa[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b1; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1; end
+                                else                       begin md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= multi_pa[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b1; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1; end
                                 st_fwd_v    <= 1'b1;
                                 st_fwd_pa   <= multi_pa[24:3];
                                 st_fwd_be   <= multi_st_pack[71:64];
@@ -3952,10 +4575,10 @@ module gekko_cpu
                             // Miss inside lmw/stmw -> evict dirty victim if needed, fill 32B line, then redo!
                             logic vway, vdirty;
                             logic [10:0] vtag;
-                            vway   = !dc_valid_w0[multi_pa[13:5]] ? 1'b0 :
-                                     (!dc_valid_w1[multi_pa[13:5]] ? 1'b1 : dc_lru[multi_pa[13:5]]);
-                            vdirty = vway ? (dc_valid_w1[multi_pa[13:5]] && dc_dirty_w1[multi_pa[13:5]])
-                                          : (dc_valid_w0[multi_pa[13:5]] && dc_dirty_w0[multi_pa[13:5]]);
+                            vway   = !dc_valid_w0_rd(multi_pa[13:5]) ? 1'b0 :
+                                     (!dc_valid_w1_rd(multi_pa[13:5]) ? 1'b1 : dc_lru_rd(multi_pa[13:5]));
+                            vdirty = vway ? (dc_valid_w1_rd(multi_pa[13:5]) && dc_dirty_w1[multi_pa[13:5]])
+                                          : (dc_valid_w0_rd(multi_pa[13:5]) && dc_dirty_w0[multi_pa[13:5]]);
                             vtag   = vway ? dc_t_a_rd1 : dc_t_a_rd0;
                             mm_way             <= vway;
                             mm_redo_from_multi <= 1'b1;
@@ -4083,10 +4706,10 @@ module gekko_cpu
                             cache_inval_en   <= 1'b1;
                             cache_inval_addr <= lc_dma_mem_addr[24:0];
                             // Also invalidate matching L1 D$ line if present
-                            dc_valid_w0[lc_dma_mem_addr[13:5]] <= 1'b0;
-                            dc_dirty_w0[lc_dma_mem_addr[13:5]] <= 1'b0;
-                            dc_valid_w1[lc_dma_mem_addr[13:5]] <= 1'b0;
-                            dc_dirty_w1[lc_dma_mem_addr[13:5]] <= 1'b0;
+                            md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= lc_dma_mem_addr[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1;
+                            md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= lc_dma_mem_addr[13:5]; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1;
+                            md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= lc_dma_mem_addr[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1;
+                            md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= lc_dma_mem_addr[13:5]; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1;
                             if (lc_dma_words_rem <= 11'd1) begin
                                 wb_v  <= 1'b1; wb_pc <= mem_pc; wb_insn <= mem_insn;
                                 mem_v <= 1'b0; mm_st <= MM_IDLE;
@@ -4124,8 +4747,8 @@ module gekko_cpu
                                 wb_buf_data[wb_buf_tail][3]  <= sync_way ? dc_d_rdata1 : dc_d_rdata0;
                                 wb_buf_tail <= ~wb_buf_tail;
                                 wb_push_now  = 1'b1;
-                                if (sync_way == 1'b0) dc_dirty_w0[sync_set] <= 1'b0;
-                                else                  dc_dirty_w1[sync_set] <= 1'b0;
+                                if (sync_way == 1'b0) begin md_clr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_addr_dc_dirty_w0[md_cnt_dc_dirty_w0] <= sync_set; md_dat_dc_dirty_w0[md_cnt_dc_dirty_w0] <= 1'b0; md_n_dc_dirty_w0 <= md_cnt_dc_dirty_w0[2:0] + 3'd1; md_cnt_dc_dirty_w0 = md_cnt_dc_dirty_w0 + 1; end
+                                else                  begin md_clr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_addr_dc_dirty_w1[md_cnt_dc_dirty_w1] <= sync_set; md_dat_dc_dirty_w1[md_cnt_dc_dirty_w1] <= 1'b0; md_n_dc_dirty_w1 <= md_cnt_dc_dirty_w1[2:0] + 3'd1; md_cnt_dc_dirty_w1 = md_cnt_dc_dirty_w1 + 1; end
                                 mm_st <= MM_SYNC_WAIT;
                             end
                         end else begin
@@ -4138,8 +4761,8 @@ module gekko_cpu
                             // dcbf / dcbi waiting for matching WB buffer entry (or L2 inval slot) to finish draining
                             if (!wb_inval_l2_busy && !wb_cam_hit(mem_pa[24:5], wb_buf_v[0], wb_buf_pa[0], wb_buf_v[1], wb_buf_pa[1])) begin
                                 if (mem_is_mem1_cached && mem_dc_hit) begin
-                                    if (mem_hit_way == 1'b0) dc_valid_w0[mem_pa[13:5]] <= 1'b0;
-                                    else                     dc_valid_w1[mem_pa[13:5]] <= 1'b0;
+                                    if (mem_hit_way == 1'b0) begin md_clr_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_addr_dc_valid_w0[md_cnt_dc_valid_w0] <= mem_pa[13:5]; md_dat_dc_valid_w0[md_cnt_dc_valid_w0] <= 1'b0; md_n_dc_valid_w0 <= md_cnt_dc_valid_w0[2:0] + 3'd1; md_cnt_dc_valid_w0 = md_cnt_dc_valid_w0 + 1; end
+                                    else                     begin md_clr_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_addr_dc_valid_w1[md_cnt_dc_valid_w1] <= mem_pa[13:5]; md_dat_dc_valid_w1[md_cnt_dc_valid_w1] <= 1'b0; md_n_dc_valid_w1 <= md_cnt_dc_valid_w1[2:0] + 3'd1; md_cnt_dc_valid_w1 = md_cnt_dc_valid_w1 + 1; end
                                 end
                                 cache_inval_en   <= 1'b1;
                                 cache_inval_addr <= mem_pa[24:0];
@@ -4218,14 +4841,14 @@ module gekko_cpu
                                 10'd282: ear      <= ex_val_rs;
                                 10'd284: tb[31:0] <= ex_val_rs;
                                 10'd285: tb[63:32]<= ex_val_rs;
-                                10'd528: begin ibat_u[0] <= ex_val_rs; ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; end
-                                10'd529: begin ibat_l[0] <= ex_val_rs; ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; end
-                                10'd530: begin ibat_u[1] <= ex_val_rs; ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; end
-                                10'd531: begin ibat_l[1] <= ex_val_rs; ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; end
-                                10'd532: begin ibat_u[2] <= ex_val_rs; ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; end
-                                10'd533: begin ibat_l[2] <= ex_val_rs; ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; end
-                                10'd534: begin ibat_u[3] <= ex_val_rs; ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; end
-                                10'd535: begin ibat_l[3] <= ex_val_rs; ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; end
+                                10'd528: begin ibat_u[0] <= ex_val_rs; md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
+                                10'd529: begin ibat_l[0] <= ex_val_rs; md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
+                                10'd530: begin ibat_u[1] <= ex_val_rs; md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
+                                10'd531: begin ibat_l[1] <= ex_val_rs; md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
+                                10'd532: begin ibat_u[2] <= ex_val_rs; md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
+                                10'd533: begin ibat_l[2] <= ex_val_rs; md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
+                                10'd534: begin ibat_u[3] <= ex_val_rs; md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
+                                10'd535: begin ibat_l[3] <= ex_val_rs; md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
                                 10'd536: dbat_u[0] <= ex_val_rs; 10'd537: dbat_l[0] <= ex_val_rs;
                                 10'd538: dbat_u[1] <= ex_val_rs; 10'd539: dbat_l[1] <= ex_val_rs;
                                 10'd540: dbat_u[2] <= ex_val_rs; 10'd541: dbat_l[2] <= ex_val_rs;
@@ -4247,7 +4870,7 @@ module gekko_cpu
                                 10'd958: pmc4      <= ex_val_rs;
                                 10'd1008: begin
                                     hid0 <= ex_val_rs;
-                                    if (ex_val_rs[11]) begin ic_valid_w0 <= 512'd0; ic_valid_w1 <= 512'd0; end
+                                    if (ex_val_rs[11]) begin md_clr_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b1; md_addr_ic_valid_w0[md_cnt_ic_valid_w0] <= 9'd0; md_dat_ic_valid_w0[md_cnt_ic_valid_w0] <= 1'b0; md_n_ic_valid_w0 <= md_cnt_ic_valid_w0[2:0] + 3'd1; md_cnt_ic_valid_w0 = md_cnt_ic_valid_w0 + 1; md_clr_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b1; md_addr_ic_valid_w1[md_cnt_ic_valid_w1] <= 9'd0; md_dat_ic_valid_w1[md_cnt_ic_valid_w1] <= 1'b0; md_n_ic_valid_w1 <= md_cnt_ic_valid_w1[2:0] + 3'd1; md_cnt_ic_valid_w1 = md_cnt_ic_valid_w1 + 1; end
                                 end
                                 10'd1010: iabr  <= ex_val_rs;
                                 10'd1013: dabr  <= ex_val_rs;
@@ -4532,7 +5155,7 @@ module gekko_cpu
                     end
                 end else if (if_v) begin
                     if (if_ic_hit) begin
-                        ic_lru[if_pa[13:5]] <= if_hit_w0 ? 1'b1 : 1'b0;
+                        md_clr_ic_lru[md_cnt_ic_lru] <= 1'b0; md_addr_ic_lru[md_cnt_ic_lru] <= if_pa[13:5]; md_dat_ic_lru[md_cnt_ic_lru] <= if_hit_w0 ? 1'b1 : 1'b0; md_n_ic_lru <= md_cnt_ic_lru[2:0] + 3'd1; md_cnt_ic_lru = md_cnt_ic_lru + 1;
                         if (!fe_blocked) begin
                             id_v           <= 1'b1;
                             id_pc          <= if_pc;
@@ -4588,4 +5211,19 @@ module gekko_cpu
         end
     end
 
+
+    // synthesis translate_off
+    always_ff @(posedge clk) begin
+        if (rst_n) begin
+            if (md_n_ic_valid_w0 > 3'd1) $display("MDMULTI ic_valid_w0 n=%0d", md_n_ic_valid_w0);
+            if (md_n_ic_valid_w1 > 3'd1) $display("MDMULTI ic_valid_w1 n=%0d", md_n_ic_valid_w1);
+            if (md_n_dc_valid_w0 > 3'd1) $display("MDMULTI dc_valid_w0 n=%0d", md_n_dc_valid_w0);
+            if (md_n_dc_valid_w1 > 3'd1) $display("MDMULTI dc_valid_w1 n=%0d", md_n_dc_valid_w1);
+            if (md_n_ic_lru > 3'd1) $display("MDMULTI ic_lru n=%0d", md_n_ic_lru);
+            if (md_n_dc_lru > 3'd1) $display("MDMULTI dc_lru n=%0d", md_n_dc_lru);
+            if (md_n_dc_dirty_w0 > 3'd1) $display("MDMULTI dc_dirty_w0 n=%0d", md_n_dc_dirty_w0);
+            if (md_n_dc_dirty_w1 > 3'd1) $display("MDMULTI dc_dirty_w1 n=%0d", md_n_dc_dirty_w1);
+        end
+    end
+    // synthesis translate_on
 endmodule
