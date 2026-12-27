@@ -462,6 +462,23 @@ module gekko_fpu_ps (
         if (ps1_we) fpr_ps1[ps1_widx] <= ps1_wdata;
     end
 
+    // Reset-free DSP48E2 multiplier output registers (allows Vivado DSP48E2 PREG absorption!)
+    wire [52:0] fpu_ma_w   = {1'b1, op_a[51:0]};
+    wire [52:0] fpu_mc_w   = {1'b1, op_c[51:0]};
+    wire [53:0] fpu_pmid_w = {1'b0, p_lh} + {1'b0, p_hl};
+
+    always_ff @(posedge clk) begin
+        if (fst == FS_MUL_P1) begin
+            p_ll <= fpu_ma_w[26:0]  * fpu_mc_w[26:0];
+            p_lh <= fpu_ma_w[26:0]  * fpu_mc_w[52:27];
+            p_hl <= fpu_ma_w[52:27] * fpu_mc_w[26:0];
+            p_hh <= fpu_ma_w[52:27] * fpu_mc_w[52:27];
+        end
+        if (fst == FS_MUL_P2) begin
+            prod106 <= {p_hh, p_ll} + {25'd0, fpu_pmid_w, 27'd0};
+        end
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             fpscr         <= 32'd0;
@@ -478,7 +495,6 @@ module gekko_fpu_ps (
             lane_res <= 0; ps0_res_f32 <= 0;
             do_fma <= 0; sub_b <= 0; neg_final <= 0;
             m_sign <= 0; m_exp <= 0; m_special <= 0; m_special_val <= 0;
-            p_ll <= 0; p_lh <= 0; p_hl <= 0; p_hh <= 0; prod106 <= 0;
             add_x <= 0; add_y <= 0;
             a_s_big <= 0; a_s_sml <= 0; a_e_big <= 0; a_e_sml <= 0;
             a_m_big <= 0; a_m_sml <= 0; a_ediff <= 0;
@@ -772,21 +788,13 @@ module gekko_fpu_ps (
                         m_special     <= 1'b1;
                         m_special_val <= {op_a[63] ^ op_c[63], 63'd0};
                     end else begin
-                        ma_t  = {1'b1, op_a[51:0]};
-                        mc_t  = {1'b1, op_c[51:0]};
                         m_exp <= $signed({2'b0, op_a[62:52]}) + $signed({2'b0, op_c[62:52]}) - 13'sd1023;
-                        p_ll  <= ma_t[26:0]  * mc_t[26:0];
-                        p_lh  <= ma_t[26:0]  * mc_t[52:27];
-                        p_hl  <= ma_t[52:27] * mc_t[26:0];
-                        p_hh  <= ma_t[52:27] * mc_t[52:27];
                     end
                     fst <= FS_MUL_P2;
                 end
 
                 FS_MUL_P2: begin
-                    p_mid_t = {1'b0, p_lh} + {1'b0, p_hl};
-                    prod106 <= {p_hh, p_ll} + {25'd0, p_mid_t, 27'd0};
-                    fst     <= FS_MUL_NORM;
+                    fst <= FS_MUL_NORM;
                 end
 
                 FS_MUL_NORM: begin

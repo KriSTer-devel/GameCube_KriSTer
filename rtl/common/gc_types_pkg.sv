@@ -133,8 +133,8 @@ package gc_types_pkg;
         logic                    clip_in; // 1 = inside near plane (cz + cw >= 0 && cw > eps)
         logic [7:0]              r, g, b, a;      // Lit COLOR0 (RAS0)
         logic [7:0]              r1, g1, b1, a1;  // Lit COLOR1 (RAS1)
-        logic [7:0][15:0]        u;       // Q12.4 texel U0..U7 (signed 16-bit)
-        logic [7:0][15:0]        v;       // Q12.4 texel V0..V7 (signed 16-bit)
+        logic [7:0][23:0]        u;       // Q20.4 texel U0..U7 (signed 24-bit)
+        logic [7:0][23:0]        v;       // Q20.4 texel V0..V7 (signed 24-bit)
     } gx_vtx_out_t;
 
     // Screen-Space Perspective-Correct Triangle Packet (CP/Clipper -> EFB Rasterizer)
@@ -144,21 +144,21 @@ package gc_types_pkg;
         logic [31:0]        inv_w0;
         logic [7:0]         r0, g0, b0, a0;
         logic [7:0]         r0_1, g0_1, b0_1, a0_1;
-        logic [7:0][15:0]   u0, v0;
+        logic [7:0][23:0]   u0, v0;
 
         logic signed [15:0] x1, y1;
         logic [23:0]        z1;
         logic [31:0]        inv_w1;
         logic [7:0]         r1, g1, b1, a1;
         logic [7:0]         r1_1, g1_1, b1_1, a1_1;
-        logic [7:0][15:0]   u1, v1;
+        logic [7:0][23:0]   u1, v1;
 
         logic signed [15:0] x2, y2;
         logic [23:0]        z2;
         logic [31:0]        inv_w2;
         logic [7:0]         r2, g2, b2, a2;
         logic [7:0]         r2_1, g2_1, b2_1, a2_1;
-        logic [7:0][15:0]   u2, v2;
+        logic [7:0][23:0]   u2, v2;
     } gx_tri_t;
 
 endpackage

@@ -35,18 +35,19 @@ module gekko_wgp #(
     output logic [7:0]  cp_byte,
     input  logic        cp_ready
 );
-    localparam int ADDR_W = $clog2(FIFO_DEPTH);
+    localparam int ADDR_W   = $clog2(FIFO_DEPTH);
+    localparam int BANK_D   = FIFO_DEPTH / 4;
+    localparam int BANK_AW  = ADDR_W - 2;
 
-    // Reset-free 256 x 8-bit distributed LUTRAM (single write port, single read port)
-    (* ram_style = "distributed" *) logic [7:0] mem [0:FIFO_DEPTH-1];
+    // 4-bank byte-interleaved 256-byte LUTRAM (4 x 64 x 8-bit) -> 1-cycle 1/2/4-byte unaligned accept!
+    (* ram_style = "distributed" *) logic [7:0] mem0 [0:BANK_D-1];
+    (* ram_style = "distributed" *) logic [7:0] mem1 [0:BANK_D-1];
+    (* ram_style = "distributed" *) logic [7:0] mem2 [0:BANK_D-1];
+    (* ram_style = "distributed" *) logic [7:0] mem3 [0:BANK_D-1];
 
     logic [ADDR_W-1:0] wr_ptr, rd_ptr;
     logic [ADDR_W:0]   count;
     logic [4:0]        burst_byte_cnt;
-
-    // 4-byte CPU write serializer (drains 1 byte/cycle into LUTRAM)
-    logic [31:0] stg_shift;
-    logic [2:0]  stg_rem;
 
     // 32-byte MEM1 Burst DMA FSM (8 x 32-bit big-endian words)
     typedef enum logic [1:0] {
@@ -62,22 +63,73 @@ module gekko_wgp #(
     logic [1:0]  pack_byte;    // 0..3
     logic [31:0] word_buf;
 
-    assign cpu_wr_ready  = (stg_rem == 3'd0) && (count <= (FIFO_DEPTH - 8));
+    assign cpu_wr_ready  = (count <= (FIFO_DEPTH - 8));
     assign wgp_level     = (count > 255) ? 8'hFF : count[7:0];
-    assign wgp_not_empty = (count != 0) || (stg_rem != 3'd0) || (dma_st != WDMA_IDLE);
+    assign wgp_not_empty = (count != 0) || (dma_st != WDMA_IDLE);
+
+    wire [7:0] rd_byte = (rd_ptr[1:0] == 2'd0) ? mem0[rd_ptr[ADDR_W-1:2]] :
+                         (rd_ptr[1:0] == 2'd1) ? mem1[rd_ptr[ADDR_W-1:2]] :
+                         (rd_ptr[1:0] == 2'd2) ? mem2[rd_ptr[ADDR_W-1:2]] :
+                                                 mem3[rd_ptr[ADDR_W-1:2]];
 
     assign cp_valid = !pi_fifo_en && (count != 0);
-    assign cp_byte  = mem[rd_ptr];
+    assign cp_byte  = rd_byte;
 
-    wire do_push     = (stg_rem != 3'd0) && (count < FIFO_DEPTH);
+    wire       do_push    = cpu_wr_en && cpu_wr_ready && !(wgp_flush && dma_st == WDMA_IDLE);
+    wire [2:0] push_bytes = !do_push ? 3'd0 :
+                            (cpu_wr_size == 3'd1) ? 3'd1 :
+                            (cpu_wr_size == 3'd2) ? 3'd2 : 3'd4;
     wire do_pop_cp   = cp_valid && cp_ready;
     wire do_pop_dma  = (dma_st == WDMA_PACK) && (count != 0);
     wire do_pop      = do_pop_cp || do_pop_dma;
 
-    // Dedicated reset-free LUTRAM write
+    // Map incoming big-endian 1/2/4-byte store into 4 byte lanes (b0..b3)
+    logic [7:0] in_b [0:3];
+    always_comb begin
+        case (cpu_wr_size)
+            3'd1: begin
+                in_b[0] = cpu_wr_data[7:0];
+                in_b[1] = 8'd0;
+                in_b[2] = 8'd0;
+                in_b[3] = 8'd0;
+            end
+            3'd2: begin
+                in_b[0] = cpu_wr_data[15:8];
+                in_b[1] = cpu_wr_data[7:0];
+                in_b[2] = 8'd0;
+                in_b[3] = 8'd0;
+            end
+            default: begin
+                in_b[0] = cpu_wr_data[31:24];
+                in_b[1] = cpu_wr_data[23:16];
+                in_b[2] = cpu_wr_data[15:8];
+                in_b[3] = cpu_wr_data[7:0];
+            end
+        endcase
+    end
+
+    // Per-bank write enable, row address, and data for 1-cycle unaligned 1/2/4B write
+    wire [1:0] rel0 = 2'd0 - wr_ptr[1:0];
+    wire [1:0] rel1 = 2'd1 - wr_ptr[1:0];
+    wire [1:0] rel2 = 2'd2 - wr_ptr[1:0];
+    wire [1:0] rel3 = 2'd3 - wr_ptr[1:0];
+
+    wire [ADDR_W-1:0] addr0 = wr_ptr + {{(ADDR_W-2){1'b0}}, rel0};
+    wire [ADDR_W-1:0] addr1 = wr_ptr + {{(ADDR_W-2){1'b0}}, rel1};
+    wire [ADDR_W-1:0] addr2 = wr_ptr + {{(ADDR_W-2){1'b0}}, rel2};
+    wire [ADDR_W-1:0] addr3 = wr_ptr + {{(ADDR_W-2){1'b0}}, rel3};
+
+    wire we0 = do_push && ({1'b0, rel0} < push_bytes);
+    wire we1 = do_push && ({1'b0, rel1} < push_bytes);
+    wire we2 = do_push && ({1'b0, rel2} < push_bytes);
+    wire we3 = do_push && ({1'b0, rel3} < push_bytes);
+
+    // Dedicated reset-free 4-bank LUTRAM write (1-cycle 32-bit accept!)
     always_ff @(posedge clk) begin
-        if (do_push)
-            mem[wr_ptr] <= stg_shift[31:24];
+        if (we0) mem0[addr0[ADDR_W-1:2]] <= in_b[rel0];
+        if (we1) mem1[addr1[ADDR_W-1:2]] <= in_b[rel1];
+        if (we2) mem2[addr2[ADDR_W-1:2]] <= in_b[rel2];
+        if (we3) mem3[addr3[ADDR_W-1:2]] <= in_b[rel3];
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -87,8 +139,6 @@ module gekko_wgp #(
             count          <= '0;
             burst_byte_cnt <= '0;
             burst32_pulse  <= 1'b0;
-            stg_shift      <= 32'd0;
-            stg_rem        <= 3'd0;
             dma_st         <= WDMA_IDLE;
             dma_req        <= 1'b0;
             dma_we         <= 1'b0;
@@ -106,40 +156,20 @@ module gekko_wgp #(
                 rd_ptr         <= '0;
                 count          <= '0;
                 burst_byte_cnt <= '0;
-                stg_rem        <= 3'd0;
             end else begin
                 if (wgp_flush)
                     burst_byte_cnt <= '0;
 
-                // Accept new 1/2/4-byte CPU write into staging shift register
-                if (cpu_wr_en && cpu_wr_ready) begin
-                    case (cpu_wr_size)
-                        3'd1: begin
-                            stg_shift <= {cpu_wr_data[7:0], 24'd0};
-                            stg_rem   <= 3'd1;
-                        end
-                        3'd2: begin
-                            stg_shift <= {cpu_wr_data[15:0], 16'd0};
-                            stg_rem   <= 3'd2;
-                        end
-                        default: begin
-                            stg_shift <= cpu_wr_data;
-                            stg_rem   <= 3'd4;
-                        end
-                    endcase
-                end else if (do_push) begin
-                    stg_shift <= {stg_shift[23:0], 8'd0};
-                    stg_rem   <= stg_rem - 3'd1;
-                end
-
                 if (do_push) begin
-                    wr_ptr <= wr_ptr + ADDR_W'(1);
+                    logic [5:0] next_bbc;
+                    wr_ptr <= wr_ptr + ADDR_W'(push_bytes);
                     if (!pi_fifo_en) begin
-                        if (burst_byte_cnt == 5'd31) begin
+                        next_bbc = {1'b0, burst_byte_cnt} + {3'd0, push_bytes};
+                        if (next_bbc >= 6'd32) begin
                             burst32_pulse  <= 1'b1;
-                            burst_byte_cnt <= 5'd0;
+                            burst_byte_cnt <= next_bbc[4:0];
                         end else begin
-                            burst_byte_cnt <= burst_byte_cnt + 5'd1;
+                            burst_byte_cnt <= next_bbc[4:0];
                         end
                     end
                 end
@@ -147,11 +177,7 @@ module gekko_wgp #(
                 if (do_pop)
                     rd_ptr <= rd_ptr + ADDR_W'(1);
 
-                case ({do_push, do_pop})
-                    2'b10: count <= count + (ADDR_W+1)'(1);
-                    2'b01: count <= count - (ADDR_W+1)'(1);
-                    default: ;
-                endcase
+                count <= count + (ADDR_W+1)'(push_bytes) - (do_pop ? (ADDR_W+1)'(1) : '0);
             end
 
             // 32-Byte Burst DMA to MEM1 at PI_FIFO_WP
@@ -169,12 +195,12 @@ module gekko_wgp #(
 
                 WDMA_PACK: begin
                     if (count != 0) begin
-                        word_buf <= {word_buf[23:0], mem[rd_ptr]};
+                        word_buf <= {word_buf[23:0], rd_byte};
                         if (pack_byte == 2'd3) begin
                             dma_req   <= 1'b1;
                             dma_we    <= 1'b1;
                             dma_addr  <= burst_base + {20'd0, burst_word, 2'b00};
-                            dma_wdata <= {word_buf[23:0], mem[rd_ptr]};
+                            dma_wdata <= {word_buf[23:0], rd_byte};
                             dma_st    <= WDMA_WAIT;
                         end else begin
                             pack_byte <= pack_byte + 2'd1;

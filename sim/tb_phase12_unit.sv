@@ -25,7 +25,7 @@ module tb_phase12_unit
     logic        tev_pv;
     logic [7:0]  tev_rr, tev_rg, tev_rb, tev_ra;
     logic [7:0]  tev_r1r, tev_r1g, tev_r1b, tev_r1a;
-    logic [7:0][15:0] tev_u, tev_v;
+    logic [7:0][23:0] tev_u, tev_v;
     logic [23:0] tev_pz;
     logic        cpu_req, cpu_we, cpu_rdy;
     logic [23:0] cpu_addr;
@@ -92,7 +92,7 @@ module tb_phase12_unit
         .map_width(map_w), .map_height(map_h),
         .vtx_in_valid(1'b0), .vtx_in_ready(xf_vin_r), .vtx_in('0),
         .vtx_out_valid(xf_vout_v), .vtx_out_ready(1'b1), .vtx_out(xf_vout),
-        .clip_req_valid(clip_req), .clip_v_in(clip_in), .clip_v_out(clip_out),
+        .clip_req_valid(clip_req), .clip_plane(3'd0), .clip_v_in(clip_in), .clip_v_out(clip_out),
         .clip_resp_valid(clip_resp), .clip_v_res(clip_res),
         .xf_busy(xf_busy), .xf_vp_loaded_out(xf_vp_ld)
     );

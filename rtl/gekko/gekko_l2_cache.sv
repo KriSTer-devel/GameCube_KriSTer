@@ -1,20 +1,20 @@
-// gekko_l2_cache.sv — 4 KB 1-Cycle BRAM L1 Data Cache + 1-Entry Posted Write Buffer +
-//                     256 KB 8-URAM288 L2 Cache for 100% PL IBM Gekko PPC750CXe!
+// gekko_l2_cache.sv — 16 KB 1-Cycle BRAM L1 Data Cache + 8-Entry Posted Write FIFO +
+//                     32-Byte Burst Refills + 256 KB 8-URAM288 L2 Cache for 100% PL IBM Gekko!
 // Resource footprint:
-//   - L1 Data Cache: 1 x RAMB36E2 (512 x 64-bit, 8-bit byte-write enables) + 512 x 13-bit LUTRAM tags
+//   - L1 Data Cache: 4 x RAMB36E2 (2048 x 64-bit, 8-bit byte-write enables) + 512 x 11-bit 32B-line LUTRAM tags
 //   - L2 Unified Cache: 8 x URAM288 (2 banks x 16,384 x 72-bit = 256 KB + embedded PA[24:18] tags)
-//   - Coherency: 1-cycle surgical L1 invalidation + 4-entry L2 snoop FIFO + 32B dcbi/dcbf/icbi clear!
+//   - Coherency: Tag-checked 1-cycle L1 snoop + 4-entry L2 snoop FIFO + 32B dcbi/dcbf/icbi clear!
 `timescale 1ns / 1ps
 
 module l1_data_bram (
     input  logic        clk,
     input  logic        en,
     input  logic [7:0]  we,
-    input  logic [8:0]  addr,
+    input  logic [10:0] addr,
     input  logic [63:0] wdata,
     output logic [63:0] rdata
 );
-    (* ram_style = "block" *) logic [63:0] mem [0:511];
+    (* ram_style = "block" *) logic [63:0] mem [0:2047];
     integer b;
     always_ff @(posedge clk) begin
         if (en) begin
@@ -81,23 +81,27 @@ module gekko_l2_cache (
     input  logic [24:0] di_inval_len,
     output logic        di_inval_done,
 
-    // Downstream Flipper MI CPU Port (plus 64-bit cache fill data)
+    // Downstream Flipper MI CPU Port (32B Burst Cache Fill + Pipelined Writes)
     output logic        mi_req,
     output logic        mi_we,
+    output logic        mi_burst,
     output logic [2:0]  mi_size,
     output logic [24:0] mi_addr,
     output logic [31:0] mi_wdata,
     input  logic        mi_ready,
     input  logic [31:0] mi_rdata,
-    input  logic [63:0] mi_rdata64
+    input  logic [63:0] mi_rdata64,
+    input  logic        mi_burst_valid,
+    input  logic [1:0]  mi_burst_idx,
+    input  logic        mi_wr_outstanding
 );
 
     // =========================================================================
-    // 1. 4 KB 1-Cycle Direct-Mapped L1 Data Cache (1 x RAMB36E2 + 512x13 LUTRAM)
+    // 1. 16 KB 1-Cycle Direct-Mapped L1 Data Cache (4 x RAMB36E2 + 512x11 32B-line LUTRAM tags)
     // =========================================================================
     logic        l1_en;
     logic [7:0]  l1_we;
-    logic [8:0]  l1_addr;
+    logic [10:0] l1_addr;
     logic [63:0] l1_wdata;
     logic [63:0] l1_rdata;
 
@@ -105,20 +109,22 @@ module gekko_l2_cache (
         .clk(clk), .en(l1_en), .we(l1_we), .addr(l1_addr), .wdata(l1_wdata), .rdata(l1_rdata)
     );
 
-    (* ram_style = "distributed" *) logic [12:0] l1_tag [0:511];
-    logic [511:0] l1_valid;
+    (* ram_style = "distributed" *) logic [10:0] l1_tag [0:511];
+    logic [2047:0] l1_valid;
     wire l1_tag_we_l2 = (st == L2_RD_CHK) && !req_snoop_hit_r && u_rdata[71] && (u_rdata[70:64] == req_addr_r[24:18]) &&
-                        !(snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) &&
-                        !(cpu_inval_en   && (cpu_inval_addr[17:5]   == req_addr_r[17:5]));
-    wire l1_tag_we_mi = (st == L2_MI_WAIT) && mi_ready && req_fill_r &&
-                        !(snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) &&
-                        !(cpu_inval_en   && (cpu_inval_addr[17:5]   == req_addr_r[17:5]));
+                        !(snoop_inval_en && (snoop_inval_addr[24:3] == req_addr_r[24:3])) &&
+                        !(cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]));
+    wire l1_tag_we_mi = (st == L2_MI_WAIT) && mi_burst_valid && req_fill_r &&
+                        !(snoop_inval_en && (snoop_inval_addr[24:5] == req_addr_r[24:5])) &&
+                        !(cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]));
     always_ff @(posedge clk) begin
-        if (l1_tag_we_l2 || l1_tag_we_mi) l1_tag[req_addr_r[11:3]] <= req_addr_r[24:12];
+        if (l1_tag_we_l2 || l1_tag_we_mi) l1_tag[req_addr_r[13:5]] <= req_addr_r[24:14];
     end
 
-    wire [8:0]  cpu_l1_idx = cpu_addr[11:3];
-    wire        l1_hit_now = l1_valid[cpu_l1_idx] && (l1_tag[cpu_l1_idx] == cpu_addr[24:12]);
+    wire [10:0] cpu_l1_idx       = cpu_addr[13:3];
+    wire        l1_hit_now       = l1_valid[cpu_l1_idx] && (l1_tag[cpu_addr[13:5]] == cpu_addr[24:14]);
+    wire        snoop_l1_tag_hit = snoop_inval_en && (l1_tag[snoop_inval_addr[13:5]] == snoop_inval_addr[24:14]);
+    wire        snoop_hits_cpu   = snoop_inval_en && (snoop_inval_addr[24:3] == cpu_addr[24:3]);
 
     // Pack right-aligned BE store data into 64-bit byte-invariant line + byte-enables
     function automatic logic [71:0] pack_be_we(
@@ -221,8 +227,18 @@ module gekko_l2_cache (
     logic        req_spans_r;
     logic        req_fill_r;
     logic        req_snoop_hit_r;
-    logic        wr_posted;
-    assign wr_posted_busy = wr_posted;
+    // 8-Entry Posted Write FIFO (eliminates 14-18 cyc back-to-back store stalls!)
+    logic [24:0] pw_addr  [0:7];
+    logic [31:0] pw_wdata [0:7];
+    logic [2:0]  pw_size  [0:7];
+    logic [2:0]  pw_wptr, pw_rptr;
+    logic [3:0]  pw_cnt;
+    logic        pw_mi_active;
+
+    wire         pw_empty = (pw_cnt == 4'd0);
+    wire         pw_full  = (pw_cnt == 4'd8);
+    wire         pw_all_drained = pw_empty && !pw_mi_active;
+    assign       wr_posted_busy = !pw_empty || pw_mi_active || mi_wr_outstanding;
 
     // Pending 32-byte CPU cache invalidation (dcbi / dcbf / icbi)
     logic        pend_inval32;
@@ -252,16 +268,16 @@ module gekko_l2_cache (
     always_comb begin
         l1_en    = 1'b0;
         l1_we    = 8'd0;
-        l1_addr  = 9'd0;
+        l1_addr  = 11'd0;
         l1_wdata = 64'd0;
         pw_tmp   = 72'd0;
-        if (st == L2_IDLE && !cpu_inval_en && !pend_inval32 && snoop_empty && !snoop_inval_en && cpu_req && !cpu_ready) begin
+        if (st == L2_IDLE && !cpu_inval_en && !pend_inval32 && !di_inv_pend && !snoop_hits_cpu && cpu_req && !cpu_ready) begin
             if (!cpu_we && cpu_cached && !spans_line && l1_hit_now) begin
-                // 1-cycle L1 read hit (probe BRAM on this clock edge!)
+                // 1-cycle L1 read hit (NOT blocked by unrelated snoops or posted writes!)
                 l1_en   = 1'b1;
                 l1_we   = 8'd0;
                 l1_addr = cpu_l1_idx;
-            end else if (cpu_we && cpu_cached && !spans_line && !wr_posted && l1_hit_now) begin
+            end else if (cpu_we && cpu_cached && !spans_line && !pw_full && snoop_empty && l1_hit_now) begin
                 // 1-cycle L1 write-through in-place byte-enable update!
                 pw_tmp   = pack_be_we(cpu_addr[2:0], cpu_size, cpu_wdata);
                 l1_en    = 1'b1;
@@ -270,20 +286,20 @@ module gekko_l2_cache (
                 l1_wdata = pw_tmp[63:0];
             end
         end else if (st == L2_RD_CHK && !req_snoop_hit_r && u_rdata[71] && (u_rdata[70:64] == req_addr_r[24:18]) &&
-                     !(snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) &&
-                     !(cpu_inval_en   && (cpu_inval_addr[17:5]   == req_addr_r[17:5]))) begin
+                     !(snoop_inval_en && (snoop_inval_addr[24:3] == req_addr_r[24:3])) &&
+                     !(cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]))) begin
             // L2 hit -> refill L1!
             l1_en    = 1'b1;
             l1_we    = 8'hFF;
-            l1_addr  = req_addr_r[11:3];
+            l1_addr  = req_addr_r[13:3];
             l1_wdata = u_rdata[63:0];
-        end else if (st == L2_MI_WAIT && mi_ready && req_fill_r &&
-                     !(snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) &&
-                     !(cpu_inval_en   && (cpu_inval_addr[17:5]   == req_addr_r[17:5]))) begin
-            // MI read refill -> populate L1 + L2!
+        end else if (st == L2_MI_WAIT && mi_burst_valid && req_fill_r &&
+                     !(snoop_inval_en && (snoop_inval_addr[24:5] == req_addr_r[24:5])) &&
+                     !(cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]))) begin
+            // 32B MI burst beat -> populate all 4 x 64-bit slots of L1!
             l1_en    = 1'b1;
             l1_we    = 8'hFF;
-            l1_addr  = req_addr_r[11:3];
+            l1_addr  = {req_addr_r[13:5], mi_burst_idx};
             l1_wdata = mi_rdata64;
         end
     end
@@ -291,13 +307,14 @@ module gekko_l2_cache (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st                <= L2_IDLE;
-            l1_valid          <= 512'd0;
+            l1_valid          <= 2048'd0;
             u_en              <= 1'b0;
             u_we              <= 9'd0;
             u_idx             <= 15'd0;
             u_wdata           <= 72'd0;
             mi_req            <= 1'b0;
             mi_we             <= 1'b0;
+            mi_burst          <= 1'b0;
             mi_size           <= 3'd4;
             mi_addr           <= 25'd0;
             mi_wdata          <= 32'd0;
@@ -309,7 +326,15 @@ module gekko_l2_cache (
             req_spans_r       <= 1'b0;
             req_fill_r        <= 1'b0;
             req_snoop_hit_r   <= 1'b0;
-            wr_posted         <= 1'b0;
+            pw_wptr           <= 3'd0;
+            pw_rptr           <= 3'd0;
+            pw_cnt            <= 4'd0;
+            pw_mi_active      <= 1'b0;
+            for (si = 0; si < 8; si = si + 1) begin
+                pw_addr[si]  <= 25'd0;
+                pw_wdata[si] <= 32'd0;
+                pw_size[si]  <= 3'd4;
+            end
             pend_inval32      <= 1'b0;
             pend_inval32_base <= 13'd0;
             inval32_sub       <= 2'd0;
@@ -322,21 +347,49 @@ module gekko_l2_cache (
             snoop_cnt         <= 3'd0;
             for (si = 0; si < 4; si = si + 1) snoop_fifo[si] <= 15'd0;
         end else begin
+            logic pw_push, pw_pop;
+            pw_push       = 1'b0;
+            pw_pop        = 1'b0;
             cpu_ready     <= 1'b0;
             di_inval_done <= 1'b0;
             u_en          <= 1'b0;
             u_we          <= 9'd0;
 
-            // Complete background 1-entry posted write cleanly!
-            if (wr_posted && mi_ready) begin
-                mi_req    <= 1'b0;
-                wr_posted <= 1'b0;
+            // Background 8-entry Posted Write FIFO -> Pipelined HP0 MI Drain!
+            if (pw_mi_active) begin
+                if (mi_ready) begin
+                    if (!pw_empty) begin
+                        // Back-to-back pipelined store handoff!
+                        mi_req       <= 1'b1;
+                        mi_we        <= 1'b1;
+                        mi_burst     <= 1'b0;
+                        mi_addr      <= pw_addr[pw_rptr];
+                        mi_size      <= pw_size[pw_rptr];
+                        mi_wdata     <= pw_wdata[pw_rptr];
+                        pw_rptr      <= pw_rptr + 3'd1;
+                        pw_pop        = 1'b1;
+                        pw_mi_active <= 1'b1;
+                    end else begin
+                        mi_req       <= 1'b0;
+                        pw_mi_active <= 1'b0;
+                    end
+                end
+            end else if (!pw_empty && (st != L2_MI_WAIT)) begin
+                mi_req       <= 1'b1;
+                mi_we        <= 1'b1;
+                mi_burst     <= 1'b0;
+                mi_addr      <= pw_addr[pw_rptr];
+                mi_size      <= pw_size[pw_rptr];
+                mi_wdata     <= pw_wdata[pw_rptr];
+                pw_rptr      <= pw_rptr + 3'd1;
+                pw_pop        = 1'b1;
+                pw_mi_active <= 1'b1;
             end
 
-            // Instant 1-cycle L1 invalidation on Host DI DMA, MI DMA snoop, or 32B CPU cache op!
+            // Tag-checked 1-cycle L1 invalidation (zero tag-blind evictions!)
             if (di_inval_req) begin
                 logic [24:0] di_slots_w;
-                l1_valid <= 512'd0;
+                l1_valid <= 2048'd0;
                 if (st == L2_MI_WAIT) req_fill_r <= 1'b0;
                 if (st == L2_L1_RD || st == L2_RD_W1 || st == L2_RD_W2 || st == L2_RD_CHK)
                     req_snoop_hit_r <= 1'b1;
@@ -346,11 +399,11 @@ module gekko_l2_cache (
                                (di_slots_w >= 25'd32768) ? 16'd32768 : di_slots_w[15:0];
                 di_inv_pend <= 1'b1;
             end else begin
-                if (snoop_inval_en) begin
-                    l1_valid[snoop_inval_addr[11:3]] <= 1'b0;
+                if (snoop_l1_tag_hit) begin
+                    l1_valid[snoop_inval_addr[13:3]] <= 1'b0;
                 end
                 if (cpu_inval_en) begin
-                    l1_valid[{cpu_inval_addr[11:5], 2'd0} +: 4] <= 4'b0000;
+                    l1_valid[{cpu_inval_addr[13:5], 2'd0} +: 4] <= 4'b0000;
                 end
             end
 
@@ -369,29 +422,35 @@ module gekko_l2_cache (
             endcase
 
             // Cancel in-flight fill / hit if snoop or cpu_inval collides with active read!
-            if (snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) begin
-                if (st == L2_MI_WAIT)
+            if (snoop_inval_en) begin
+                if (st == L2_MI_WAIT && (snoop_inval_addr[24:5] == req_addr_r[24:5])) begin
                     req_fill_r <= 1'b0;
-                if (st == L2_L1_RD || st == L2_RD_W1 || st == L2_RD_W2 || st == L2_RD_CHK)
+                    l1_valid[{req_addr_r[13:5], 2'd0} +: 4] <= 4'b0000;
+                end
+                if ((st == L2_L1_RD || st == L2_RD_W1 || st == L2_RD_W2 || st == L2_RD_CHK) &&
+                    (snoop_inval_addr[24:3] == req_addr_r[24:3]))
                     req_snoop_hit_r <= 1'b1;
             end
-            if (cpu_inval_en && (cpu_inval_addr[17:5] == req_addr_r[17:5])) begin
-                if (st == L2_MI_WAIT)
+            if (cpu_inval_en && (cpu_inval_addr[24:5] == req_addr_r[24:5])) begin
+                if (st == L2_MI_WAIT) begin
                     req_fill_r <= 1'b0;
+                    l1_valid[{req_addr_r[13:5], 2'd0} +: 4] <= 4'b0000;
+                end
                 if (st == L2_L1_RD || st == L2_RD_W1 || st == L2_RD_W2 || st == L2_RD_CHK)
                     req_snoop_hit_r <= 1'b1;
             end
 
-            // Latch CPU 32-byte invalidation if busy
-            if (cpu_inval_en && (st != L2_IDLE)) begin
+            // Latch CPU 32-byte invalidation if busy or draining posted writes
+            if (cpu_inval_en && ((st != L2_IDLE) || !pw_all_drained)) begin
                 pend_inval32      <= 1'b1;
                 pend_inval32_base <= cpu_inval_addr[17:5];
             end
 
             case (st)
                 L2_IDLE: begin
-                    // STRICT PRIORITY: 32B dcbi/dcbf/icbi > 8B MI DMA snoop > CPU request!
-                    if (cpu_inval_en) begin
+                    // STRICT PRIORITY: 32B dcbi/dcbf/icbi (after PW drain) > DI inval > L2 snoop > CPU request!
+                    // Note: L1 D$ read hits can proceed even while L2 snoop_fifo is draining!
+                    if (cpu_inval_en && pw_all_drained) begin
                         u_en              <= 1'b1;
                         u_we              <= 9'b1_0000_0000;
                         u_idx             <= {cpu_inval_addr[17:5], 2'd0};
@@ -400,7 +459,7 @@ module gekko_l2_cache (
                         pend_inval32_base <= cpu_inval_addr[17:5];
                         inval32_sub       <= 2'd1;
                         st                <= L2_INVAL_32B;
-                    end else if (pend_inval32) begin
+                    end else if (pend_inval32 && pw_all_drained) begin
                         u_en         <= 1'b1;
                         u_we         <= 9'b1_0000_0000;
                         u_idx        <= {pend_inval32_base, 2'd0};
@@ -422,64 +481,75 @@ module gekko_l2_cache (
                             di_inv_rem <= di_inv_rem - 16'd1;
                             st         <= L2_DI_INVAL;
                         end
-                    end else if (!snoop_empty) begin
-                        u_en    <= 1'b1;
-                        u_we    <= 9'b1_0000_0000;
-                        u_idx   <= snoop_fifo[snoop_rptr];
-                        u_wdata <= 72'd0;
-                    end else if (cpu_req && !cpu_ready && !snoop_inval_en) begin
-                        if (!cpu_we && cpu_cached && !spans_line && l1_hit_now) begin
-                            // FAST PATH 1: 1-cycle L1 Data Cache Read Hit (even while wr_posted!)
-                            req_addr_r      <= cpu_addr;
-                            req_size_r      <= cpu_size;
-                            req_we_r        <= 1'b0;
-                            req_spans_r     <= 1'b0;
-                            req_snoop_hit_r <= 1'b0;
-                            st              <= L2_L1_RD;
-                        end else if (cpu_we && cpu_cached && !spans_line) begin
-                            // FAST PATH 2: 1-cycle Posted Cached Write (wait only if prior posted write still active!)
-                            if (!wr_posted) begin
-                                u_en      <= 1'b1;
-                                u_we      <= 9'b1_0000_0000;
-                                u_idx     <= cpu_addr[17:3];
-                                u_wdata   <= 72'd0;
-                                mi_req    <= 1'b1;
-                                mi_we     <= 1'b1;
-                                mi_size   <= cpu_size;
-                                mi_addr   <= cpu_addr;
-                                mi_wdata  <= cpu_wdata;
-                                wr_posted <= 1'b1;
-                                cpu_ready <= 1'b1; // Retire CPU store in 1 cycle!
-                            end
-                        end else if (!wr_posted) begin
-                            // Wait for posted write drain before any L1-miss read, uncached, or cross-line op!
-                            req_addr_r      <= cpu_addr;
-                            req_size_r      <= cpu_size;
-                            req_we_r        <= cpu_we;
-                            req_spans_r     <= spans_line;
-                            req_snoop_hit_r <= 1'b0;
-                            if (cpu_we || !cpu_cached || spans_line) begin
-                                if (cpu_we) begin
-                                    l1_valid[cpu_l1_idx] <= 1'b0;
-                                    if (spans_line) l1_valid[cpu_l1_idx + 9'd1] <= 1'b0;
-                                    u_en    <= 1'b1;
-                                    u_we    <= 9'b1_0000_0000;
-                                    u_idx   <= cpu_addr[17:3];
-                                    u_wdata <= 72'd0;
+                    end else begin
+                        // Drain 1 L2 snoop entry per cycle when available
+                        if (!snoop_empty) begin
+                            u_en    <= 1'b1;
+                            u_we    <= 9'b1_0000_0000;
+                            u_idx   <= snoop_fifo[snoop_rptr];
+                            u_wdata <= 72'd0;
+                        end
+
+                        if (cpu_req && !cpu_ready && !snoop_hits_cpu) begin
+                            if (!cpu_we && cpu_cached && !spans_line && l1_hit_now) begin
+                                // FAST PATH 1: 1-cycle L1 D$ Read Hit (runs even while pw_fifo/snoop_fifo active!)
+                                req_addr_r      <= cpu_addr;
+                                req_size_r      <= cpu_size;
+                                req_we_r        <= 1'b0;
+                                req_spans_r     <= 1'b0;
+                                req_snoop_hit_r <= 1'b0;
+                                st              <= L2_L1_RD;
+                            end else if (cpu_we && cpu_cached && !spans_line && snoop_empty) begin
+                                // FAST PATH 2: 1-cycle 8-Entry Posted Write FIFO Push!
+                                if (!pw_full) begin
+                                    u_en               <= 1'b1;
+                                    u_we               <= 9'b1_0000_0000;
+                                    u_idx              <= cpu_addr[17:3];
+                                    u_wdata            <= 72'd0;
+                                    pw_addr[pw_wptr]   <= cpu_addr;
+                                    pw_wdata[pw_wptr]  <= cpu_wdata;
+                                    pw_size[pw_wptr]   <= cpu_size;
+                                    pw_wptr            <= pw_wptr + 3'd1;
+                                    pw_push             = 1'b1;
+                                    cpu_ready          <= 1'b1; // Retire CPU store in 1 cycle!
                                 end
-                                req_fill_r <= 1'b0;
-                                mi_req     <= 1'b1;
-                                mi_we      <= cpu_we;
-                                mi_size    <= cpu_size;
-                                mi_addr    <= cpu_addr;
-                                mi_wdata   <= cpu_wdata;
-                                st         <= L2_MI_WAIT;
-                            end else begin
-                                // Cached L1 miss: probe 8-URAM288 L2 tag+data!
-                                u_en  <= 1'b1;
-                                u_we  <= 9'd0;
-                                u_idx <= cpu_addr[17:3];
-                                st    <= L2_RD_W1;
+                            end else if (pw_all_drained && snoop_empty) begin
+                                // Strict ordering: drain posted write FIFO before L1-miss read, uncached, or cross-line op!
+                                req_addr_r      <= cpu_addr;
+                                req_size_r      <= cpu_size;
+                                req_we_r        <= cpu_we;
+                                req_spans_r     <= spans_line;
+                                req_snoop_hit_r <= 1'b0;
+                                if (cpu_we || !cpu_cached || spans_line) begin
+                                    if (cpu_we) begin
+                                        if (l1_tag[cpu_addr[13:5]] == cpu_addr[24:14])
+                                            l1_valid[cpu_l1_idx] <= 1'b0;
+                                        if (spans_line) begin
+                                            logic [24:0] nxt_pa;
+                                            nxt_pa = cpu_addr + 25'd8;
+                                            if (l1_tag[nxt_pa[13:5]] == nxt_pa[24:14])
+                                                l1_valid[nxt_pa[13:3]] <= 1'b0;
+                                        end
+                                        u_en    <= 1'b1;
+                                        u_we    <= 9'b1_0000_0000;
+                                        u_idx   <= cpu_addr[17:3];
+                                        u_wdata <= 72'd0;
+                                    end
+                                    req_fill_r <= 1'b0;
+                                    mi_req     <= 1'b1;
+                                    mi_we      <= cpu_we;
+                                    mi_burst   <= 1'b0;
+                                    mi_size    <= cpu_size;
+                                    mi_addr    <= cpu_addr;
+                                    mi_wdata   <= cpu_wdata;
+                                    st         <= L2_MI_WAIT;
+                                end else begin
+                                    // Cached L1 miss: probe 8-URAM288 L2 tag+data!
+                                    u_en  <= 1'b1;
+                                    u_we  <= 9'd0;
+                                    u_idx <= cpu_addr[17:3];
+                                    st    <= L2_RD_W1;
+                                end
                             end
                         end
                     end
@@ -487,8 +557,8 @@ module gekko_l2_cache (
 
                 L2_L1_RD: begin
                     l1_snoop_hit_cur = req_snoop_hit_r ||
-                                       (snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) ||
-                                       (cpu_inval_en   && (cpu_inval_addr[17:5]   == req_addr_r[17:5]));
+                                       (snoop_inval_en && (snoop_inval_addr[24:3] == req_addr_r[24:3])) ||
+                                       (cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]));
                     if (!l1_snoop_hit_cur) begin
                         cpu_rdata <= unpack_be(req_addr_r[2:0], req_size_r, l1_rdata);
                         cpu_ready <= 1'b1;
@@ -530,9 +600,12 @@ module gekko_l2_cache (
 
                 L2_RD_CHK: begin
                     if (!req_snoop_hit_r && u_rdata[71] && (u_rdata[70:64] == req_addr_r[24:18]) &&
-                        !(snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3])) &&
-                        !(cpu_inval_en   && (cpu_inval_addr[17:5]   == req_addr_r[17:5]))) begin
-                        l1_valid[req_addr_r[11:3]] <= 1'b1;
+                        !(snoop_inval_en && (snoop_inval_addr[24:3] == req_addr_r[24:3])) &&
+                        !(cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]))) begin
+                        if (l1_tag[req_addr_r[13:5]] == req_addr_r[24:14])
+                            l1_valid[req_addr_r[13:3]] <= 1'b1;
+                        else
+                            l1_valid[{req_addr_r[13:5], 2'd0} +: 4] <= (4'd1 << req_addr_r[4:3]);
                         cpu_rdata <= unpack_be(req_addr_r[2:0], req_size_r, u_rdata[63:0]);
                         cpu_ready <= 1'b1;
                         st        <= L2_IDLE;
@@ -540,6 +613,7 @@ module gekko_l2_cache (
                         req_fill_r <= 1'b1;
                         mi_req     <= 1'b1;
                         mi_we      <= 1'b0;
+                        mi_burst   <= 1'b1; // 32-byte ARLEN=3 cache-line burst fill!
                         mi_size    <= req_size_r;
                         mi_addr    <= req_addr_r;
                         st         <= L2_MI_WAIT;
@@ -547,18 +621,25 @@ module gekko_l2_cache (
                 end
 
                 L2_MI_WAIT: begin
+                    // Stream all 4 x 64-bit beats of the 32B burst into L2 URAM + 16 KB L1 D$!
+                    if (mi_burst_valid && req_fill_r &&
+                        !(snoop_inval_en && (snoop_inval_addr[24:5] == req_addr_r[24:5])) &&
+                        !(cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]))) begin
+                        u_en    <= 1'b1;
+                        u_we    <= 9'b1_1111_1111;
+                        u_idx   <= {req_addr_r[17:5], mi_burst_idx};
+                        u_wdata <= {1'b1, req_addr_r[24:18], mi_rdata64};
+                        if (mi_burst_idx == 2'd0)
+                            l1_valid[{req_addr_r[13:5], 2'd0} +: 4] <= 4'b0001;
+                        else
+                            l1_valid[{req_addr_r[13:5], mi_burst_idx}] <= 1'b1;
+                    end
                     if (mi_ready) begin
                         mi_req    <= 1'b0;
+                        mi_burst  <= 1'b0;
                         cpu_rdata <= mi_rdata;
                         cpu_ready <= 1'b1;
-                        if (req_fill_r && !(snoop_inval_en && (snoop_inval_addr[17:3] == req_addr_r[17:3]))
-                                       && !(cpu_inval_en && (cpu_inval_addr[17:5] == req_addr_r[17:5]))) begin
-                            u_en    <= 1'b1;
-                            u_we    <= 9'b1_1111_1111;
-                            u_idx   <= req_addr_r[17:3];
-                            u_wdata <= {1'b1, req_addr_r[24:18], mi_rdata64};
-                            l1_valid[req_addr_r[11:3]] <= 1'b1;
-                        end else if (req_we_r && req_spans_r) begin
+                        if (req_we_r && req_spans_r) begin
                             u_en    <= 1'b1;
                             u_we    <= 9'b1_0000_0000;
                             u_idx   <= req_addr_r[17:3] + 15'd1;
@@ -569,6 +650,12 @@ module gekko_l2_cache (
                 end
 
                 default: st <= L2_IDLE;
+            endcase
+
+            case ({pw_push, pw_pop})
+                2'b10:   pw_cnt <= pw_cnt + 4'd1;
+                2'b01:   pw_cnt <= pw_cnt - 4'd1;
+                default: ;
             endcase
         end
     end

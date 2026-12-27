@@ -392,6 +392,7 @@ module flipper_dsp (
                     ai_dma_blocks_rem <= ai_dma_ctrl[14:0];
                     aid_word_in_blk   <= 3'd0;
                     aid_need_sample   <= 1'b0;
+                    csr_aidint        <= 1'b1; // Dolphin DSP.cpp: latch & fire AIDINT immediately on 0->1 enable!
                 end else begin
                     if (ai_sample_tick) aid_need_sample <= 1'b1;
                     if (aid_need_sample && !aid_dma_req) begin
@@ -453,7 +454,10 @@ module flipper_dsp (
                         end
                         if (mmio_wdata[1]) csr_piint <= 1'b1; // Set by CPU, cleared by DSP ack or reset
                         csr_halt      <= mmio_wdata[2];
-                        if (mmio_wdata[3] && !(aid_active && aid_dma_req && aid_dma_ready && aid_word_in_blk == 3'd7 && ai_dma_blocks_rem <= 15'd1)) csr_aidint <= 1'b0; // W1C
+                        if (mmio_wdata[3] &&
+                            !(!aid_active && ai_dma_ctrl[15] && (ai_dma_ctrl[14:0] != 15'd0)) &&
+                            !(aid_active && aid_dma_req && aid_dma_ready && aid_word_in_blk == 3'd7 && ai_dma_blocks_rem <= 15'd1))
+                            csr_aidint <= 1'b0; // W1C
                         csr_aidintmsk <= mmio_wdata[4];
                         if (mmio_wdata[5] && !(ar_st == AR_WRITE && ar_dma_ready && ar_bytes_rem <= 25'd4) && !(ar_st == AR_IDLE && ar_start_trigger && ar_cnt[24:0] == 25'd0)) csr_arint  <= 1'b0; // W1C
                         csr_arintmsk  <= mmio_wdata[6];

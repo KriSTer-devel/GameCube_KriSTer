@@ -77,8 +77,8 @@ module flipper_gx_efb
     output logic        tev_pix_valid,
     output logic [7:0]  tev_ras_r,  tev_ras_g,  tev_ras_b,  tev_ras_a,
     output logic [7:0]  tev_ras1_r, tev_ras1_g, tev_ras1_b, tev_ras1_a,
-    output logic [7:0][15:0] tev_u_texel,
-    output logic [7:0][15:0] tev_v_texel,
+    output logic [7:0][23:0] tev_u_texel,
+    output logic [7:0][23:0] tev_v_texel,
     output logic [23:0] tev_pix_z,
     input  logic        tev_out_valid,
     input  logic        tev_out_alpha_pass,
@@ -561,7 +561,7 @@ module flipper_gx_efb
     logic               tri_is_persp;
     logic [7:0]         vr0, vg0, vb0, va0, vr1, vg1, vb1, va1, vr2, vg2, vb2, va2;
     logic [7:0]         vr0_1, vg0_1, vb0_1, va0_1, vr1_1, vg1_1, vb1_1, va1_1, vr2_1, vg2_1, vb2_1, va2_1;
-    logic [7:0][15:0]   vu0, vv0, vu1, vv1, vu2, vv2;
+    logic [7:0][23:0]   vu0, vv0, vu1, vv1, vu2, vv2;
 
     logic signed [31:0] area2;
     logic [9:0]         min_x, max_x, min_y, max_y, px, py;
@@ -584,7 +584,7 @@ module flipper_gx_efb
 
     logic [7:0]         ras0_r_reg, ras0_g_reg, ras0_b_reg, ras0_a_reg;
     logic [7:0]         ras1_r_reg, ras1_g_reg, ras1_b_reg, ras1_a_reg;
-    logic [7:0][15:0]   pix_u_q4, pix_v_q4;
+    logic [7:0][23:0]   pix_u_q4, pix_v_q4;
     logic [23:0]        pix_z_new, pix_z_final;
     logic [23:0]        dst_rgb_lat, dst_z_lat;
     logic [7:0]         dst_a_lat;
@@ -624,9 +624,6 @@ module flipper_gx_efb
     logic [24:0]        rc0, rc1, rc2, gc0, gc1, gc2, bc0, bc1, bc2, ac0, ac1, ac2;
     logic [24:0]        r1c0, r1c1, r1c2, g1c0, g1c1, g1c2, b1c0, b1c1, b1c2, a1c0, a1c1, a1c2;
     logic [40:0]        zc0, zc1, zc2;
-    logic signed [17:0] p0_s18, p1_s18, p2_s18;
-    (* use_dsp = "yes" *) logic signed [33:0] up0, up1, up2, vp0, vp1, vp2;
-    logic signed [33:0] u_sum, v_sum;
     logic [7:0]         max_e, sh0, sh1, sh2;
     logic [15:0]        q0_t, q1_t, q2_t;
     (* use_dsp = "yes" *) logic [32:0] w0_m, w1_m, w2_m;
@@ -675,7 +672,7 @@ module flipper_gx_efb
             w0_q_r<=0; w1_q_r<=0; r0_r<=0; qr_r<=0; lz_r<=0; tc_i<=0;
             ras0_r_reg<=0; ras0_g_reg<=0; ras0_b_reg<=0; ras0_a_reg<=8'hFF;
             ras1_r_reg<=0; ras1_g_reg<=0; ras1_b_reg<=0; ras1_a_reg<=8'hFF;
-            pix_u_q4<='0; pix_v_q4<='0; pix_z_new<=0; pix_z_final<=0;
+            pix_z_new<=0; pix_z_final<=0;
             dst_rgb_lat<=0; dst_z_lat<=24'hFF_FFFF; dst_a_lat<=8'hFF; pix_rd_sr<=3'd0;
             tev_r_lat<=0; tev_g_lat<=0; tev_b_lat<=0; tev_a_lat<=8'hFF;
             c_x0<=0; c_y0<=0; c_w<=640; c_h<=480; c_cx<=0; c_cy<=0;
@@ -812,13 +809,15 @@ module flipper_gx_efb
                     vq0 <= q0_t; vq1 <= q1_t; vq2 <= q2_t;
                     tri_is_persp <= (q0_t != q1_t) || (q0_t != q2_t);
 
-                    // GameCube GX screen space (+X right, +Y down, vp_ht < 0):
-                    //   a2_tmp > 0 => CW (Front-facing) -> cull on GX_CULL_FRONT (2'd1)
-                    //   a2_tmp < 0 => CCW (Back-facing) -> cull on GX_CULL_BACK  (2'd2)
+                    // Authentic Flipper BP_GENMODE[15:14] hardware encoding (Dolphin SDK cm2hw[] = {0, 2, 1, 3}):
+                    //   2'd0 = CULL_NONE
+                    //   2'd1 = HW CULL_BACK  (GXSetCullMode(GX_CULL_BACK))  -> cull CCW back-facing  (a2_tmp < 0)
+                    //   2'd2 = HW CULL_FRONT (GXSetCullMode(GX_CULL_FRONT)) -> cull CW  front-facing (a2_tmp > 0)
+                    //   2'd3 = CULL_ALL
                     if (a2_tmp == 32'sd0 ||
                         (bp_cull_mode == 2'd3) ||
-                        (bp_cull_mode == 2'd1 && a2_tmp > 32'sd0) ||
-                        (bp_cull_mode == 2'd2 && a2_tmp < 32'sd0)) begin
+                        (bp_cull_mode == 2'd1 && a2_tmp < 32'sd0) ||
+                        (bp_cull_mode == 2'd2 && a2_tmp > 32'sd0)) begin
                         st <= ST_IDLE;
                     end else begin
                         bx0 = vx0; if (vx1 < bx0) bx0 = vx1; if (vx2 < bx0) bx0 = vx2;
@@ -1024,16 +1023,7 @@ module flipper_gx_efb
                     ras1_a_reg <= 8'((a1c0 + a1c1 + a1c2) >> 16);
                     pix_z_new  <= 24'((zc0 + zc1 + zc2) >> 16);
 
-                    // Shared DSP48E2 Q12.4 texcoord 0 interpolation
-                    p0_s18 = $signed({1'b0, p0_q16});
-                    p1_s18 = $signed({1'b0, p1_q16});
-                    p2_s18 = $signed({1'b0, p2_q16});
-                    up0 = p0_s18 * $signed(vu0[0]); up1 = p1_s18 * $signed(vu1[0]); up2 = p2_s18 * $signed(vu2[0]);
-                    vp0 = p0_s18 * $signed(vv0[0]); vp1 = p1_s18 * $signed(vv1[0]); vp2 = p2_s18 * $signed(vv2[0]);
-                    u_sum = up0 + up1 + up2;
-                    v_sum = vp0 + vp1 + vp2;
-                    pix_u_q4[0] <= u_sum[31:16];
-                    pix_v_q4[0] <= v_sum[31:16];
+                    // Shared DSP48E2 Q20.4 texcoord 0 interpolation runs in sync-only always_ff below
                     if (active_tc_cnt > 4'd1) begin
                         tc_i <= 3'd1;
                         st   <= ST_TRI_TC_LOOP;
@@ -1042,17 +1032,8 @@ module flipper_gx_efb
                     end
                 end
 
-                // Interpolate remaining active texcoords (1..active_tc_cnt-1) with shared DSP48E2
+                // Interpolate remaining active texcoords (1..active_tc_cnt-1) with shared DSP48E2 (sync-only block below)
                 ST_TRI_TC_LOOP: begin
-                    p0_s18 = $signed({1'b0, p0_q16});
-                    p1_s18 = $signed({1'b0, p1_q16});
-                    p2_s18 = $signed({1'b0, p2_q16});
-                    up0 = p0_s18 * $signed(vu0[tc_i]); up1 = p1_s18 * $signed(vu1[tc_i]); up2 = p2_s18 * $signed(vu2[tc_i]);
-                    vp0 = p0_s18 * $signed(vv0[tc_i]); vp1 = p1_s18 * $signed(vv1[tc_i]); vp2 = p2_s18 * $signed(vv2[tc_i]);
-                    u_sum = up0 + up1 + up2;
-                    v_sum = vp0 + vp1 + vp2;
-                    pix_u_q4[tc_i] <= u_sum[31:16];
-                    pix_v_q4[tc_i] <= v_sum[31:16];
                     if ({1'b0, tc_i} + 4'd1 >= active_tc_cnt)
                         st <= ST_TRI_ZREAD_W2;
                     else
@@ -1178,7 +1159,7 @@ module flipper_gx_efb
                     yuv0  <= rgb_to_ycbcr(c_pix0);
                     if (c_clear && (c_ys_step == 9'd256)) begin
                         uram_en <= 1'b1; uram_x <= c_x0 + c_cx; uram_y <= c_y0 + c_yacc[17:8];
-                        uram_wr_color <= 1'b1; uram_wr_alpha <= 1'b1; uram_wr_z <= 1'b1;
+                        uram_wr_color <= bp_color_update; uram_wr_alpha <= bp_alpha_update; uram_wr_z <= bp_z_update;
                         uram_wcolor <= c_clr_rgb; uram_walpha <= c_clr_a; uram_wz <= c_clr_z;
                     end
                     st <= ST_COPY_CAP1;
@@ -1188,7 +1169,7 @@ module flipper_gx_efb
                     yuv1  <= rgb_to_ycbcr(c_pix1);
                     if (c_clear && (c_ys_step == 9'd256)) begin
                         uram_en <= 1'b1; uram_x <= c_x0 + c_cx + 10'd1; uram_y <= c_y0 + c_yacc[17:8];
-                        uram_wr_color <= 1'b1; uram_wr_alpha <= 1'b1; uram_wr_z <= 1'b1;
+                        uram_wr_color <= bp_color_update; uram_wr_alpha <= bp_alpha_update; uram_wr_z <= bp_z_update;
                         uram_wcolor <= c_clr_rgb; uram_walpha <= c_clr_a; uram_wz <= c_clr_z;
                     end
                     if (c_yacc[7:0] != 8'd0 && (c_yacc[17:8] + 10'd1 < c_h))
@@ -1382,9 +1363,9 @@ module flipper_gx_efb
                     uram_en       <= 1'b1;
                     uram_x        <= c_x0 + c_cx;
                     uram_y        <= c_y0 + c_cy;
-                    uram_wr_color <= 1'b1;
-                    uram_wr_alpha <= 1'b1;
-                    uram_wr_z     <= 1'b1;
+                    uram_wr_color <= bp_color_update;
+                    uram_wr_alpha <= bp_alpha_update;
+                    uram_wr_z     <= bp_z_update;
                     uram_wcolor   <= c_clr_rgb;
                     uram_walpha   <= c_clr_a;
                     uram_wz       <= c_clr_z;
@@ -1398,6 +1379,30 @@ module flipper_gx_efb
 
                 default: st <= ST_IDLE;
             endcase
+        end
+    end
+
+    // Synchronous-only (no async negedge rst_n) Q20.4 texcoord DSP48E2 interpolator so PREGs absorb cleanly
+    always_ff @(posedge clk) begin
+        if (st == ST_TRI_ZREAD_W1 || st == ST_TRI_TC_LOOP) begin
+            logic [2:0]         tc_sel;
+            logic signed [17:0] p0_s18, p1_s18, p2_s18;
+            (* use_dsp = "yes" *) logic signed [41:0] up0, up1, up2, vp0, vp1, vp2;
+            logic signed [41:0] u_sum, v_sum;
+            tc_sel = (st == ST_TRI_ZREAD_W1) ? 3'd0 : tc_i;
+            p0_s18 = $signed({1'b0, p0_q16});
+            p1_s18 = $signed({1'b0, p1_q16});
+            p2_s18 = $signed({1'b0, p2_q16});
+            up0    = p0_s18 * $signed(vu0[tc_sel]);
+            up1    = p1_s18 * $signed(vu1[tc_sel]);
+            up2    = p2_s18 * $signed(vu2[tc_sel]);
+            vp0    = p0_s18 * $signed(vv0[tc_sel]);
+            vp1    = p1_s18 * $signed(vv1[tc_sel]);
+            vp2    = p2_s18 * $signed(vv2[tc_sel]);
+            u_sum  = up0 + up1 + up2;
+            v_sum  = vp0 + vp1 + vp2;
+            pix_u_q4[tc_sel] <= u_sum[39:16];
+            pix_v_q4[tc_sel] <= v_sum[39:16];
         end
     end
 

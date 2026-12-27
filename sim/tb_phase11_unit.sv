@@ -41,7 +41,7 @@ module tb_phase11_unit
         .map_width(map_w), .map_height(map_h),
         .vtx_in_valid(xf_vin_v), .vtx_in_ready(xf_vin_r), .vtx_in(xf_vin),
         .vtx_out_valid(xf_vout_v), .vtx_out_ready(xf_vout_r), .vtx_out(xf_vout),
-        .clip_req_valid(1'b0), .clip_v_in('0), .clip_v_out('0),
+        .clip_req_valid(1'b0), .clip_plane(3'd0), .clip_v_in('0), .clip_v_out('0),
         .clip_resp_valid(clip_resp_v), .clip_v_res(clip_res),
         .xf_busy(xf_busy), .xf_vp_loaded_out(xf_vp_ld)
     );
@@ -55,7 +55,7 @@ module tb_phase11_unit
     logic [23:0] tev_ztex;
     logic        tex_req_v;
     logic [2:0]  tex_req_m;
-    logic signed [15:0] tex_req_u, tex_req_v_c;
+    logic signed [23:0] tex_req_u, tex_req_v_c;
 
     flipper_gx_tev u_tev (
         .clk(clk), .rst_n(rst_n),

@@ -23,19 +23,19 @@ module flipper_gx_tev (
     input  logic        pix_valid,
     input  logic [7:0]  ras_r,  ras_g,  ras_b,  ras_a,   // COLOR0A0 (RAS0)
     input  logic [7:0]  ras1_r, ras1_g, ras1_b, ras1_a,  // COLOR1A1 (RAS1)
-    input  logic [7:0][15:0] pix_u_texel,                // Q12.4 texel U0..U7 (signed 16-bit)
-    input  logic [7:0][15:0] pix_v_texel,                // Q12.4 texel V0..V7 (signed 16-bit)
+    input  logic [7:0][23:0] pix_u_texel,                // Q20.4 texel U0..U7 (signed 24-bit)
+    input  logic [7:0][23:0] pix_v_texel,                // Q20.4 texel V0..V7 (signed 24-bit)
     input  logic [23:0] pix_z,                           // 24-bit depth for GX Fog
     output logic        out_valid,
     output logic        out_alpha_pass,
     output logic [7:0]  out_r, out_g, out_b, out_a,
     output logic [23:0] out_ztex,
 
-    // Per-stage Texture Fetch Interface (to flipper_gx_tex, Q12.4 sub-texel coords)
+    // Per-stage Texture Fetch Interface (to flipper_gx_tex, Q20.4 sub-texel coords)
     output logic        tex_req_valid,
     output logic [2:0]  tex_req_map,
-    output logic signed [15:0] tex_req_u,
-    output logic signed [15:0] tex_req_v,
+    output logic signed [23:0] tex_req_u,
+    output logic signed [23:0] tex_req_v,
     input  logic        tex_resp_valid,
     input  logic [7:0]  tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a
 );
@@ -307,7 +307,7 @@ module flipper_gx_tev (
     logic [7:0]  l_ras0_r, l_ras0_g, l_ras0_b, l_ras0_a;
     logic [7:0]  l_ras1_r, l_ras1_g, l_ras1_b, l_ras1_a;
     logic [7:0]  l_tex_r, l_tex_g, l_tex_b, l_tex_a;
-    logic [7:0][15:0] l_u, l_v;
+    logic [7:0][23:0] l_u, l_v;
     logic [23:0] l_z;
     logic        tex_valid_cur;
     logic [2:0]  tex_map_cur;
@@ -317,7 +317,7 @@ module flipper_gx_tev (
 
     // INDTEX working state
     logic signed [8:0]  ind_s_val, ind_t_val, ind_u_val;
-    logic signed [15:0] ind_du_prev, ind_dv_prev;
+    logic signed [23:0] ind_du_prev, ind_dv_prev;
     logic [7:0]         ind_bump_a;
 
     // Fog working state
@@ -540,7 +540,7 @@ module flipper_gx_tev (
     (* use_dsp = "yes" *) logic signed [21:0] ind_p_sa, ind_p_tc, ind_p_ue;
     (* use_dsp = "yes" *) logic signed [21:0] ind_p_sb, ind_p_td, ind_p_uf;
     logic signed [23:0] ind_sum_s, ind_sum_t;
-    logic signed [15:0] ind_du_c, ind_dv_c;
+    logic signed [23:0] ind_du_c, ind_dv_c;
     logic signed [6:0]  ind_sexp;
     always_comb begin
         ind_m     = (ind_mid[1:0] == 2'd0) ? 2'd0 : (ind_mid[1:0] - 2'd1);
@@ -554,17 +554,17 @@ module flipper_gx_tev (
         ind_sum_t = {{2{ind_p_sb[21]}}, ind_p_sb} + {{2{ind_p_td[21]}}, ind_p_td} + {{2{ind_p_uf[21]}}, ind_p_uf};
         ind_sexp  = $signed({1'b0, ind_scale[ind_m]}) - 7'sd17;
         if (ind_mid[3:2] == 2'd0 && ind_mid[1:0] != 2'd0) begin
-            // Static 2x3 matrix (mid 1..3), output in Q12.4 texels
+            // Static 2x3 matrix (mid 1..3), output in Q20.4 texels
             if (ind_sexp >= 7'sd0) begin
-                ind_du_c = 16'((ind_sum_s >>> 6) <<< ((ind_sexp > 7'sd10) ? 7'sd10 : ind_sexp));
-                ind_dv_c = 16'((ind_sum_t >>> 6) <<< ((ind_sexp > 7'sd10) ? 7'sd10 : ind_sexp));
+                ind_du_c = 24'((ind_sum_s >>> 6) <<< ((ind_sexp > 7'sd10) ? 7'sd10 : ind_sexp));
+                ind_dv_c = 24'((ind_sum_t >>> 6) <<< ((ind_sexp > 7'sd10) ? 7'sd10 : ind_sexp));
             end else begin
-                ind_du_c = 16'(ind_sum_s >>> (6 - ind_sexp));
-                ind_dv_c = 16'(ind_sum_t >>> (6 - ind_sexp));
+                ind_du_c = 24'(ind_sum_s >>> (6 - ind_sexp));
+                ind_dv_c = 24'(ind_sum_t >>> (6 - ind_sexp));
             end
         end else begin
-            ind_du_c = 16'sd0;
-            ind_dv_c = 16'sd0;
+            ind_du_c = 24'sd0;
+            ind_dv_c = 24'sd0;
         end
     end
 
@@ -610,7 +610,7 @@ module flipper_gx_tev (
     logic [2:0] iref_map, iref_tc;
     logic [3:0] iref_ss, iref_ts;
     logic [7:0] raw_s, raw_t, raw_u;
-    logic signed [15:0] cur_du, cur_dv;
+    logic signed [23:0] cur_du, cur_dv;
     logic [23:0] z_shifted;
     logic signed [25:0] fog_denom_s;
     (* use_dsp = "yes" *) logic [35:0] ortho_prod;
@@ -634,14 +634,14 @@ module flipper_gx_tev (
             l_u <= '0; l_v <= '0; l_z <= 24'd0;
             tex_req_valid <= 1'b0;
             tex_req_map   <= 3'd0;
-            tex_req_u     <= 16'sd0;
-            tex_req_v     <= 16'sd0;
+            tex_req_u     <= 24'sd0;
+            tex_req_v     <= 24'sd0;
             tex_valid_cur <= 1'b0;
             tex_map_cur   <= 3'd0;
             tex_coord_cur <= 3'd0;
             tex_was_ind   <= 1'b0;
             ind_s_val <= 9'sd0; ind_t_val <= 9'sd0; ind_u_val <= 9'sd0;
-            ind_du_prev <= 16'sd0; ind_dv_prev <= 16'sd0; ind_bump_a <= 8'd0;
+            ind_du_prev <= 24'sd0; ind_dv_prev <= 24'sd0; ind_bump_a <= 8'd0;
             fog_div_num <= 32'd0; fog_div_den <= 25'd1; fog_div_rem <= 25'd0;
             fog_div_q <= 20'd0; fog_div_cnt <= 5'd0; fog_factor_q8 <= 8'd0;
             ca_rgb_r <= 24'd0; cb_rgb_r <= 24'd0; cc_rgb_r <= 24'd0;
@@ -665,8 +665,8 @@ module flipper_gx_tev (
                         l_z      <= pix_z;
                         tex_valid_cur <= 1'b0;
                         tex_was_ind   <= 1'b0;
-                        ind_du_prev   <= 16'sd0;
-                        ind_dv_prev   <= 16'sd0;
+                        ind_du_prev   <= 24'sd0;
+                        ind_dv_prev   <= 24'sd0;
                         ind_bump_a    <= 8'd0;
                         fog_factor_q8 <= 8'd0;
                         for (idx2 = 0; idx2 < 4; idx2 = idx2 + 1) begin
@@ -682,7 +682,7 @@ module flipper_gx_tev (
 
                 TEV_CHECK_TEX: begin
                     if (stg_tex_en) begin
-                        if (ind_mid != 4'd0) begin
+                        if (ind_mid != 4'd0 || cur_ind_cmd[8:7] != 2'd0) begin
                             // Indirect Texture Fetch first (RAS1_IREF + RAS1_SS0/1)!
                             case (ind_bt)
                                 2'd0: begin iref_map = ras1_iref[2:0];   iref_tc = ras1_iref[5:3];   iref_ss = ras1_ss0[3:0];   iref_ts = ras1_ss0[7:4];   end
@@ -695,6 +695,16 @@ module flipper_gx_tev (
                             tex_req_u     <= $signed(l_u[iref_tc]) >>> iref_ss;
                             tex_req_v     <= $signed(l_v[iref_tc]) >>> iref_ts;
                             tst           <= TEV_WAIT_IND;
+                        end else if (cur_ind_cmd[20]) begin
+                            // Reuse previous stage's indirect offset (mid=0, fb_addprev=1)
+                            tex_req_valid <= 1'b1;
+                            tex_req_map   <= stg_tex_map;
+                            tex_req_u     <= $signed(l_u[stg_tex_tc]) + ind_du_prev;
+                            tex_req_v     <= $signed(l_v[stg_tex_tc]) + ind_dv_prev;
+                            tex_map_cur   <= stg_tex_map;
+                            tex_coord_cur <= stg_tex_tc;
+                            tex_was_ind   <= 1'b1;
+                            tst           <= TEV_WAIT_TEX;
                         end else if (!tex_valid_cur || (tex_map_cur != stg_tex_map) || (tex_coord_cur != stg_tex_tc) || tex_was_ind) begin
                             tex_req_valid <= 1'b1;
                             tex_req_map   <= stg_tex_map;
@@ -736,8 +746,8 @@ module flipper_gx_tev (
                 end
 
                 TEV_IND_CALC: begin
-                    cur_du = ind_du_c + (cur_ind_cmd[20] ? ind_du_prev : 16'sd0);
-                    cur_dv = ind_dv_c + (cur_ind_cmd[20] ? ind_dv_prev : 16'sd0);
+                    cur_du = ind_du_c + (cur_ind_cmd[20] ? ind_du_prev : 24'sd0);
+                    cur_dv = ind_dv_c + (cur_ind_cmd[20] ? ind_dv_prev : 24'sd0);
                     ind_du_prev   <= cur_du;
                     ind_dv_prev   <= cur_dv;
                     tex_req_valid <= 1'b1;
@@ -807,9 +817,9 @@ module flipper_gx_tev (
                         fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], ze_clamped);
                         tst           <= TEV_FINAL;
                     end else begin
-                        // Perspective Fog: ze = A / (2*B_mag/2^24 - (z >> (b_shift-1))/2^24) - C
-                        z_shifted   = (bp_fog_p2[4:0] > 5'd0) ? (l_z >> (bp_fog_p2[4:0] - 5'd1)) : l_z;
-                        fog_denom_s = $signed({1'b0, bp_fog_p1, 1'b0}) - $signed({2'b00, z_shifted});
+                        // Authentic Flipper Perspective Fog: ze = A_f / ((b_mag - (z >> b_shift)) / 2^24) - C
+                        z_shifted   = l_z >> bp_fog_p2[4:0];
+                        fog_denom_s = $signed({2'b00, bp_fog_p1}) - $signed({2'b00, z_shifted});
                         if (fog_denom_s <= 26'sd0) begin
                             fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], 8'd255);
                             tst           <= TEV_FINAL;

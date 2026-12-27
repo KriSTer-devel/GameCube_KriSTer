@@ -35,3 +35,6 @@ build_kv260/
 *.o
 host/ag_gc_host
 host/ag_gc_host_x86
+
+sim/obj_*/
+sim/verilator_root/

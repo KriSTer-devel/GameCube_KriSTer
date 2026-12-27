@@ -5,7 +5,8 @@
 `timescale 1ns / 1ps
 
 module flipper_vi #(
-    parameter int PIX_CLK_DIV = 4  // 1 pixel clock every N system clocks (e.g. 108/4 = 27 MHz)
+    parameter int PIX_CLK_DIV   = 4,    // 1 pixel clock every N system clocks (e.g. 108/4 = 27 MHz)
+    parameter bit ENABLE_VI_DMA = 1'b1  // 1=active HP2 XFB linebuffer DMA (sim/PPM), 0=beam/IRQ/descriptor only (KV260 DP scaler uses HP1)
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -128,7 +129,7 @@ module flipper_vi #(
     logic        de_d1, hs_d1, vs_d1;
     wire         disp_bank   = v_cnt[0];
     wire [8:0]   disp_pair   = h_cnt[9:1];
-    wire         lb_wr_en    = dma_busy && dma_req && dma_ready;
+    wire         lb_wr_en    = ENABLE_VI_DMA && dma_busy && dma_req && dma_ready;
     wire [9:0]   lb_wr_addr  = {dma_bank, dma_pair_idx};
     wire [9:0]   lb_rd_addr  = {disp_bank, disp_pair};
     logic [31:0] lb_rdata;
@@ -140,7 +141,7 @@ module flipper_vi #(
             lb_rdata <= linebuf[lb_rd_addr];
     end
 
-    wire [31:0]  yuy2_word   = (vi_enb && (xfb_base != 25'd0) && de_d1) ? lb_rdata : 32'h1080_1080;
+    wire [31:0]  yuy2_word   = (ENABLE_VI_DMA && vi_enb && (xfb_base != 25'd0) && de_d1) ? lb_rdata : 32'h1080_1080;
     logic        pix_odd_d1;
     logic [9:0]  x_d1, y_d1;
 
@@ -258,7 +259,7 @@ module flipper_vi #(
 
                 // Kick off DMA prefetch for NEXT active line at h_cnt == 0
                 // Line 0 is prefetched on v_cnt == V_TOTAL - 1; line y+1 on v_cnt == y (0..478)
-                if (vi_enb && (xfb_base != 25'd0) && (h_cnt == 10'd0)) begin
+                if (ENABLE_VI_DMA && vi_enb && (xfb_base != 25'd0) && (h_cnt == 10'd0)) begin
                     if (v_cnt >= v_total_vi - 10'd1) begin
                         dma_busy     <= 1'b1;
                         dma_bank     <= 1'b0;

@@ -70,11 +70,11 @@ module flipper_gx_tex (
     input  logic [7:0]  bp_reg,
     input  logic [23:0] bp_val,
 
-    // Texel Fetch Request (from flipper_gx_tev, Q12.4 sub-texel coordinates!)
+    // Texel Fetch Request (from flipper_gx_tev, Q20.4 sub-texel coordinates!)
     input  logic        req_valid,
     input  logic [2:0]  req_map,
-    input  logic signed [15:0] req_u, // Signed Q12.4 texel coord ([15:4]=int, [3:0]=frac)
-    input  logic signed [15:0] req_v,
+    input  logic signed [23:0] req_u, // Signed Q20.4 texel coord ([23:4]=int, [3:0]=frac)
+    input  logic signed [23:0] req_v,
     output logic        resp_valid,
     output logic [7:0]  resp_r, resp_g, resp_b, resp_a,
     output logic        tex_busy,
@@ -114,9 +114,9 @@ module flipper_gx_tex (
     logic        tlut_load_pend;
     logic        req_pend;
     logic [2:0]  req_pend_map;
-    logic signed [15:0] req_pend_u, req_pend_v;
+    logic signed [23:0] req_pend_u, req_pend_v;
     logic [12:0] tlut_dst_idx;
-    logic [11:0] tlut_words_rem; // 32-bit words (each holds 2x 16-bit palette entries)
+    logic [12:0] tlut_words_rem; // 32-bit words (each holds 2x 16-bit palette entries, up to 16KB GX_BIGTLUT)
     logic [24:0] tlut_src_addr;
 
     // BRAM Instances
@@ -159,7 +159,7 @@ module flipper_gx_tex (
 
     // UV Wrap Helper (0: CLAMP, 1: REPEAT, 2: MIRROR)
     function automatic logic [9:0] wrap_coord(
-        input logic signed [15:0] c,
+        input logic signed [19:0] c,
         input logic [10:0]        dim,
         input logic [1:0]         mode
     );
@@ -167,13 +167,13 @@ module flipper_gx_tex (
         begin
             mask = dim - 11'd1;
             if (mode == 2'd0) begin
-                if (c < 16'sd0)                     wrap_coord = 10'd0;
-                else if (c >= $signed({5'd0, dim})) wrap_coord = mask[9:0];
+                if (c < 20'sd0)                     wrap_coord = 10'd0;
+                else if (c >= $signed({9'd0, dim})) wrap_coord = mask[9:0];
                 else                                wrap_coord = c[9:0];
             end else if (mode == 2'd2) begin
                 // Mirror (power-of-2 fast path, handles negative c cleanly via two's complement)
                 rem = c[10:0] & mask;
-                if ((c & $signed({5'd0, dim})) != 16'sd0)
+                if ((c & $signed({9'd0, dim})) != 20'sd0)
                     wrap_coord = mask[9:0] - rem[9:0];
                 else
                     wrap_coord = rem[9:0];
@@ -224,7 +224,7 @@ module flipper_gx_tex (
     // 2x2 Bilinear State
     logic               b_en;
     logic [1:0]         b_tap;      // 0=(0,0), 1=(1,0), 2=(0,1), 3=(1,1)
-    logic signed [15:0] b_u0, b_v0; // Integer base texel coords
+    logic signed [19:0] b_u0, b_v0; // Integer base texel coords (Q20.0)
     logic [3:0]         b_fu, b_fv; // 4-bit fractional weights [0..15]
     logic [16:0]        b_acc_r, b_acc_g, b_acc_b, b_acc_a; // Q8.8 weighted accumulators
     logic [7:0]         tap_r, tap_g, tap_b, tap_a;
@@ -246,7 +246,8 @@ module flipper_gx_tex (
     logic [7:0]  ci_val;
     logic [12:0] tlut_base_off;
     logic [2:0]  m_idx;
-    logic signed [15:0] u_adj, v_adj, tap_u, tap_v;
+    logic signed [23:0] u_adj, v_adj;
+    logic signed [19:0] tap_u, tap_v;
     logic [4:0]  wx, wy;
     logic [8:0]  w_tap;
     logic [16:0] nr, ng, nb, na;
@@ -260,10 +261,10 @@ module flipper_gx_tex (
             tlut_load_pend <= 1'b0;
             req_pend       <= 1'b0;
             req_pend_map   <= 3'd0;
-            req_pend_u     <= 16'sd0;
-            req_pend_v     <= 16'sd0;
+            req_pend_u     <= 24'sd0;
+            req_pend_v     <= 24'sd0;
             tlut_dst_idx   <= 13'd0;
-            tlut_words_rem <= 12'd0;
+            tlut_words_rem <= 13'd0;
             tlut_src_addr  <= 25'd0;
             for (i = 0; i < 8; i = i + 1) begin
                 tx_mode0[i]  <= 24'd0;
@@ -296,7 +297,7 @@ module flipper_gx_tex (
                     // BP_TLUT_LOAD: [9:0]=tmem_off (in 512B blocks -> 256x16b entries), [19:10]=count (in 32B blocks -> 8x32b words)
                     tlut_load_pend <= 1'b1;
                     tlut_dst_idx   <= {bp_val[4:0], 8'd0};
-                    tlut_words_rem <= {bp_val[18:10], 3'b000};
+                    tlut_words_rem <= {bp_val[19:10], 3'b000};
                     tlut_src_addr  <= {bp_tlut_addr[19:0], 5'b00000};
                 end else if (bp_reg == 8'h66) begin
                     // BP_TEX_INVAL: bump 4-bit epoch (never 0) -> instant cache invalidation!
@@ -325,11 +326,11 @@ module flipper_gx_tex (
                 TS_IDLE: begin
                     if (tlut_load_pend) begin
                         tlut_load_pend <= 1'b0;
-                        if (tlut_words_rem != 12'd0)
+                        if (tlut_words_rem != 13'd0)
                             tst <= TS_TLUT_DMA_REQ;
                     end else if (req_pend || req_valid) begin
                         logic [2:0]         eff_map;
-                        logic signed [15:0] eff_u, eff_v;
+                        logic signed [23:0] eff_u, eff_v;
                         eff_map = req_pend ? req_pend_map : req_map;
                         eff_u   = req_pend ? req_pend_u   : req_u;
                         eff_v   = req_pend ? req_pend_v   : req_v;
@@ -340,19 +341,19 @@ module flipper_gx_tex (
                         b_acc_r <= 17'd0; b_acc_g <= 17'd0; b_acc_b <= 17'd0; b_acc_a <= 17'd0;
                         // TX_SETMODE0: bit 4 = mag_filter (1=LINEAR), bit 7 = min_filter[2] (1=LINEAR)
                         if (tx_mode0[eff_map][4] || tx_mode0[eff_map][7]) begin
-                            // 2x2 Bilinear: subtract 0.5 texel (-8 in Q12.4) for exact texel-center sampling
-                            u_adj = eff_u - 16'sd8;
-                            v_adj = eff_v - 16'sd8;
+                            // 2x2 Bilinear: subtract 0.5 texel (-8 in Q20.4) for exact texel-center sampling
+                            u_adj = eff_u - 24'sd8;
+                            v_adj = eff_v - 24'sd8;
                             b_en  <= 1'b1;
-                            b_u0  <= {{4{u_adj[15]}}, u_adj[15:4]};
-                            b_v0  <= {{4{v_adj[15]}}, v_adj[15:4]};
+                            b_u0  <= u_adj[23:4];
+                            b_v0  <= v_adj[23:4];
                             b_fu  <= u_adj[3:0];
                             b_fv  <= v_adj[3:0];
                         end else begin
-                            // Nearest-Neighbor: integer texel floor(Q12.4)
+                            // Nearest-Neighbor: integer texel floor(Q20.4)
                             b_en  <= 1'b0;
-                            b_u0  <= {{4{eff_u[15]}}, eff_u[15:4]};
-                            b_v0  <= {{4{eff_v[15]}}, eff_v[15:4]};
+                            b_u0  <= eff_u[23:4];
+                            b_v0  <= eff_v[23:4];
                             b_fu  <= 4'd0;
                             b_fv  <= 4'd0;
                         end
@@ -365,8 +366,8 @@ module flipper_gx_tex (
                     tw    = {1'b0, tx_image0[c_map][9:0]}   + 11'd1;
                     th    = {1'b0, tx_image0[c_map][19:10]} + 11'd1;
                     fmt_d = c_fmt;
-                    tap_u = b_u0 + {15'd0, b_tap[0]};
-                    tap_v = b_v0 + {15'd0, b_tap[1]};
+                    tap_u = b_u0 + {19'd0, b_tap[0]};
+                    tap_v = b_v0 + {19'd0, b_tap[1]};
                     wu    = wrap_coord(tap_u, tw, tx_mode0[c_map][1:0]);
                     wv    = wrap_coord(tap_v, th, tx_mode0[c_map][3:2]);
                     c_u  <= wu; c_v <= wv;
@@ -664,10 +665,10 @@ module flipper_gx_tex (
                     tl_wdata <= tlut_word_lat[15:0];
                     tlut_dst_idx  <= tlut_dst_idx + 13'd2;
                     tlut_src_addr <= tlut_src_addr + 25'd4;
-                    if (tlut_words_rem <= 12'd1)
+                    if (tlut_words_rem <= 13'd1)
                         tst <= TS_IDLE;
                     else begin
-                        tlut_words_rem <= tlut_words_rem - 12'd1;
+                        tlut_words_rem <= tlut_words_rem - 13'd1;
                         tst            <= TS_TLUT_DMA_REQ;
                     end
                 end

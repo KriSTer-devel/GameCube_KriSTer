@@ -37,8 +37,9 @@ module flipper_gx_xf
     input  logic        vtx_out_ready,
     output gx_vtx_out_t vtx_out,
 
-    // Near-Plane Edge Clipping Port (from CP Primitive Assembler; shares FP32 engine!)
+    // 5-Plane Homogeneous Edge Clipping Port (from CP Primitive Assembler; shares FP32 engine!)
     input  logic        clip_req_valid,
+    input  logic [2:0]  clip_plane, // 0: Near (cz+cw), 1: Left (cx+4w), 2: Right (4w-cx), 3: Bottom (cy+4w), 4: Top (4w-cy)
     input  gx_vtx_out_t clip_v_in,
     input  gx_vtx_out_t clip_v_out,
     output logic        clip_resp_valid,
@@ -510,8 +511,9 @@ module flipper_gx_xf
     gx_vtx_out_t vout_reg;
     logic        vout_valid_reg;
 
-    // Near-plane edge clip working registers
+    // 5-plane edge clip working registers
     logic        is_clip_mode;
+    logic [2:0]  cl_plane;
     gx_vtx_out_t cl_a, cl_b;
     logic [31:0] cl_da, cl_db, cl_t;
     logic [8:0]  cl_tq8;
@@ -569,13 +571,22 @@ module flipper_gx_xf
         end
     endfunction
 
-    function automatic logic signed [15:0] lerps16_q8(input logic signed [15:0] a, input logic signed [15:0] b, input logic [8:0] t);
-        logic signed [25:0] d, p;
+    function automatic logic signed [23:0] lerps24_q8(input logic signed [23:0] a, input logic signed [23:0] b, input logic [8:0] t);
+        logic signed [33:0] d, p;
         begin
-            d          = $signed({{10{b[15]}}, b}) - $signed({{10{a[15]}}, a});
-            p          = ($signed({{10{a[15]}}, a}) <<< 8) + (d * $signed({17'd0, t})) + 26'sd128;
-            lerps16_q8 = p[23:8];
+            d          = $signed({{10{b[23]}}, b}) - $signed({{10{a[23]}}, a});
+            p          = ($signed({{10{a[23]}}, a}) <<< 8) + (d * $signed({25'd0, t})) + 34'sd128;
+            lerps24_q8 = p[31:8];
         end
+    endfunction
+
+    function automatic logic [31:0] fp32_mul4(input logic [31:0] a);
+        if (a[30:23] == 8'd0)
+            fp32_mul4 = 32'd0;
+        else if (a[30:23] >= 8'd253)
+            fp32_mul4 = {a[31], 8'hFE, 23'h7FFFFF};
+        else
+            fp32_mul4 = {a[31], a[30:23] + 8'd2, a[22:0]};
     endfunction
 
     // Single-Port Synchronous BRAM Read-Address Lookahead
@@ -638,6 +649,7 @@ module flipper_gx_xf
             clip_resp_valid <= 1'b0;
             clip_v_res      <= '0;
             is_clip_mode    <= 1'b0;
+            cl_plane        <= 3'd0;
             cl_a <= '0; cl_b <= '0; cl_da <= 32'd0; cl_db <= 32'd0; cl_t <= 32'd0; cl_tq8 <= 9'd0;
             fp_start        <= 1'b0;
             fp_op           <= FP_OP_MUL;
@@ -672,12 +684,21 @@ module flipper_gx_xf
             case (xst)
                 X_IDLE: begin
                     if (clip_req_valid) begin
-                        // Near-plane edge clip request from CP (d = cz + cw)
+                        // 5-plane homogeneous edge clip request from CP:
+                        //   0: Near (cz + cw), 1: Left (cx + 4*cw), 2: Right (4*cw - cx),
+                        //   3: Bottom (cy + 4*cw), 4: Top (4*cw - cy)
                         is_clip_mode <= 1'b1;
+                        cl_plane     <= clip_plane;
                         cl_a         <= clip_v_in;
                         cl_b         <= clip_v_out;
                         fp_start     <= 1'b1; fp_op <= FP_OP_ADD;
-                        fp_a         <= clip_v_in.cz; fp_b <= clip_v_in.cw;
+                        case (clip_plane)
+                            3'd1: begin fp_a <= clip_v_in.cx;             fp_b <= fp32_mul4(clip_v_in.cw); end
+                            3'd2: begin fp_a <= fp32_mul4(clip_v_in.cw);  fp_b <= {~clip_v_in.cx[31], clip_v_in.cx[30:0]}; end
+                            3'd3: begin fp_a <= clip_v_in.cy;             fp_b <= fp32_mul4(clip_v_in.cw); end
+                            3'd4: begin fp_a <= fp32_mul4(clip_v_in.cw);  fp_b <= {~clip_v_in.cy[31], clip_v_in.cy[30:0]}; end
+                            default: begin fp_a <= clip_v_in.cz;          fp_b <= clip_v_in.cw; end
+                        endcase
                         xst          <= X_CL_DA;
                     end else if (vtx_in_valid && !vout_valid_reg) begin
                         is_clip_mode <= 1'b0;
@@ -696,8 +717,8 @@ module flipper_gx_xf
                             vout_reg.r1      <= vtx_in.r1; vout_reg.g1 <= vtx_in.g1;
                             vout_reg.b1      <= vtx_in.b1; vout_reg.a1 <= vtx_in.a1;
                             for (k_tc = 0; k_tc < 8; k_tc = k_tc + 1) begin
-                                vout_reg.u[k_tc] <= $signed(vtx_in.tex_u[k_tc][15:0]);
-                                vout_reg.v[k_tc] <= $signed(vtx_in.tex_v[k_tc][15:0]);
+                                vout_reg.u[k_tc] <= $signed(vtx_in.tex_u[k_tc][23:0]);
+                                vout_reg.v[k_tc] <= $signed(vtx_in.tex_v[k_tc][23:0]);
                             end
                             vout_valid_reg <= 1'b1;
                         end else begin
@@ -984,12 +1005,12 @@ module flipper_gx_xf
                 X_TC_VS: if (fp_done) begin
                     fx_u = fp32_to_fixed(tu_f,   4'd4);
                     fx_v = fp32_to_fixed(fp_res, 4'd4);
-                    if (fx_u < -26'sd32768)     vout_reg.u[tc_idx] <= 16'h8000;
-                    else if (fx_u > 26'sd32767) vout_reg.u[tc_idx] <= 16'h7FFF;
-                    else                        vout_reg.u[tc_idx] <= fx_u[15:0];
-                    if (fx_v < -26'sd32768)     vout_reg.v[tc_idx] <= 16'h8000;
-                    else if (fx_v > 26'sd32767) vout_reg.v[tc_idx] <= 16'h7FFF;
-                    else                        vout_reg.v[tc_idx] <= fx_v[15:0];
+                    if (fx_u < -26'sd8388608)     vout_reg.u[tc_idx] <= 24'h80_0000;
+                    else if (fx_u > 26'sd8388607) vout_reg.u[tc_idx] <= 24'h7F_FFFF;
+                    else                          vout_reg.u[tc_idx] <= fx_u[23:0];
+                    if (fx_v < -26'sd8388608)     vout_reg.v[tc_idx] <= 24'h80_0000;
+                    else if (fx_v > 26'sd8388607) vout_reg.v[tc_idx] <= 24'h7F_FFFF;
+                    else                          vout_reg.v[tc_idx] <= fx_v[23:0];
                     if ({1'b0, tc_idx} + 4'd1 < active_texgens) begin
                         tc_idx <= tc_idx + 3'd1;
                         xst    <= X_TC_START;
@@ -1241,8 +1262,8 @@ module flipper_gx_xf
                                 srtg_u = (24'(out_r1) * 24'(su_k)) >> 4;
                                 srtg_v = (24'(out_g1) * 24'(sv_k)) >> 4;
                             end
-                            vout_reg.u[k] <= srtg_u[15:0];
-                            vout_reg.v[k] <= srtg_v[15:0];
+                            vout_reg.u[k] <= srtg_u;
+                            vout_reg.v[k] <= srtg_v;
                         end
                     end
 
@@ -1250,10 +1271,18 @@ module flipper_gx_xf
                     xst            <= X_IDLE;
                 end
 
-                // ---- Shared FP32 Near-Plane Edge Clipping Sub-FSM ----
+                // ---- Shared FP32 5-Plane Edge Clipping Sub-FSM ----
                 X_CL_DA: if (fp_done) begin
                     cl_da <= fp_res;
-                    fp_start <= 1; fp_op <= FP_OP_ADD; fp_a <= cl_b.cz; fp_b <= cl_b.cw; xst <= X_CL_DB;
+                    fp_start <= 1; fp_op <= FP_OP_ADD;
+                    case (cl_plane)
+                        3'd1: begin fp_a <= cl_b.cx;            fp_b <= fp32_mul4(cl_b.cw); end
+                        3'd2: begin fp_a <= fp32_mul4(cl_b.cw); fp_b <= {~cl_b.cx[31], cl_b.cx[30:0]}; end
+                        3'd3: begin fp_a <= cl_b.cy;            fp_b <= fp32_mul4(cl_b.cw); end
+                        3'd4: begin fp_a <= fp32_mul4(cl_b.cw); fp_b <= {~cl_b.cy[31], cl_b.cy[30:0]}; end
+                        default: begin fp_a <= cl_b.cz;         fp_b <= cl_b.cw; end
+                    endcase
+                    xst <= X_CL_DB;
                 end
                 X_CL_DB: if (fp_done) begin
                     cl_db <= fp_res;
@@ -1325,8 +1354,8 @@ module flipper_gx_xf
                     clip_v_res.b1 <= lerp8_q8(cl_a.b1, cl_b.b1, cl_tq8);
                     clip_v_res.a1 <= lerp8_q8(cl_a.a1, cl_b.a1, cl_tq8);
                     for (k_tc = 0; k_tc < 8; k_tc = k_tc + 1) begin
-                        clip_v_res.u[k_tc] <= lerps16_q8(cl_a.u[k_tc], cl_b.u[k_tc], cl_tq8);
-                        clip_v_res.v[k_tc] <= lerps16_q8(cl_a.v[k_tc], cl_b.v[k_tc], cl_tq8);
+                        clip_v_res.u[k_tc] <= lerps24_q8(cl_a.u[k_tc], cl_b.u[k_tc], cl_tq8);
+                        clip_v_res.v[k_tc] <= lerps24_q8(cl_a.v[k_tc], cl_b.v[k_tc], cl_tq8);
                     end
 
                     clip_resp_valid <= 1'b1;

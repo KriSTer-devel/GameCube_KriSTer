@@ -14,11 +14,13 @@ module gamecube_top
     parameter logic [31:0] DDR_BASE_ADDR  = 32'h4000_0000,
     parameter logic [31:0] ARAM_BASE_ADDR  = 32'h4200_0000,
     parameter logic [31:0] MCARD_BASE_ADDR = 32'h4300_0000,
-    parameter int          VI_PIX_DIV      = 3,          // 81 MHz / 3 = 27.000 MHz exact 480p pixel clock
-    parameter int          AI_DIV_48KHZ    = 1687,       // 81 MHz / 1688 = 47.986 kHz (844 TB ticks @ 40.5 MHz)
-    parameter int          AI_DIV_32KHZ    = 2531,       // 81 MHz / 2532 = 31.991 kHz (1266 TB ticks @ 40.5 MHz)
-    parameter int          TB_CLK_DIV      = 2,          // 81 MHz / 2 = 40.500 MHz exact DOL-001 Timebase
-    parameter int          RTC_CLK_DIV     = 81_000_000  // Exact 1.000000 Hz at 81.000 MHz
+    parameter int          VI_PIX_DIV      = 3,          // 81 MHz / 3 = 27.000 MHz (108 MHz / 4 = 27.000 MHz)
+    parameter int          AI_DIV_48KHZ    = 1687,       // 81 MHz: 1687.5; 108 MHz: 2250 exact
+    parameter int          AI_DIV_32KHZ    = 2531,       // 81 MHz: 2531.25; 108 MHz: 3375 exact
+    parameter bit          AI_FRAC_EN      = 1'b1,       // 1 for 81 MHz fractional, 0 for 108 MHz exact integer
+    parameter int          TB_CLK_DIV      = 2,          // 81 MHz / 2 = 40.5 MHz (108 MHz / 3 = 36.0 MHz)
+    parameter int          RTC_CLK_DIV     = 81_000_000, // 1.000000 Hz RTC tick divider
+    parameter bit          ENABLE_VI_DMA   = 1'b1        // 0 on KV260 (HP1 DP scaler reads XFB; eliminates 91.4% HP2 lock)
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -450,11 +452,13 @@ module gamecube_top
     logic       l2_cpu_ready;
     logic [31:0] l2_cpu_rdata;
 
-    logic        mi_cpu_req, mi_cpu_we, mi_cpu_ready;
+    logic        mi_cpu_req, mi_cpu_we, mi_cpu_burst, mi_cpu_ready;
     logic [2:0]  mi_cpu_size;
     logic [24:0] mi_cpu_addr;
     logic [31:0] mi_cpu_wdata, mi_cpu_rdata;
     logic [63:0] mi_cpu_rdata64;
+    logic        mi_cpu_burst_valid, mi_cpu_wr_outstanding;
+    logic [1:0]  mi_cpu_burst_idx;
 
     logic        vi_dma_req, vi_dma_ready;
     logic [24:0] vi_dma_addr;
@@ -586,14 +590,18 @@ module gamecube_top
         .di_inval_addr    (di_cache_inval_addr),
         .di_inval_len     (di_cache_inval_len),
         .di_inval_done    (di_cache_inval_done),
-        .mi_req     (mi_cpu_req),
-        .mi_we      (mi_cpu_we),
-        .mi_size    (mi_cpu_size),
-        .mi_addr    (mi_cpu_addr),
-        .mi_wdata   (mi_cpu_wdata),
-        .mi_ready   (mi_cpu_ready),
-        .mi_rdata   (mi_cpu_rdata),
-        .mi_rdata64 (mi_cpu_rdata64)
+        .mi_req            (mi_cpu_req),
+        .mi_we             (mi_cpu_we),
+        .mi_burst          (mi_cpu_burst),
+        .mi_size           (mi_cpu_size),
+        .mi_addr           (mi_cpu_addr),
+        .mi_wdata          (mi_cpu_wdata),
+        .mi_ready          (mi_cpu_ready),
+        .mi_rdata          (mi_cpu_rdata),
+        .mi_rdata64        (mi_cpu_rdata64),
+        .mi_burst_valid    (mi_cpu_burst_valid),
+        .mi_burst_idx      (mi_cpu_burst_idx),
+        .mi_wr_outstanding (mi_cpu_wr_outstanding)
     );
 
     flipper_mi #(
@@ -630,14 +638,18 @@ module gamecube_top
         .dma_wdata      (sys_dma_wdata),
         .dma_ready      (sys_dma_ready),
         .dma_rdata      (sys_dma_rdata),
-        .cpu_req        (mi_cpu_req),
-        .cpu_we         (mi_cpu_we),
-        .cpu_size       (mi_cpu_size),
-        .cpu_addr       (mi_cpu_addr),
-        .cpu_wdata      (mi_cpu_wdata),
-        .cpu_ready      (mi_cpu_ready),
-        .cpu_rdata      (mi_cpu_rdata),
-        .cpu_rdata64    (mi_cpu_rdata64),
+        .cpu_req            (mi_cpu_req),
+        .cpu_we             (mi_cpu_we),
+        .cpu_burst          (mi_cpu_burst),
+        .cpu_size           (mi_cpu_size),
+        .cpu_addr           (mi_cpu_addr),
+        .cpu_wdata          (mi_cpu_wdata),
+        .cpu_ready          (mi_cpu_ready),
+        .cpu_rdata          (mi_cpu_rdata),
+        .cpu_rdata64        (mi_cpu_rdata64),
+        .cpu_burst_valid    (mi_cpu_burst_valid),
+        .cpu_burst_idx      (mi_cpu_burst_idx),
+        .cpu_wr_outstanding (mi_cpu_wr_outstanding),
         .l2_snoop_inval (l2_snoop_inval),
         .l2_snoop_addr  (l2_snoop_addr),
         .m_axi_awid    (m_axi_awid),
@@ -777,7 +789,8 @@ module gamecube_top
     logic vblank_pulse;
 
     flipper_vi #(
-        .PIX_CLK_DIV (VI_PIX_DIV)
+        .PIX_CLK_DIV   (VI_PIX_DIV),
+        .ENABLE_VI_DMA (ENABLE_VI_DMA)
     ) u_vi (
         .clk            (clk),
         .rst_n          (rst_n),
@@ -897,7 +910,8 @@ module gamecube_top
 
     flipper_ai #(
         .DIV_48KHZ (AI_DIV_48KHZ),
-        .DIV_32KHZ (AI_DIV_32KHZ)
+        .DIV_32KHZ (AI_DIV_32KHZ),
+        .FRAC_EN   (AI_FRAC_EN)
     ) u_ai (
         .clk             (clk),
         .rst_n           (rst_n),
@@ -969,6 +983,7 @@ module gamecube_top
     logic [24:0] copy_dst_addr;
     logic [15:0] copy_stride;
     logic        clip_req_valid, clip_resp_valid;
+    logic [2:0]  clip_plane;
     gx_vtx_out_t clip_v_in, clip_v_out, clip_v_res;
 
     logic [7:0]  clear_a, clear_r, clear_g, clear_b;
@@ -977,14 +992,14 @@ module gamecube_top
     logic        tev_pix_valid, tev_out_valid, tev_out_alpha_pass;
     logic [7:0]  tev_ras_r,  tev_ras_g,  tev_ras_b,  tev_ras_a;
     logic [7:0]  tev_ras1_r, tev_ras1_g, tev_ras1_b, tev_ras1_a;
-    logic [7:0][15:0] tev_u_texel, tev_v_texel;
+    logic [7:0][23:0] tev_u_texel, tev_v_texel;
     logic [23:0] tev_pix_z;
     logic [7:0]  tev_out_r, tev_out_g, tev_out_b, tev_out_a;
     logic [23:0] tev_out_ztex;
 
     logic        tex_req_valid, tex_resp_valid, tex_busy;
     logic [2:0]  tex_req_map;
-    logic signed [15:0] tex_req_u, tex_req_v;
+    logic signed [23:0] tex_req_u, tex_req_v;
     logic [7:0]  tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a;
     logic [7:0][10:0] map_width, map_height;
 
@@ -1021,6 +1036,7 @@ module gamecube_top
         .xf_busy         (xf_busy),
         .xf_vp_loaded    (xf_vp_loaded),
         .clip_req_valid  (clip_req_valid),
+        .clip_plane      (clip_plane),
         .clip_v_in       (clip_v_in),
         .clip_v_out      (clip_v_out),
         .clip_resp_valid (clip_resp_valid),
@@ -1079,6 +1095,7 @@ module gamecube_top
         .vtx_out_ready (vtx_out_ready),
         .vtx_out       (vtx_out_pkt),
         .clip_req_valid  (clip_req_valid),
+        .clip_plane      (clip_plane),
         .clip_v_in       (clip_v_in),
         .clip_v_out      (clip_v_out),
         .clip_resp_valid (clip_resp_valid),

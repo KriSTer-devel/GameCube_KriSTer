@@ -98,48 +98,55 @@ module kv260_gc_dp_scaler #(
 );
     wire _unused_hs    = vi_hsync;
     wire _unused_vx    = |vi_x;
+    wire _unused_vy    = |vi_y;
+    wire _unused_vrgb  = |{vi_r, vi_g, vi_b};
     wire _unused_rid   = |m_axi_dp_rid;
     wire _unused_rresp = |m_axi_dp_rresp;
 
     // =========================================================================
-    // 1. VI Telemetry (clk_gc domain)
+    // 1. VI Telemetry (clk_gc domain) + HP1 XFB CRC (hashed in clk_dp, CDC to clk_gc)
     // =========================================================================
     logic        prev_vs, prev_de;
     logic [9:0]  line_px_cnt;
     logic [9:0]  frame_line_cnt;
-    logic [31:0] crc_acc;
 
-    wire [31:0] crc_next = ({crc_acc[30:0], 1'b0} ^ (crc_acc[31] ? 32'h04C1_1DB7 : 32'd0)) ^
-                           {vi_y[7:0], vi_r, vi_g, vi_b};
+    // HP1 XFB pixel CRC computed in clk_dp domain, safely synchronized to clk_gc
+    logic [31:0] dp_crc_acc;
+    logic [31:0] dp_crc_frame;
+    logic        dp_crc_tog;
+    (* ASYNC_REG = "TRUE" *) logic [2:0] gc_crc_tog_sync;
 
     always_ff @(posedge clk_gc or negedge rst_gc_n) begin
         if (!rst_gc_n) begin
-            prev_vs        <= 1'b0;
-            prev_de        <= 1'b0;
-            line_px_cnt    <= 10'd0;
-            frame_line_cnt <= 10'd0;
-            crc_acc        <= 32'h811C_9DC5;
-            stat_vi_frames <= 16'd0;
-            stat_vi_w      <= 16'd0;
-            stat_vi_h      <= 16'd0;
-            stat_vi_crc    <= 32'd0;
-        end else if (vi_pix_ce) begin
-            prev_vs <= vi_vsync;
-            prev_de <= vi_de;
-            if (vi_vsync && !prev_vs) begin
-                stat_vi_frames <= stat_vi_frames + 16'd1;
-                stat_vi_h      <= {6'd0, frame_line_cnt};
-                stat_vi_crc    <= crc_acc;
-                frame_line_cnt <= 10'd0;
-                line_px_cnt    <= 10'd0;
-                crc_acc        <= 32'h811C_9DC5;
-            end else if (vi_de) begin
-                line_px_cnt <= line_px_cnt + 10'd1;
-                crc_acc     <= crc_next;
-            end else if (prev_de && !vi_de) begin
-                stat_vi_w      <= {6'd0, line_px_cnt};
-                line_px_cnt    <= 10'd0;
-                frame_line_cnt <= frame_line_cnt + 10'd1;
+            prev_vs         <= 1'b0;
+            prev_de         <= 1'b0;
+            line_px_cnt     <= 10'd0;
+            frame_line_cnt  <= 10'd0;
+            stat_vi_frames  <= 16'd0;
+            stat_vi_w       <= 16'd0;
+            stat_vi_h       <= 16'd0;
+            stat_vi_crc     <= 32'd0;
+            gc_crc_tog_sync <= 3'd0;
+        end else begin
+            gc_crc_tog_sync <= {gc_crc_tog_sync[1:0], dp_crc_tog};
+            if (gc_crc_tog_sync[2] ^ gc_crc_tog_sync[1])
+                stat_vi_crc <= dp_crc_frame;
+
+            if (vi_pix_ce) begin
+                prev_vs <= vi_vsync;
+                prev_de <= vi_de;
+                if (vi_vsync && !prev_vs) begin
+                    stat_vi_frames <= stat_vi_frames + 16'd1;
+                    stat_vi_h      <= {6'd0, frame_line_cnt};
+                    frame_line_cnt <= 10'd0;
+                    line_px_cnt    <= 10'd0;
+                end else if (vi_de) begin
+                    line_px_cnt <= line_px_cnt + 10'd1;
+                end else if (prev_de && !vi_de) begin
+                    stat_vi_w      <= {6'd0, line_px_cnt};
+                    line_px_cnt    <= 10'd0;
+                    frame_line_cnt <= frame_line_cnt + 10'd1;
+                end
             end
         end
     end
@@ -269,6 +276,22 @@ module kv260_gc_dp_scaler #(
 
     wire lb_wr_en = (pf_st == PF_R) && m_axi_dp_rvalid && m_axi_dp_rready;
     wire [9:0] lb_wr_addr = {pf_line_y[1:0], pf_beat};
+    wire [31:0] dp_crc_word = m_axi_dp_rdata[31:0] ^ m_axi_dp_rdata[63:32] ^ {22'd0, pf_line_y};
+    wire [31:0] dp_crc_next = ({dp_crc_acc[30:0], 1'b0} ^ (dp_crc_acc[31] ? 32'h04C1_1DB7 : 32'd0)) ^ dp_crc_word;
+
+    always_ff @(posedge clk_dp) begin
+        if (rst_dp) begin
+            dp_crc_acc   <= 32'h811C_9DC5;
+            dp_crc_frame <= 32'd0;
+            dp_crc_tog   <= 1'b0;
+        end else if (pf_frame_reset) begin
+            dp_crc_frame <= dp_crc_acc;
+            dp_crc_tog   <= ~dp_crc_tog;
+            dp_crc_acc   <= 32'h811C_9DC5;
+        end else if (lb_wr_en) begin
+            dp_crc_acc   <= dp_crc_next;
+        end
+    end
 
     always_ff @(posedge clk_dp) begin
         if (rst_dp) begin
