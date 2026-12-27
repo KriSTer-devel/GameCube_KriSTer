@@ -1063,6 +1063,9 @@ int main(int argc, char** argv) {
     uint64_t ez_t0 = 0, ez_t1 = 0;
     uint64_t ar_4a_0 = 0, ar_4a_1 = 0;
     uint64_t ar_4b_0 = 0, ar_4b_1 = 0, ar_4b_2 = 0, burst_4b_0 = 0, burst_4b_1 = 0;
+    uint64_t har_4b_0 = 0, har_4b_1 = 0, har_4b_2 = 0;
+    uint64_t har_4d_0 = 0, har_4d_1 = 0;
+    uint64_t harness_ar = 0;
     uint64_t ar_4c_0 = 0, ar_4c_1 = 0;
     uint64_t ar_4d_0 = 0, ar_4d_1 = 0;
     uint64_t ar_4e_0 = 0, ar_4e_1 = 0;
@@ -1094,6 +1097,14 @@ int main(int argc, char** argv) {
         dut->clk = 1; dut->eval();
         hp0.on_posedge(s0); hp2.on_posedge(s2); hp3.on_posedge(s3);
         cyc++;
+        // Harness text lives at PA 0x00003100. A pipelined IF can fetch the
+        // next harness cache line before an uncached checkpoint store is visible.
+        // Those fetches are not L1 D$ fills and not the subroutine/data bursts
+        // that T4b/T4d are measuring.
+        if (s0.arvalid && s0.arready) {
+            uint32_t ara = (uint32_t)s0.araddr;
+            if (ara >= 0x40003000u && ara < 0x40010000u) harness_ar++;
+        }
 
         uint32_t ck = mem.read32_be(0x40010000u);
         if (ck != last_ck) {
@@ -1109,13 +1120,13 @@ int main(int argc, char** argv) {
                 case 0x3002u: ez_t1  = cyc; break;
                 case 0x4001u: ar_4a_0 = hp0.ar_count; break;
                 case 0x4002u: ar_4a_1 = hp0.ar_count; break;
-                case 0x4011u: ar_4b_0 = hp0.ar_count; burst_4b_0 = hp0.ar_burst_count; break;
-                case 0x4012u: ar_4b_1 = hp0.ar_count; burst_4b_1 = hp0.ar_burst_count; break;
-                case 0x4013u: ar_4b_2 = hp0.ar_count; break;
+                case 0x4011u: ar_4b_0 = hp0.ar_count; burst_4b_0 = hp0.ar_burst_count; har_4b_0 = harness_ar; break;
+                case 0x4012u: ar_4b_1 = hp0.ar_count; burst_4b_1 = hp0.ar_burst_count; har_4b_1 = harness_ar; break;
+                case 0x4013u: ar_4b_2 = hp0.ar_count; har_4b_2 = harness_ar; break;
                 case 0x4021u: ar_4c_0 = hp0.ar_count; break;
                 case 0x4022u: ar_4c_1 = hp0.ar_count; break;
-                case 0x4031u: ar_4d_0 = hp0.ar_count; break;
-                case 0x4032u: ar_4d_1 = hp0.ar_count; break;
+                case 0x4031u: ar_4d_0 = hp0.ar_count; har_4d_0 = harness_ar; break;
+                case 0x4032u: ar_4d_1 = hp0.ar_count; har_4d_1 = harness_ar; break;
                 case 0x4041u: ar_4e_0 = hp0.ar_count; break;
                 case 0x4042u: ar_4e_1 = hp0.ar_count; break;
                 case 0x4051u: fres_t0  = cyc; break;
@@ -1248,9 +1259,9 @@ int main(int argc, char** argv) {
     {
         uint32_t r3_4b  = mem.read32_be(0x4001050Cu);
         uint32_t dat_4b = mem.read32_be(0x40010510u);
-        uint64_t dar_sub = ar_4b_1 - ar_4b_0;
+        uint64_t dar_sub = (ar_4b_1 - ar_4b_0) - (har_4b_1 - har_4b_0);
         uint64_t db_sub  = burst_4b_1 - burst_4b_0;
-        uint64_t dar_dat = ar_4b_2 - ar_4b_1;
+        uint64_t dar_dat = (ar_4b_2 - ar_4b_1) - (har_4b_2 - har_4b_1);
         char buf[160];
         snprintf(buf, sizeof(buf), "r3=%u dat=0x%08X | 8-insn_AR=%llu (ARLEN3=%llu) | L1D_post_AR=%llu",
                  r3_4b, dat_4b, (unsigned long long)dar_sub, (unsigned long long)db_sub, (unsigned long long)dar_dat);
@@ -1267,7 +1278,7 @@ int main(int argc, char** argv) {
     }
     {
         uint32_t sum_4d = mem.read32_be(0x40010518u);
-        uint64_t dar_4d = ar_4d_1 - ar_4d_0;
+        uint64_t dar_4d = (ar_4d_1 - ar_4d_0) - (har_4d_1 - har_4d_0);
         char buf[128];
         snprintf(buf, sizeof(buf), "sum=%u (exp 448) 64x loads HP0_AR_delta=%llu (exp 1)",
                  sum_4d, (unsigned long long)dar_4d);

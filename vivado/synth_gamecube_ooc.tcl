@@ -12,6 +12,7 @@ read_verilog -sv [list \
     "${repo_dir}/rtl/common/gc_types_pkg.sv" \
     "${repo_dir}/rtl/gekko/gekko_fpu_ps.sv" \
     "${repo_dir}/rtl/gekko/gekko_wgp.sv" \
+    "${repo_dir}/rtl/gekko/gekko_l1_brams.sv" \
     "${repo_dir}/rtl/gekko/gekko_l2_cache.sv" \
     "${repo_dir}/rtl/gekko/gekko_cpu.sv" \
     "${repo_dir}/rtl/flipper/flipper_pi.sv" \

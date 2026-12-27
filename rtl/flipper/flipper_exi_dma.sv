@@ -93,7 +93,7 @@ module flipper_exi_dma #(
     logic        ipl_is_uart;
     logic        ipl_is_rom;
     logic [31:0] rtc_counter;
-    logic [26:0] rtc_div;
+    logic [27:0] rtc_div;
     logic [7:0]  sram [0:63];
 
     // Ch0 Dev0 (Slot A 251-Block / 2 MB GameCube Memory Card) state
@@ -193,7 +193,7 @@ module flipper_exi_dma #(
             ipl_is_uart    <= 1'b0;
             ipl_is_rom     <= 1'b0;
             rtc_counter    <= 32'h30E0_0000;
-            rtc_div        <= 27'd0;
+            rtc_div        <= 28'd0;
             uart_valid     <= 1'b0;
             uart_char      <= 8'd0;
 
@@ -233,11 +233,11 @@ module flipper_exi_dma #(
             csr[0][12] <= 1'b1; // Slot A Memory Card always present (EXT=1)
 
             // Exact 1 Hz RTC divider (RTC_CLK_DIV = 81,000,000 at 81 MHz)
-            if (rtc_div == 27'(RTC_CLK_DIV - 1)) begin
-                rtc_div     <= 27'd0;
+            if (rtc_div == 28'(RTC_CLK_DIV - 1)) begin
+                rtc_div     <= 28'd0;
                 rtc_counter <= rtc_counter + 32'd1;
             end else begin
-                rtc_div     <= rtc_div + 27'd1;
+                rtc_div     <= rtc_div + 28'd1;
             end
 
             // -----------------------------------------------------------------

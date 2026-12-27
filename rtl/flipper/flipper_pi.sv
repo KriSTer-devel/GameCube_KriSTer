@@ -68,7 +68,13 @@ module flipper_pi
     // Bit 16 = RSWST (1 = reset switch not pressed)
     wire [31:0] intsr_full = {15'd0, 1'b1, 2'd0, intsr_low};
 
-    assign cpu_ext_irq      = |(intsr_low & intmr);
+    // Registered IRQ output: cuts the combinational fan-in from the 14 Flipper
+    // interrupt sources into Gekko. One extra cycle of IRQ latency is invisible
+    // to GameCube software.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) cpu_ext_irq <= 1'b0;
+        else        cpu_ext_irq <= |(intsr_low & intmr);
+    end
     assign pi_fifo_base_out = fifo_base;
     assign pi_fifo_end_out  = fifo_end;
     assign pi_fifo_wptr_out = fifo_wptr;

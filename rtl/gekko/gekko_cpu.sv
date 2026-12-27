@@ -341,6 +341,7 @@ module gekko_cpu
     logic [31:0] cr, xer, lr, ctr, msr;
     logic [63:0] tb;
     logic [3:0]  tb_div_cnt;
+    logic [1:0]  tb_frac_ph;
     logic [31:0] dec;
     logic        dec_pending;
     logic [31:0] srr0, srr1, dar, dsisr;
@@ -358,7 +359,14 @@ module gekko_cpu
     logic [31:0] reserve_addr;
 
     // Interrupt detection (MSR[EE] = bit 15)
-    wire irq_take_ext = msr[15] && ext_irq;
+    // Register the external interrupt inside Gekko so the IRQ cone cannot reach
+    // the instruction-fetch / pipeline control state in the same cycle.
+    logic ext_irq_r;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) ext_irq_r <= 1'b0;
+        else        ext_irq_r <= ext_irq;
+    end
+    wire irq_take_ext = msr[15] && ext_irq_r;
     wire irq_take_dec = msr[15] && dec_pending;
     wire irq_pending  = irq_take_ext || irq_take_dec;
 
@@ -2454,6 +2462,7 @@ module gekko_cpu
             msr          <= 32'h0000_2030; // FP=1, IR=1, DR=1, EE=0
             tb           <= 64'd0;
             tb_div_cnt   <= 4'd0;
+            tb_frac_ph   <= 2'd0;
             dec          <= 32'h7FFF_FFFF;
             dec_pending  <= 1'b0;
             srr0         <= 32'd0;
@@ -2626,7 +2635,25 @@ module gekko_cpu
             // B. Free-Running Timebase & Decrementer
             // -----------------------------------------------------------------
             if (cpu_enable) begin
-                if (TB_CLK_DIV <= 1 || tb_div_cnt >= 4'(TB_CLK_DIV - 1)) begin
+                // TB_CLK_DIV==3 is the 135 MHz preset (integer /3 would be 45.0 MHz).
+                // Fractional pattern 3,3,4 averages 10/3 clocks per tick = exact 40.5 MHz.
+                // 81 MHz /2 and 162 MHz /4 stay exact integer dividers.
+                if (TB_CLK_DIV == 3) begin
+                    if ((tb_frac_ph == 2'd2 && tb_div_cnt >= 4'd3) ||
+                        (tb_frac_ph != 2'd2 && tb_div_cnt >= 4'd2)) begin
+                        tb_div_cnt <= 4'd0;
+                        tb_frac_ph <= (tb_frac_ph == 2'd2) ? 2'd0 : (tb_frac_ph + 2'd1);
+                        tb <= tb + 64'd1;
+                        if (dec == 32'd0) begin
+                            dec         <= 32'hFFFF_FFFF;
+                            dec_pending <= 1'b1;
+                        end else begin
+                            dec <= dec - 32'd1;
+                        end
+                    end else begin
+                        tb_div_cnt <= tb_div_cnt + 4'd1;
+                    end
+                end else if (TB_CLK_DIV <= 1 || tb_div_cnt >= 4'(TB_CLK_DIV - 1)) begin
                     tb_div_cnt <= 4'd0;
                     tb <= tb + 64'd1;
                     if (dec == 32'd0) begin
