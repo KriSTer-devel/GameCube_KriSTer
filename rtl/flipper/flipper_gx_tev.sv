@@ -796,19 +796,28 @@ module flipper_gx_tev (
                     f_rem_next = {fog_div_rem, fog_div_num[31]};
                     if (f_rem_next >= {1'b0, fog_div_den}) begin
                         fog_div_rem <= f_rem_next[24:0] - fog_div_den;
-                        f_q_final    = {fog_div_q[18:0], 1'b1};
+                        f_q_final    = fog_div_q[19] ? 20'hFFFFF : {fog_div_q[18:0], 1'b1};
                     end else begin
                         fog_div_rem <= f_rem_next[24:0];
-                        f_q_final    = {fog_div_q[18:0], 1'b0};
+                        f_q_final    = fog_div_q[19] ? 20'hFFFFF : {fog_div_q[18:0], 1'b0};
                     end
                     fog_div_q   <= f_q_final;
                     fog_div_num <= {fog_div_num[30:0], 1'b0};
                     if (fog_div_cnt == 5'd0) begin
                         f_sh = $signed({2'b00, bp_fog_p0[18:11]}) - 10'sd126;
-                        if (f_sh >= 10'sd0)
-                            az_q8 = (f_sh > 10'sd8) ? 16'sd32767 : $signed(16'(f_q_final << f_sh[3:0]));
-                        else
-                            az_q8 = ((-f_sh) > 10'sd19) ? 16'sd0 : $signed(16'(f_q_final >> (-f_sh)));
+                        if (f_sh >= 10'sd0) begin
+                            if (f_sh > 10'sd8 || (({12'd0, f_q_final} << f_sh[3:0]) >= 32'd32767))
+                                az_q8 = 16'sd32767;
+                            else
+                                az_q8 = $signed(16'(f_q_final << f_sh[3:0]));
+                        end else begin
+                            if ((-f_sh) > 10'sd19)
+                                az_q8 = 16'sd0;
+                            else if ((f_q_final >> (-f_sh)) >= 20'd32767)
+                                az_q8 = 16'sd32767;
+                            else
+                                az_q8 = $signed(16'(f_q_final >> (-f_sh)));
+                        end
                         if (bp_fog_p0[19]) az_q8 = -az_q8;
                         ze_s          = az_q8 - fog_c_to_q8(bp_fog_p3[19:0]);
                         ze_clamped    = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];

@@ -282,6 +282,37 @@ static volatile uint32_t *map_page(int memfd, uint64_t phys) {
 }
 
 /* Safe ZynqMP PS setup: enable PL1 100 MHz, LPD HPM0 32-bit, HP0 64-bit */
+typedef struct {
+    bool saved;
+    uint32_t lpd_afi_fs;
+    uint32_t fm_rd[4];
+    uint32_t fm_wr[4];
+} ps_axi_save_t;
+
+static ps_axi_save_t g_axi_save = {0};
+
+static void restore_ps_axi_widths(int memfd) {
+    if (!g_axi_save.saved) return;
+    static const off_t fm_addrs[4] = { AFIFM2_PHYS, AFIFM3_PHYS, AFIFM4_PHYS, AFIFM5_PHYS };
+    for (int i = 0; i < 4; i++) {
+        volatile uint32_t *fm = map_page(memfd, fm_addrs[i]);
+        if (fm) {
+            fm[AFIFM_RDCTRL] = g_axi_save.fm_rd[i];
+            fm[AFIFM_WRCTRL] = g_axi_save.fm_wr[i];
+            printf("[ag_gc_host] Restored AFIFM%d: RD=0x%08X WR=0x%08X\n",
+                   i + 2, fm[AFIFM_RDCTRL], fm[AFIFM_WRCTRL]);
+            munmap((void *)fm, 0x1000);
+        }
+    }
+    volatile uint32_t *lpd_afi = map_page(memfd, LPD_SLCR_AFI_PHYS);
+    if (lpd_afi) {
+        lpd_afi[0] = g_axi_save.lpd_afi_fs;
+        printf("[ag_gc_host] Restored LPD_SLCR.AFI_FS=0x%08X\n", lpd_afi[0]);
+        munmap((void *)lpd_afi, 0x1000);
+    }
+    g_axi_save.saved = false;
+}
+
 static int configure_ps_for_pl(int memfd) {
     volatile uint32_t *crl = map_page(memfd, CRL_APB_PHYS);
     if (!crl) return -1;
@@ -300,6 +331,7 @@ static int configure_ps_for_pl(int memfd) {
     volatile uint32_t *lpd_afi = map_page(memfd, LPD_SLCR_AFI_PHYS);
     if (!lpd_afi) return -1;
     uint32_t afi_fs = lpd_afi[0];
+    g_axi_save.lpd_afi_fs = afi_fs;
     uint32_t new_afi_fs = afi_fs & ~(3u << 8); /* 32-bit M_AXI_HPM0_LPD */
     if (new_afi_fs != afi_fs) lpd_afi[0] = new_afi_fs;
     printf("[ag_gc_host] LPD_SLCR.AFI_FS: 0x%08X -> 0x%08X\n", afi_fs, lpd_afi[0]);
@@ -309,6 +341,7 @@ static int configure_ps_for_pl(int memfd) {
     if (!fm) return -1;
     uint32_t rd = fm[AFIFM_RDCTRL];
     uint32_t wr = fm[AFIFM_WRCTRL];
+    g_axi_save.fm_rd[0] = rd; g_axi_save.fm_wr[0] = wr;
     fm[AFIFM_RDCTRL] = (rd & ~3u) | 1u; /* 64-bit S_AXI_HP0_FPD */
     fm[AFIFM_WRCTRL] = (wr & ~3u) | 1u;
     printf("[ag_gc_host] AFIFM2 (HP0 64-bit): RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
@@ -319,6 +352,7 @@ static int configure_ps_for_pl(int memfd) {
     if (!fm3) return -1;
     uint32_t rd3 = fm3[AFIFM_RDCTRL];
     uint32_t wr3 = fm3[AFIFM_WRCTRL];
+    g_axi_save.fm_rd[1] = rd3; g_axi_save.fm_wr[1] = wr3;
     fm3[AFIFM_RDCTRL] = (rd3 & ~3u) | 1u; /* 64-bit S_AXI_HP1_FPD (DP scaler) */
     fm3[AFIFM_WRCTRL] = (wr3 & ~3u) | 1u;
     printf("[ag_gc_host] AFIFM3 (HP1 64-bit): RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
@@ -329,6 +363,7 @@ static int configure_ps_for_pl(int memfd) {
     if (!fm4) return -1;
     uint32_t rd4 = fm4[AFIFM_RDCTRL];
     uint32_t wr4 = fm4[AFIFM_WRCTRL];
+    g_axi_save.fm_rd[2] = rd4; g_axi_save.fm_wr[2] = wr4;
     fm4[AFIFM_RDCTRL] = (rd4 & ~3u) | 1u; /* 64-bit S_AXI_HP2_FPD (GX + VI) */
     fm4[AFIFM_WRCTRL] = (wr4 & ~3u) | 1u;
     printf("[ag_gc_host] AFIFM4 (HP2 64-bit): RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
@@ -339,6 +374,8 @@ static int configure_ps_for_pl(int memfd) {
     if (!fm5) return -1;
     uint32_t rd5 = fm5[AFIFM_RDCTRL];
     uint32_t wr5 = fm5[AFIFM_WRCTRL];
+    g_axi_save.fm_rd[3] = rd5; g_axi_save.fm_wr[3] = wr5;
+    g_axi_save.saved = true;
     fm5[AFIFM_RDCTRL] = (rd5 & ~3u) | 1u; /* 64-bit S_AXI_HP3_FPD (DSP/ARAM/AI/DI) */
     fm5[AFIFM_WRCTRL] = (wr5 & ~3u) | 1u;
     printf("[ag_gc_host] AFIFM5 (HP3 64-bit): RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
@@ -1058,13 +1095,22 @@ int main(int argc, char **argv) {
             if (rt_out >= 200U) pad_btns |= GC_BTN_R;
             mmio[REG_PAD0_LO] = ((pad_btns & 0xFFFFU) << 16) | ((uint32_t)sx << 8) | sy;
             mmio[REG_PAD0_HI] = ((uint32_t)cx << 24) | ((uint32_t)cy << 16) | ((uint32_t)lt_out << 8) | rt_out;
-        } else if (pad_file && (ticks % 40 == 0)) {
+        } else if (pad_file && (ticks % 10 == 0)) {
+            static uint32_t last_pad_lo = 0x00808080U;
             FILE *pf = fopen(pad_file, "r");
             if (pf) {
                 unsigned int pb = 0, psx = 128, psy = 128, pcx = 128, pcy = 128, plt = 0, prt = 0;
                 if (fscanf(pf, "%x %u %u %u %u %u %u", &pb, &psx, &psy, &pcx, &pcy, &plt, &prt) >= 1) {
-                    mmio[REG_PAD0_LO] = ((pb & 0xFFFFU) << 16) | ((psx & 0xFFU) << 8) | (psy & 0xFFU);
-                    mmio[REG_PAD0_HI] = ((pcx & 0xFFU) << 24) | ((pcy & 0xFFU) << 16) | ((plt & 0xFFU) << 8) | (prt & 0xFFU);
+                    uint32_t plo = ((pb & 0xFFFFU) << 16) | ((psx & 0xFFU) << 8) | (psy & 0xFFU);
+                    uint32_t phi = ((pcx & 0xFFU) << 24) | ((pcy & 0xFFU) << 16) | ((plt & 0xFFU) << 8) | (prt & 0xFFU);
+                    mmio[REG_PAD0_LO] = plo;
+                    mmio[REG_PAD0_HI] = phi;
+                    if (plo != last_pad_lo) {
+                        printf("[ag_gc_host] pad_file -> REG_PAD0_LO=0x%08X HI=0x%08X (readback=0x%08X)\n",
+                               plo, phi, mmio[REG_PAD0_LO]);
+                        fflush(stdout);
+                        last_pad_lo = plo;
+                    }
                 }
                 fclose(pf);
             }
@@ -1096,9 +1142,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Clean shutdown: hold PL core in reset, flush Slot A MemCard, and restore Linux fb0 */
+    /* Clean shutdown: hold PL core in reset, restore PS AFIFM widths, flush Slot A MemCard, and restore Linux fb0 */
     mmio[REG_CTRL] = 0;
     __sync_synchronize();
+    usleep(2000);
+    restore_ps_axi_widths(mem_fd);
     if (mcard_path) {
         int mc_fd = open(mcard_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (mc_fd >= 0) {

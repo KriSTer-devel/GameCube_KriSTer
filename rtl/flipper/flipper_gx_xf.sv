@@ -578,13 +578,13 @@ module flipper_gx_xf
             X_MV_Z2:       xf_ram_raddr = {1'b0, pm_base + 8'd10};
             X_MV_Z4:       xf_ram_raddr = {1'b0, pm_base + 8'd11};
             X_TC_START:    xf_ram_raddr = {1'b0, vin.tex_mtx[tc_idx], 2'b00};
-            X_TC_U0:       xf_ram_raddr = {1'b0, tm_base + 8'd1};
-            X_TC_U2:       xf_ram_raddr = {1'b0, tm_base + 8'd2};
-            X_TC_U2C:      xf_ram_raddr = {1'b0, tm_base + 8'd3};
-            X_TC_V0:       xf_ram_raddr = {1'b0, tm_base + 8'd4};
-            X_TC_US:       xf_ram_raddr = {1'b0, tm_base + 8'd5};
-            X_TC_V2:       xf_ram_raddr = {1'b0, tm_base + 8'd6};
-            X_TC_V2C:      xf_ram_raddr = {1'b0, tm_base + 8'd7};
+            X_TC_U1:       xf_ram_raddr = {1'b0, tm_base + 8'd1};
+            X_TC_U2B:      xf_ram_raddr = {1'b0, tm_base + 8'd2};
+            X_TC_U3:       xf_ram_raddr = {1'b0, tm_base + 8'd3};
+            X_TC_US:       xf_ram_raddr = {1'b0, tm_base + 8'd4};
+            X_TC_V1:       xf_ram_raddr = {1'b0, tm_base + 8'd5};
+            X_TC_V2B:      xf_ram_raddr = {1'b0, tm_base + 8'd6};
+            X_TC_V3:       xf_ram_raddr = {1'b0, tm_base + 8'd7};
             X_TC_VS:       xf_ram_raddr = {2'b10, nm_base};
             X_NRM_X1:      xf_ram_raddr = {2'b10, nm_base + 7'd1};
             X_NRM_X3:      xf_ram_raddr = {2'b10, nm_base + 7'd2};
@@ -844,8 +844,8 @@ module flipper_gx_xf
                             tc_src_sel = xf_texmtx_info[0][10:7];
                             tc_vs_scaled <= 1'b0;
                             case (tc_src_sel)
-                                4'd0: begin tc_src_u <= vx;        tc_src_v <= vy;        tc_src_z <= xf_texmtx_info[0][1] ? vz        : 32'h3F80_0000; end
-                                4'd1: begin tc_src_u <= vin.nrm_x; tc_src_v <= vin.nrm_y; tc_src_z <= xf_texmtx_info[0][1] ? vin.nrm_z : 32'h3F80_0000; end
+                                4'd0: begin tc_src_u <= vx;        tc_src_v <= vy;        tc_src_z <= xf_texmtx_info[0][2] ? vz        : 32'h3F80_0000; end
+                                4'd1: begin tc_src_u <= vin.nrm_x; tc_src_v <= vin.nrm_y; tc_src_z <= xf_texmtx_info[0][2] ? vin.nrm_z : 32'h3F80_0000; end
                                 default: begin
                                     tc_src_u <= vin.tex_u[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : 3'd0];
                                     tc_src_v <= vin.tex_v[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : 3'd0];
@@ -863,8 +863,8 @@ module flipper_gx_xf
                         v_scale_f <= u16_to_fp32(v_sc_i);
                         tc_src_sel = xf_texmtx_info[tc_idx][10:7];
                         case (tc_src_sel)
-                            4'd0: begin tc_src_u <= vx;        tc_src_v <= vy;        tc_src_z <= xf_texmtx_info[tc_idx][1] ? vz        : 32'h3F80_0000; end
-                            4'd1: begin tc_src_u <= vin.nrm_x; tc_src_v <= vin.nrm_y; tc_src_z <= xf_texmtx_info[tc_idx][1] ? vin.nrm_z : 32'h3F80_0000; end
+                            4'd0: begin tc_src_u <= vx;        tc_src_v <= vy;        tc_src_z <= xf_texmtx_info[tc_idx][2] ? vz        : 32'h3F80_0000; end
+                            4'd1: begin tc_src_u <= vin.nrm_x; tc_src_v <= vin.nrm_y; tc_src_z <= xf_texmtx_info[tc_idx][2] ? vin.nrm_z : 32'h3F80_0000; end
                             default: begin
                                 tc_src_u <= vin.tex_u[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : tc_idx];
                                 tc_src_v <= vin.tex_v[tc_src_sel >= 4'd5 && tc_src_sel <= 4'd12 ? 3'(tc_src_sel - 4'd5) : tc_idx];
