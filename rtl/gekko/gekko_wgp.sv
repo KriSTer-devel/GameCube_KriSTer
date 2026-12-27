@@ -18,14 +18,16 @@ module gekko_wgp #(
     input  logic        wgp_flush,
 
     // PI FIFO configuration & MEM1 32-byte burst DMA master
-    input  logic        pi_fifo_en,    // 1 when PI_FIFO_END != 0 (real hardware MEM1 FIFO mode)
-    input  logic [24:0] pi_fifo_wptr,  // Current 32B-aligned PI_FIFO_WP physical address
-    input  logic        cp_ring_full = 1'b0, // Linked-mode backpressure when CP_WP+32 == CP_RP
-    output logic        dma_req,
-    output logic        dma_we,
-    output logic [24:0] dma_addr,
-    output logic [31:0] dma_wdata,
-    input  logic        dma_ready,
+    input  logic         pi_fifo_en,    // 1 when PI_FIFO_END != 0 (real hardware MEM1 FIFO mode)
+    input  logic [24:0]  pi_fifo_wptr,  // Current 32B-aligned PI_FIFO_WP physical address
+    input  logic         cp_ring_full = 1'b0, // Linked-mode backpressure when CP_WP+32 == CP_RP
+    output logic         dma_req,
+    output logic         dma_we,
+    output logic         dma_burst,     // 1 = 32-byte (4 x 64-bit AWLEN=3) burst write
+    output logic [24:0]  dma_addr,
+    output logic [31:0]  dma_wdata,
+    output logic [255:0] dma_wdata256,  // 8 x 32-bit big-endian words ([255:224]=w0 .. [31:0]=w7)
+    input  logic         dma_ready,
 
     output logic        burst32_pulse,
     output logic [7:0]  wgp_level,
@@ -60,19 +62,35 @@ module gekko_wgp #(
 
     wdma_st_t    dma_st;
     logic [24:0] burst_base;
-    logic [2:0]  burst_word;   // 0..7
-    logic [1:0]  pack_byte;    // 0..3
-    logic [31:0] word_buf;
+    logic [2:0]  burst_word;   // 0..7 (4 bytes/cycle simultaneous 4-bank LUTRAM read -> 8 cycles!)
+    logic [31:0] burst_words [0:6];
     logic        flush_pend;
 
     assign cpu_wr_ready  = (count <= (FIFO_DEPTH - 8));
     assign wgp_level     = (count > 255) ? 8'hFF : count[7:0];
     assign wgp_not_empty = (count != 0) || (dma_st != WDMA_IDLE);
 
-    wire [7:0] rd_byte = (rd_ptr[1:0] == 2'd0) ? mem0[rd_ptr[ADDR_W-1:2]] :
-                         (rd_ptr[1:0] == 2'd1) ? mem1[rd_ptr[ADDR_W-1:2]] :
-                         (rd_ptr[1:0] == 2'd2) ? mem2[rd_ptr[ADDR_W-1:2]] :
-                                                 mem3[rd_ptr[ADDR_W-1:2]];
+    // Simultaneous 4-bank byte-rotated read at arbitrary rd_ptr[1:0] alignment (4B/cycle!)
+    wire [1:0] rrel0 = 2'd0 - rd_ptr[1:0];
+    wire [1:0] rrel1 = 2'd1 - rd_ptr[1:0];
+    wire [1:0] rrel2 = 2'd2 - rd_ptr[1:0];
+    wire [1:0] rrel3 = 2'd3 - rd_ptr[1:0];
+
+    wire [ADDR_W-1:0] raddr0 = rd_ptr + {{(ADDR_W-2){1'b0}}, rrel0};
+    wire [ADDR_W-1:0] raddr1 = rd_ptr + {{(ADDR_W-2){1'b0}}, rrel1};
+    wire [ADDR_W-1:0] raddr2 = rd_ptr + {{(ADDR_W-2){1'b0}}, rrel2};
+    wire [ADDR_W-1:0] raddr3 = rd_ptr + {{(ADDR_W-2){1'b0}}, rrel3};
+
+    wire [7:0] rb0 = mem0[raddr0[ADDR_W-1:2]];
+    wire [7:0] rb1 = mem1[raddr1[ADDR_W-1:2]];
+    wire [7:0] rb2 = mem2[raddr2[ADDR_W-1:2]];
+    wire [7:0] rb3 = mem3[raddr3[ADDR_W-1:2]];
+
+    wire [31:0] rd_word32 = (rd_ptr[1:0] == 2'd0) ? {rb0, rb1, rb2, rb3} :
+                            (rd_ptr[1:0] == 2'd1) ? {rb1, rb2, rb3, rb0} :
+                            (rd_ptr[1:0] == 2'd2) ? {rb2, rb3, rb0, rb1} :
+                                                    {rb3, rb0, rb1, rb2};
+    wire [7:0]  rd_byte   = rd_word32[31:24];
 
     assign cp_valid = !pi_fifo_en && (count != 0);
     assign cp_byte  = rd_byte;
@@ -81,9 +99,9 @@ module gekko_wgp #(
     wire [2:0] push_bytes = !do_push ? 3'd0 :
                             (cpu_wr_size == 3'd1) ? 3'd1 :
                             (cpu_wr_size == 3'd2) ? 3'd2 : 3'd4;
-    wire do_pop_cp   = cp_valid && cp_ready;
-    wire do_pop_dma  = (dma_st == WDMA_PACK) && (count != 0);
-    wire do_pop      = do_pop_cp || do_pop_dma;
+    wire       do_pop_cp  = cp_valid && cp_ready;
+    wire       do_pop_dma = (dma_st == WDMA_PACK) && (count >= (ADDR_W+1)'(4));
+    wire [2:0] pop_bytes  = do_pop_dma ? 3'd4 : (do_pop_cp ? 3'd1 : 3'd0);
 
     // Map incoming big-endian 1/2/4-byte store into 4 byte lanes (b0..b3)
     logic [7:0] in_b [0:3];
@@ -144,12 +162,13 @@ module gekko_wgp #(
             dma_st         <= WDMA_IDLE;
             dma_req        <= 1'b0;
             dma_we         <= 1'b0;
+            dma_burst      <= 1'b0;
             dma_addr       <= 25'd0;
             dma_wdata      <= 32'd0;
+            dma_wdata256   <= 256'd0;
             burst_base     <= 25'd0;
             burst_word     <= 3'd0;
-            pack_byte      <= 2'd0;
-            word_buf       <= 32'd0;
+            for (int k = 0; k < 7; k = k + 1) burst_words[k] <= 32'd0;
             flush_pend     <= 1'b0;
         end else begin
             burst32_pulse <= 1'b0;
@@ -180,51 +199,50 @@ module gekko_wgp #(
                     end
                 end
 
-                if (do_pop)
-                    rd_ptr <= rd_ptr + ADDR_W'(1);
+                if (pop_bytes != 3'd0)
+                    rd_ptr <= rd_ptr + ADDR_W'(pop_bytes);
 
-                count <= count + (ADDR_W+1)'(push_bytes) - (do_pop ? (ADDR_W+1)'(1) : '0);
+                count <= count + (ADDR_W+1)'(push_bytes) - (ADDR_W+1)'(pop_bytes);
             end
 
-            // 32-Byte Burst DMA to MEM1 at PI_FIFO_WP
+            // 32-Byte Burst DMA to MEM1 at PI_FIFO_WP (8 cycles pack + 1 x AWLEN=3 32B burst!)
             case (dma_st)
                 WDMA_IDLE: begin
-                    dma_req <= 1'b0;
+                    dma_req   <= 1'b0;
+                    dma_burst <= 1'b0;
                     if (pi_fifo_en && !wgp_flush && !flush_pend && !cp_ring_full && (count >= (ADDR_W+1)'(32))) begin
                         burst_base <= {pi_fifo_wptr[24:5], 5'b00000};
                         burst_word <= 3'd0;
-                        pack_byte  <= 2'd0;
-                        word_buf   <= 32'd0;
                         dma_st     <= WDMA_PACK;
                     end
                 end
 
                 WDMA_PACK: begin
-                    if (count != 0) begin
-                        word_buf <= {word_buf[23:0], rd_byte};
-                        if (pack_byte == 2'd3) begin
-                            dma_req   <= 1'b1;
-                            dma_we    <= 1'b1;
-                            dma_addr  <= burst_base + {20'd0, burst_word, 2'b00};
-                            dma_wdata <= {word_buf[23:0], rd_byte};
-                            dma_st    <= WDMA_WAIT;
+                    if (count >= (ADDR_W+1)'(4)) begin
+                        if (burst_word == 3'd7) begin
+                            dma_req      <= 1'b1;
+                            dma_we       <= 1'b1;
+                            dma_burst    <= 1'b1;
+                            dma_addr     <= burst_base;
+                            dma_wdata    <= burst_words[0];
+                            dma_wdata256 <= {
+                                burst_words[0], burst_words[1], burst_words[2], burst_words[3],
+                                burst_words[4], burst_words[5], burst_words[6], rd_word32
+                            };
+                            dma_st       <= WDMA_WAIT;
                         end else begin
-                            pack_byte <= pack_byte + 2'd1;
+                            burst_words[burst_word] <= rd_word32;
+                            burst_word              <= burst_word + 3'd1;
                         end
                     end
                 end
 
                 WDMA_WAIT: begin
                     if (dma_ready) begin
-                        dma_req <= 1'b0;
-                        if (burst_word == 3'd7) begin
-                            burst32_pulse <= 1'b1;
-                            dma_st        <= WDMA_WAIT_WP;
-                        end else begin
-                            burst_word <= burst_word + 3'd1;
-                            pack_byte  <= 2'd0;
-                            dma_st     <= WDMA_PACK;
-                        end
+                        dma_req       <= 1'b0;
+                        dma_burst     <= 1'b0;
+                        burst32_pulse <= 1'b1;
+                        dma_st        <= WDMA_WAIT_WP;
                     end
                 end
 

@@ -10,7 +10,7 @@ module kv260_gamecube_bd_wrapper (
     input  wire        pl_resetn,
 
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk_gc_out CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_mem:m_axi_gx:m_axi_dma, ASSOCIATED_RESET rst_gc_n_out, FREQ_HZ 108000000" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_mem:m_axi_gx:m_axi_dma, ASSOCIATED_RESET rst_gc_n_out, FREQ_HZ 81000000" *)
     output wire        clk_gc_out,
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 rst_gc_n_out RST" *)
     (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
@@ -41,14 +41,16 @@ module kv260_gamecube_bd_wrapper (
     output wire        s_axi_rvalid,
     input  wire        s_axi_rready,
 
-    // HP0 64-bit AXI4 Master (MEM1 + ARAM)
-    output wire [3:0]  m_axi_mem_awid,
+    // HP0 64-bit AXI4 Master (MEM1 + ARAM) — direct synchronous connection to ZynqMP S_AXI_HP0_FPD (ID_WIDTH=6)
+    output wire [5:0]  m_axi_mem_awid,
     output wire [31:0] m_axi_mem_awaddr,
     output wire [7:0]  m_axi_mem_awlen,
     output wire [2:0]  m_axi_mem_awsize,
     output wire [1:0]  m_axi_mem_awburst,
+    output wire        m_axi_mem_awlock,
     output wire [3:0]  m_axi_mem_awcache,
     output wire [2:0]  m_axi_mem_awprot,
+    output wire [3:0]  m_axi_mem_awqos,
     output wire        m_axi_mem_awvalid,
     input  wire        m_axi_mem_awready,
     output wire [63:0] m_axi_mem_wdata,
@@ -56,20 +58,22 @@ module kv260_gamecube_bd_wrapper (
     output wire        m_axi_mem_wlast,
     output wire        m_axi_mem_wvalid,
     input  wire        m_axi_mem_wready,
-    input  wire [3:0]  m_axi_mem_bid,
+    input  wire [5:0]  m_axi_mem_bid,
     input  wire [1:0]  m_axi_mem_bresp,
     input  wire        m_axi_mem_bvalid,
     output wire        m_axi_mem_bready,
-    output wire [3:0]  m_axi_mem_arid,
+    output wire [5:0]  m_axi_mem_arid,
     output wire [31:0] m_axi_mem_araddr,
     output wire [7:0]  m_axi_mem_arlen,
     output wire [2:0]  m_axi_mem_arsize,
     output wire [1:0]  m_axi_mem_arburst,
+    output wire        m_axi_mem_arlock,
     output wire [3:0]  m_axi_mem_arcache,
     output wire [2:0]  m_axi_mem_arprot,
+    output wire [3:0]  m_axi_mem_arqos,
     output wire        m_axi_mem_arvalid,
     input  wire        m_axi_mem_arready,
-    input  wire [3:0]  m_axi_mem_rid,
+    input  wire [5:0]  m_axi_mem_rid,
     input  wire [1:0]  m_axi_mem_rresp,
     input  wire [63:0] m_axi_mem_rdata,
     input  wire        m_axi_mem_rlast,
@@ -77,13 +81,15 @@ module kv260_gamecube_bd_wrapper (
     output wire        m_axi_mem_rready,
 
     // HP1 Read-Only 64-bit AXI4 Master (DP 4-line XFB scanout, strictly 0x4000_0000..0x417F_FFFF)
-    output wire [3:0]  m_axi_dp_awid,
+    output wire [5:0]  m_axi_dp_awid,
     output wire [31:0] m_axi_dp_awaddr,
     output wire [7:0]  m_axi_dp_awlen,
     output wire [2:0]  m_axi_dp_awsize,
     output wire [1:0]  m_axi_dp_awburst,
+    output wire        m_axi_dp_awlock,
     output wire [3:0]  m_axi_dp_awcache,
     output wire [2:0]  m_axi_dp_awprot,
+    output wire [3:0]  m_axi_dp_awqos,
     output wire        m_axi_dp_awvalid,
     input  wire        m_axi_dp_awready,
     output wire [63:0] m_axi_dp_wdata,
@@ -91,34 +97,38 @@ module kv260_gamecube_bd_wrapper (
     output wire        m_axi_dp_wlast,
     output wire        m_axi_dp_wvalid,
     input  wire        m_axi_dp_wready,
-    input  wire [3:0]  m_axi_dp_bid,
+    input  wire [5:0]  m_axi_dp_bid,
     input  wire [1:0]  m_axi_dp_bresp,
     input  wire        m_axi_dp_bvalid,
     output wire        m_axi_dp_bready,
-    output wire [3:0]  m_axi_dp_arid,
+    output wire [5:0]  m_axi_dp_arid,
     output wire [31:0] m_axi_dp_araddr,
     output wire [7:0]  m_axi_dp_arlen,
     output wire [2:0]  m_axi_dp_arsize,
     output wire [1:0]  m_axi_dp_arburst,
+    output wire        m_axi_dp_arlock,
     output wire [3:0]  m_axi_dp_arcache,
     output wire [2:0]  m_axi_dp_arprot,
+    output wire [3:0]  m_axi_dp_arqos,
     output wire        m_axi_dp_arvalid,
     input  wire        m_axi_dp_arready,
-    input  wire [3:0]  m_axi_dp_rid,
+    input  wire [5:0]  m_axi_dp_rid,
     input  wire [1:0]  m_axi_dp_rresp,
     input  wire [63:0] m_axi_dp_rdata,
     input  wire        m_axi_dp_rlast,
     input  wire        m_axi_dp_rvalid,
     output wire        m_axi_dp_rready,
 
-    // HP2 64-bit AXI4 Master (Flipper GX + VI)
-    output wire [3:0]  m_axi_gx_awid,
+    // HP2 64-bit AXI4 Master (Flipper GX + VI) — direct synchronous connection to ZynqMP S_AXI_HP2_FPD
+    output wire [5:0]  m_axi_gx_awid,
     output wire [31:0] m_axi_gx_awaddr,
     output wire [7:0]  m_axi_gx_awlen,
     output wire [2:0]  m_axi_gx_awsize,
     output wire [1:0]  m_axi_gx_awburst,
+    output wire        m_axi_gx_awlock,
     output wire [3:0]  m_axi_gx_awcache,
     output wire [2:0]  m_axi_gx_awprot,
+    output wire [3:0]  m_axi_gx_awqos,
     output wire        m_axi_gx_awvalid,
     input  wire        m_axi_gx_awready,
     output wire [63:0] m_axi_gx_wdata,
@@ -126,34 +136,38 @@ module kv260_gamecube_bd_wrapper (
     output wire        m_axi_gx_wlast,
     output wire        m_axi_gx_wvalid,
     input  wire        m_axi_gx_wready,
-    input  wire [3:0]  m_axi_gx_bid,
+    input  wire [5:0]  m_axi_gx_bid,
     input  wire [1:0]  m_axi_gx_bresp,
     input  wire        m_axi_gx_bvalid,
     output wire        m_axi_gx_bready,
-    output wire [3:0]  m_axi_gx_arid,
+    output wire [5:0]  m_axi_gx_arid,
     output wire [31:0] m_axi_gx_araddr,
     output wire [7:0]  m_axi_gx_arlen,
     output wire [2:0]  m_axi_gx_arsize,
     output wire [1:0]  m_axi_gx_arburst,
+    output wire        m_axi_gx_arlock,
     output wire [3:0]  m_axi_gx_arcache,
     output wire [2:0]  m_axi_gx_arprot,
+    output wire [3:0]  m_axi_gx_arqos,
     output wire        m_axi_gx_arvalid,
     input  wire        m_axi_gx_arready,
-    input  wire [3:0]  m_axi_gx_rid,
+    input  wire [5:0]  m_axi_gx_rid,
     input  wire [1:0]  m_axi_gx_rresp,
     input  wire [63:0] m_axi_gx_rdata,
     input  wire        m_axi_gx_rlast,
     input  wire        m_axi_gx_rvalid,
     output wire        m_axi_gx_rready,
 
-    // HP3 64-bit AXI4 Master (DSP/ARAM/AI/DI/MemCard)
-    output wire [3:0]  m_axi_dma_awid,
+    // HP3 64-bit AXI4 Master (DSP/ARAM/AI/DI/MemCard) — direct synchronous connection to ZynqMP S_AXI_HP3_FPD
+    output wire [5:0]  m_axi_dma_awid,
     output wire [31:0] m_axi_dma_awaddr,
     output wire [7:0]  m_axi_dma_awlen,
     output wire [2:0]  m_axi_dma_awsize,
     output wire [1:0]  m_axi_dma_awburst,
+    output wire        m_axi_dma_awlock,
     output wire [3:0]  m_axi_dma_awcache,
     output wire [2:0]  m_axi_dma_awprot,
+    output wire [3:0]  m_axi_dma_awqos,
     output wire        m_axi_dma_awvalid,
     input  wire        m_axi_dma_awready,
     output wire [63:0] m_axi_dma_wdata,
@@ -161,20 +175,22 @@ module kv260_gamecube_bd_wrapper (
     output wire        m_axi_dma_wlast,
     output wire        m_axi_dma_wvalid,
     input  wire        m_axi_dma_wready,
-    input  wire [3:0]  m_axi_dma_bid,
+    input  wire [5:0]  m_axi_dma_bid,
     input  wire [1:0]  m_axi_dma_bresp,
     input  wire        m_axi_dma_bvalid,
     output wire        m_axi_dma_bready,
-    output wire [3:0]  m_axi_dma_arid,
+    output wire [5:0]  m_axi_dma_arid,
     output wire [31:0] m_axi_dma_araddr,
     output wire [7:0]  m_axi_dma_arlen,
     output wire [2:0]  m_axi_dma_arsize,
     output wire [1:0]  m_axi_dma_arburst,
+    output wire        m_axi_dma_arlock,
     output wire [3:0]  m_axi_dma_arcache,
     output wire [2:0]  m_axi_dma_arprot,
+    output wire [3:0]  m_axi_dma_arqos,
     output wire        m_axi_dma_arvalid,
     input  wire        m_axi_dma_arready,
-    input  wire [3:0]  m_axi_dma_rid,
+    input  wire [5:0]  m_axi_dma_rid,
     input  wire [1:0]  m_axi_dma_rresp,
     input  wire [63:0] m_axi_dma_rdata,
     input  wire        m_axi_dma_rlast,
@@ -197,6 +213,40 @@ module kv260_gamecube_bd_wrapper (
     (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 dp_audio TREADY" *)
     input  wire        dp_s_axis_audio_tready
 );
+    // Tie-off AXI4 LOCK/QOS and zero-extend 4-bit internal IDs to ZynqMP S_AXI_HP*_FPD 6-bit IDs
+    wire [3:0] mem_awid_4, mem_arid_4;
+    wire [3:0] dp_awid_4,  dp_arid_4;
+    wire [3:0] gx_awid_4,  gx_arid_4;
+    wire [3:0] dma_awid_4, dma_arid_4;
+
+    assign m_axi_mem_awid   = {2'b00, mem_awid_4};
+    assign m_axi_mem_arid   = {2'b00, mem_arid_4};
+    assign m_axi_mem_awlock = 1'b0;
+    assign m_axi_mem_arlock = 1'b0;
+    assign m_axi_mem_awqos  = 4'd0;
+    assign m_axi_mem_arqos  = 4'd0;
+
+    assign m_axi_dp_awid    = {2'b00, dp_awid_4};
+    assign m_axi_dp_arid    = {2'b00, dp_arid_4};
+    assign m_axi_dp_awlock  = 1'b0;
+    assign m_axi_dp_arlock  = 1'b0;
+    assign m_axi_dp_awqos   = 4'd0;
+    assign m_axi_dp_arqos   = 4'd0;
+
+    assign m_axi_gx_awid    = {2'b00, gx_awid_4};
+    assign m_axi_gx_arid    = {2'b00, gx_arid_4};
+    assign m_axi_gx_awlock  = 1'b0;
+    assign m_axi_gx_arlock  = 1'b0;
+    assign m_axi_gx_awqos   = 4'd0;
+    assign m_axi_gx_arqos   = 4'd0;
+
+    assign m_axi_dma_awid   = {2'b00, dma_awid_4};
+    assign m_axi_dma_arid   = {2'b00, dma_arid_4};
+    assign m_axi_dma_awlock = 1'b0;
+    assign m_axi_dma_arlock = 1'b0;
+    assign m_axi_dma_awqos  = 4'd0;
+    assign m_axi_dma_arqos  = 4'd0;
+
     kv260_gamecube_bd_top u_top (
         .pl_clk0                (pl_clk0),
         .pl_clk1                (pl_clk1),
@@ -222,7 +272,7 @@ module kv260_gamecube_bd_wrapper (
         .s_axi_rresp            (s_axi_rresp),
         .s_axi_rvalid           (s_axi_rvalid),
         .s_axi_rready           (s_axi_rready),
-        .m_axi_mem_awid         (m_axi_mem_awid),
+        .m_axi_mem_awid         (mem_awid_4),
         .m_axi_mem_awaddr       (m_axi_mem_awaddr),
         .m_axi_mem_awlen        (m_axi_mem_awlen),
         .m_axi_mem_awsize       (m_axi_mem_awsize),
@@ -236,11 +286,11 @@ module kv260_gamecube_bd_wrapper (
         .m_axi_mem_wlast        (m_axi_mem_wlast),
         .m_axi_mem_wvalid       (m_axi_mem_wvalid),
         .m_axi_mem_wready       (m_axi_mem_wready),
-        .m_axi_mem_bid          (m_axi_mem_bid),
+        .m_axi_mem_bid          (m_axi_mem_bid[3:0]),
         .m_axi_mem_bresp        (m_axi_mem_bresp),
         .m_axi_mem_bvalid       (m_axi_mem_bvalid),
         .m_axi_mem_bready       (m_axi_mem_bready),
-        .m_axi_mem_arid         (m_axi_mem_arid),
+        .m_axi_mem_arid         (mem_arid_4),
         .m_axi_mem_araddr       (m_axi_mem_araddr),
         .m_axi_mem_arlen        (m_axi_mem_arlen),
         .m_axi_mem_arsize       (m_axi_mem_arsize),
@@ -249,13 +299,13 @@ module kv260_gamecube_bd_wrapper (
         .m_axi_mem_arprot       (m_axi_mem_arprot),
         .m_axi_mem_arvalid      (m_axi_mem_arvalid),
         .m_axi_mem_arready      (m_axi_mem_arready),
-        .m_axi_mem_rid          (m_axi_mem_rid),
+        .m_axi_mem_rid          (m_axi_mem_rid[3:0]),
         .m_axi_mem_rresp        (m_axi_mem_rresp),
         .m_axi_mem_rdata        (m_axi_mem_rdata),
         .m_axi_mem_rlast        (m_axi_mem_rlast),
         .m_axi_mem_rvalid       (m_axi_mem_rvalid),
         .m_axi_mem_rready       (m_axi_mem_rready),
-        .m_axi_dp_awid          (m_axi_dp_awid),
+        .m_axi_dp_awid          (dp_awid_4),
         .m_axi_dp_awaddr        (m_axi_dp_awaddr),
         .m_axi_dp_awlen         (m_axi_dp_awlen),
         .m_axi_dp_awsize        (m_axi_dp_awsize),
@@ -269,11 +319,11 @@ module kv260_gamecube_bd_wrapper (
         .m_axi_dp_wlast         (m_axi_dp_wlast),
         .m_axi_dp_wvalid        (m_axi_dp_wvalid),
         .m_axi_dp_wready        (m_axi_dp_wready),
-        .m_axi_dp_bid           (m_axi_dp_bid),
+        .m_axi_dp_bid           (m_axi_dp_bid[3:0]),
         .m_axi_dp_bresp         (m_axi_dp_bresp),
         .m_axi_dp_bvalid        (m_axi_dp_bvalid),
         .m_axi_dp_bready        (m_axi_dp_bready),
-        .m_axi_dp_arid          (m_axi_dp_arid),
+        .m_axi_dp_arid          (dp_arid_4),
         .m_axi_dp_araddr        (m_axi_dp_araddr),
         .m_axi_dp_arlen         (m_axi_dp_arlen),
         .m_axi_dp_arsize        (m_axi_dp_arsize),
@@ -282,13 +332,13 @@ module kv260_gamecube_bd_wrapper (
         .m_axi_dp_arprot        (m_axi_dp_arprot),
         .m_axi_dp_arvalid       (m_axi_dp_arvalid),
         .m_axi_dp_arready       (m_axi_dp_arready),
-        .m_axi_dp_rid           (m_axi_dp_rid),
+        .m_axi_dp_rid           (m_axi_dp_rid[3:0]),
         .m_axi_dp_rresp         (m_axi_dp_rresp),
         .m_axi_dp_rdata         (m_axi_dp_rdata),
         .m_axi_dp_rlast         (m_axi_dp_rlast),
         .m_axi_dp_rvalid        (m_axi_dp_rvalid),
         .m_axi_dp_rready        (m_axi_dp_rready),
-        .m_axi_gx_awid          (m_axi_gx_awid),
+        .m_axi_gx_awid          (gx_awid_4),
         .m_axi_gx_awaddr        (m_axi_gx_awaddr),
         .m_axi_gx_awlen         (m_axi_gx_awlen),
         .m_axi_gx_awsize        (m_axi_gx_awsize),
@@ -302,11 +352,11 @@ module kv260_gamecube_bd_wrapper (
         .m_axi_gx_wlast         (m_axi_gx_wlast),
         .m_axi_gx_wvalid        (m_axi_gx_wvalid),
         .m_axi_gx_wready        (m_axi_gx_wready),
-        .m_axi_gx_bid           (m_axi_gx_bid),
+        .m_axi_gx_bid           (m_axi_gx_bid[3:0]),
         .m_axi_gx_bresp         (m_axi_gx_bresp),
         .m_axi_gx_bvalid        (m_axi_gx_bvalid),
         .m_axi_gx_bready        (m_axi_gx_bready),
-        .m_axi_gx_arid          (m_axi_gx_arid),
+        .m_axi_gx_arid          (gx_arid_4),
         .m_axi_gx_araddr        (m_axi_gx_araddr),
         .m_axi_gx_arlen         (m_axi_gx_arlen),
         .m_axi_gx_arsize        (m_axi_gx_arsize),
@@ -315,13 +365,13 @@ module kv260_gamecube_bd_wrapper (
         .m_axi_gx_arprot        (m_axi_gx_arprot),
         .m_axi_gx_arvalid       (m_axi_gx_arvalid),
         .m_axi_gx_arready       (m_axi_gx_arready),
-        .m_axi_gx_rid           (m_axi_gx_rid),
+        .m_axi_gx_rid           (m_axi_gx_rid[3:0]),
         .m_axi_gx_rresp         (m_axi_gx_rresp),
         .m_axi_gx_rdata         (m_axi_gx_rdata),
         .m_axi_gx_rlast         (m_axi_gx_rlast),
         .m_axi_gx_rvalid        (m_axi_gx_rvalid),
         .m_axi_gx_rready        (m_axi_gx_rready),
-        .m_axi_dma_awid         (m_axi_dma_awid),
+        .m_axi_dma_awid         (dma_awid_4),
         .m_axi_dma_awaddr       (m_axi_dma_awaddr),
         .m_axi_dma_awlen        (m_axi_dma_awlen),
         .m_axi_dma_awsize       (m_axi_dma_awsize),
@@ -335,11 +385,11 @@ module kv260_gamecube_bd_wrapper (
         .m_axi_dma_wlast        (m_axi_dma_wlast),
         .m_axi_dma_wvalid       (m_axi_dma_wvalid),
         .m_axi_dma_wready       (m_axi_dma_wready),
-        .m_axi_dma_bid          (m_axi_dma_bid),
+        .m_axi_dma_bid          (m_axi_dma_bid[3:0]),
         .m_axi_dma_bresp        (m_axi_dma_bresp),
         .m_axi_dma_bvalid       (m_axi_dma_bvalid),
         .m_axi_dma_bready       (m_axi_dma_bready),
-        .m_axi_dma_arid         (m_axi_dma_arid),
+        .m_axi_dma_arid         (dma_arid_4),
         .m_axi_dma_araddr       (m_axi_dma_araddr),
         .m_axi_dma_arlen        (m_axi_dma_arlen),
         .m_axi_dma_arsize       (m_axi_dma_arsize),
@@ -348,7 +398,7 @@ module kv260_gamecube_bd_wrapper (
         .m_axi_dma_arprot       (m_axi_dma_arprot),
         .m_axi_dma_arvalid      (m_axi_dma_arvalid),
         .m_axi_dma_arready      (m_axi_dma_arready),
-        .m_axi_dma_rid          (m_axi_dma_rid),
+        .m_axi_dma_rid          (m_axi_dma_rid[3:0]),
         .m_axi_dma_rresp        (m_axi_dma_rresp),
         .m_axi_dma_rdata        (m_axi_dma_rdata),
         .m_axi_dma_rlast        (m_axi_dma_rlast),

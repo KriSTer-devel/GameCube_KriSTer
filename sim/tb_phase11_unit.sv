@@ -70,7 +70,7 @@ module tb_phase11_unit
         .out_r(tev_or), .out_g(tev_og), .out_b(tev_ob), .out_a(tev_oa),
         .out_ztex(tev_ztex),
         .tex_req_valid(tex_req_v), .tex_req_map(tex_req_m),
-        .tex_req_u(tex_req_u), .tex_req_v(tex_req_v_c),
+        .tex_req_u(tex_req_u), .tex_req_v(tex_req_v_c), .tex_req_lod(),
         .tex_resp_valid(1'b0), .tex_resp_r(8'd0), .tex_resp_g(8'd0), .tex_resp_b(8'd0), .tex_resp_a(8'd0),
         .dbg_tev_st     ()
     );

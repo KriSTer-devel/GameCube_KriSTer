@@ -34,7 +34,7 @@ ALL_RTL    := $(PKG_SV) $(GEKKO_SV) $(FLIPPER_SV) $(TOP_SV)
 
 .PHONY: all check lint clean \
         run_phase13_audio run_phase13_gx run_phase13_speed \
-        run_phase12_unit run_phase11_unit run_phase10_unit run_phase14_sky_ocean run_phase14_pe_finish run_phase14_soft_reset run_phase15_exi_memcard run_phase15_sky_ocean
+        run_phase12_unit run_phase11_unit run_phase10_unit run_phase14_sky_ocean run_phase14_pe_finish run_phase14_soft_reset run_phase15_exi_memcard run_phase15_sky_ocean run_phase16_gx_drawdone run_phase19_batch1 run_phase19_wave1
 
 all: check
 
@@ -222,4 +222,34 @@ obj_phase16_gx_drawdone/Vgamecube_top: $(VINC)/verilated.cpp $(ALL_RTL) tb_phase
 
 run_phase16_gx_drawdone: obj_phase16_gx_drawdone/Vgamecube_top
 	./obj_phase16_gx_drawdone/Vgamecube_top
+
+# -----------------------------------------------------------------------------
+# Phase 19 / Wave 1 Batch 1 Verification Gate (3D->2D J2D, RPTR Reset Drain,
+# EFB RGBA6/RGB8 + 640x480 AWLEN=3 Burst Copy, C3 EXI Font DMA + C1 BVALID Snoop)
+# -----------------------------------------------------------------------------
+obj_phase19_batch1/Vgamecube_top: $(VINC)/verilated.cpp $(ALL_RTL) tb_phase19_batch1.cpp common/axi4_ddr4_model.hpp
+	$(VERILATOR) $(VFLAGS) --Mdir obj_phase19_batch1 --top-module gamecube_top \
+		-GENABLE_VI_DMA=0 -GVI_PIX_DIV=4 -GAI_DIV_48KHZ=2250 -GAI_DIV_32KHZ=3375 \
+		-GAI_FRAC_EN=0 -GTB_CLK_DIV=3 -GRTC_CLK_DIV=108000000 \
+		-CFLAGS "-std=c++17 -O2 -I$(CURDIR)" \
+		$(ALL_RTL) tb_phase19_batch1.cpp
+	$(MAKE) -C obj_phase19_batch1 -f Vgamecube_top.mk VERILATOR_ROOT=$(VROOT) CXX=$(CXX) LINK=$(CXX) -j $(JOBS)
+
+run_phase19_batch1: obj_phase19_batch1/Vgamecube_top
+	./obj_phase19_batch1/Vgamecube_top
+
+# -----------------------------------------------------------------------------
+# Phase 19 / Wave 1 Batch 2 Verification Gate (S3 Bilinear+Burst+Mip,
+# S4 2-Cycle LUT Fog+Fast TEV+Early-Z, S6 L2 Write-Update+I$ Burst+DI Range+Fast FPU)
+# -----------------------------------------------------------------------------
+obj_phase19_wave1/Vgamecube_top: $(VINC)/verilated.cpp $(ALL_RTL) tb_phase19_wave1.cpp common/axi4_ddr4_model.hpp
+	$(VERILATOR) $(VFLAGS) --Mdir obj_phase19_wave1 --top-module gamecube_top \
+		-GENABLE_VI_DMA=0 -GVI_PIX_DIV=4 -GAI_DIV_48KHZ=2250 -GAI_DIV_32KHZ=3375 \
+		-GAI_FRAC_EN=0 -GTB_CLK_DIV=3 -GRTC_CLK_DIV=108000000 \
+		-CFLAGS "-std=c++17 -O2 -I$(CURDIR)" \
+		$(ALL_RTL) tb_phase19_wave1.cpp
+	$(MAKE) -C obj_phase19_wave1 -f Vgamecube_top.mk VERILATOR_ROOT=$(VROOT) CXX=$(CXX) LINK=$(CXX) -j $(JOBS)
+
+run_phase19_wave1: obj_phase19_wave1/Vgamecube_top
+	./obj_phase19_wave1/Vgamecube_top
 

@@ -330,10 +330,17 @@ module kv260_gamecube_bd_top (
     reg        axi_err_sticky;
     reg [31:0] gc_insns_cnt;
 
-    // 64-byte EXI UART Ring FIFO (for OSReport console output to ag_gc_host)
-    reg [7:0]  uart_fifo [0:63];
+    // 64-byte EXI UART Ring FIFO (reset-free Distributed LUTRAM -> reclaims 512 FFs!)
+    (* ram_style = "distributed" *) reg [7:0] uart_fifo [0:63];
     reg [5:0]  uart_wr_ptr, uart_rd_ptr;
     wire       uart_has_data = (uart_wr_ptr != uart_rd_ptr);
+    wire       uart_push     = uart_valid && ((uart_wr_ptr + 6'd1) != uart_rd_ptr);
+    wire [7:0] uart_rd_byte  = uart_fifo[uart_rd_ptr];
+
+    always @(posedge clk_gc) begin
+        if (uart_push)
+            uart_fifo[uart_wr_ptr] <= uart_char;
+    end
 
     // GameCube Core Signals
     wire [31:0] gc_axi_awaddr, gc_axi_araddr;
@@ -507,11 +514,9 @@ module kv260_gamecube_bd_top (
                 (m_axi_dma_rvalid && m_axi_dma_rresp != 2'b00))
                 axi_err_sticky <= 1'b1;
 
-            // Capture EXI UART chars into 64B ring buffer
-            if (uart_valid && ((uart_wr_ptr + 6'd1) != uart_rd_ptr)) begin
-                uart_fifo[uart_wr_ptr] <= uart_char;
+            // Advance EXI UART ring buffer write pointer (storage written in reset-free DistRAM block above)
+            if (uart_push)
                 uart_wr_ptr <= uart_wr_ptr + 6'd1;
-            end
 
             // AXI4-Lite Write Capture
             if (s_axi_awvalid && s_axi_awready) begin
@@ -585,7 +590,7 @@ module kv260_gamecube_bd_top (
                     6'h10: s_axi_rdata <= {16'd0, rom_addr_r};
                     6'h12: begin // 0x48 REG_UART_FIFO (pop on read!)
                         if (uart_has_data) begin
-                            s_axi_rdata <= {23'd0, 1'b1, uart_fifo[uart_rd_ptr]};
+                            s_axi_rdata <= {23'd0, 1'b1, uart_rd_byte};
                             uart_rd_ptr <= uart_rd_ptr + 6'd1;
                         end else begin
                             s_axi_rdata <= 32'd0;

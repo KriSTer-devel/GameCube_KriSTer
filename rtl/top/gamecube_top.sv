@@ -225,11 +225,16 @@ module gamecube_top
     logic        dbg_dl_active, dbg_tri_vreg;
     logic [24:0] dbg_cp_rptr_w, dbg_cp_wptr_w;
     logic [15:0] dbg_pe_finish_cnt;
-    logic        cpu_bus_req, cpu_bus_we, cpu_bus_cached, cpu_bus_ready;
+    logic        cpu_bus_req, cpu_bus_we, cpu_bus_cached, cpu_bus_is_inst, cpu_bus_ready;
     logic [2:0]  cpu_bus_size;
     logic [31:0] cpu_bus_addr, cpu_bus_wdata, cpu_bus_rdata;
     logic        cpu_inval_en;
     logic [24:0] cpu_inval_addr;
+    logic        l2_ic_burst_valid;
+    logic [1:0]  l2_ic_burst_idx;
+    logic [63:0] l2_ic_burst_data64;
+    logic        l2_di_ic_inval_en, l2_di_ic_inval_all;
+    logic [24:5] l2_di_ic_inval_addr;
 
     logic        wgp_wr_en, wgp_wr_ready, wgp_flush, wgp_burst32;
     logic [2:0]  wgp_wr_size;
@@ -267,18 +272,25 @@ module gamecube_top
         .bus_size     (cpu_bus_size),
         .bus_addr         (cpu_bus_addr),
         .bus_cached       (cpu_bus_cached),
+        .bus_is_inst      (cpu_bus_is_inst),
         .cache_inval_en   (cpu_inval_en),
         .cache_inval_addr (cpu_inval_addr),
         .dma_snoop_en     (l2_snoop_inval),
         .dma_snoop_addr   (l2_snoop_addr),
-        .cache_inval_all  (di_cache_inval_req),
+        .cache_inval_all  (l2_di_ic_inval_all),
+        .di_ic_inval_en   (l2_di_ic_inval_en),
+        .di_ic_inval_addr (l2_di_ic_inval_addr),
+        .ic_burst_valid   (l2_ic_burst_valid),
+        .ic_burst_idx     (l2_ic_burst_idx),
+        .ic_burst_data64  (l2_ic_burst_data64),
+        .l2_wr_posted     (l2_wr_posted),
         .bus_wdata        (cpu_bus_wdata),
         .bus_ready    (cpu_bus_ready),
         .bus_rdata    (cpu_bus_rdata),
         .wgp_wr_en    (wgp_wr_en),
         .wgp_wr_size  (wgp_wr_size),
         .wgp_wr_data  (wgp_wr_data),
-        .wgp_wr_ready (wgp_wr_ready && !l2_wr_posted),
+        .wgp_wr_ready (wgp_wr_ready),
         .wgp_not_empty(wgp_not_empty),
         .wgp_flush    (wgp_flush),
         .dbg_pc       (dbg_pc),
@@ -293,10 +305,11 @@ module gamecube_top
     // -------------------------------------------------------------------------
     // Gekko 128-Byte Write-Gather Pipe -> GX Command Processor
     // -------------------------------------------------------------------------
-    logic        wgp_dma_req, wgp_dma_we, wgp_dma_ready;
-    logic [24:0] wgp_dma_addr;
-    logic [31:0] wgp_dma_wdata;
-    logic        cp_ring_full;
+    logic         wgp_dma_req, wgp_dma_we, wgp_dma_burst, wgp_dma_ready;
+    logic [24:0]  wgp_dma_addr;
+    logic [31:0]  wgp_dma_wdata;
+    logic [255:0] wgp_dma_wdata256;
+    logic         cp_ring_full;
 
     gekko_wgp u_wgp (
         .clk           (clk),
@@ -311,8 +324,10 @@ module gamecube_top
         .cp_ring_full  (cp_ring_full),
         .dma_req       (wgp_dma_req),
         .dma_we        (wgp_dma_we),
+        .dma_burst     (wgp_dma_burst),
         .dma_addr      (wgp_dma_addr),
         .dma_wdata     (wgp_dma_wdata),
+        .dma_wdata256  (wgp_dma_wdata256),
         .dma_ready     (wgp_dma_ready),
         .burst32_pulse (wgp_burst32),
         .wgp_level     (wgp_level),
@@ -401,6 +416,16 @@ module gamecube_top
             mux_rdata32 = 32'd0;
     end
 
+    // Only drain posted CPU MEM1 writes before DMA-kick MMIO writes (CP, DSP, DI, EXI);
+    // all MMIO reads and non-DMA writes (PE, VI, PI, MI, SI, AI) proceed with zero stall!
+    wire mmio_is_dma_kick = cpu_bus_we && (
+        (mmio_addr16[15:12] == 4'h0) ||       // CP
+        (mmio_addr16[15:12] == 4'h5) ||       // DSP
+        (mmio_addr16[15:10] == 6'b0110_00) || // DI
+        (mmio_addr16[15:10] == 6'b0110_10)    // EXI
+    );
+    wire mmio_posted_ok = !mmio_is_dma_kick || !l2_wr_posted;
+
     // Drive sub-block requests cleanly (1 cycle for 32-bit/16-bit native; 2 cycles for 32-bit on 16-bit block)
     always_comb begin
         sub_req     = 1'b0;
@@ -409,7 +434,7 @@ module gamecube_top
         sub_wdata16 = cpu_bus_wdata[15:0];
         sub_wdata32 = cpu_bus_wdata;
 
-        if (mb_st == MB_IDLE && cpu_bus_req && is_mmio_space && !mmio_done_r && !l2_wr_posted) begin
+        if (mb_st == MB_IDLE && cpu_bus_req && is_mmio_space && !mmio_done_r && mmio_posted_ok) begin
             sub_req = 1'b1;
             if (mmio_is_16bit_blk && cpu_bus_size == 3'd4) begin
                 sub_off     = {mmio_addr16[11:2], 2'b00};
@@ -435,7 +460,7 @@ module gamecube_top
             mmio_done_r <= 1'b0;
             case (mb_st)
                 MB_IDLE: begin
-                    if (cpu_bus_req && is_mmio_space && !mmio_done_r && !l2_wr_posted) begin
+                    if (cpu_bus_req && is_mmio_space && !mmio_done_r && mmio_posted_ok) begin
                         if (mmio_is_16bit_blk && cpu_bus_size == 3'd4) begin
                             mmio_hi16_r <= mux_rdata16;
                             mb_st       <= MB_LO16;
@@ -484,15 +509,17 @@ module gamecube_top
     logic [24:0] vi_dma_addr;
     logic [31:0] vi_dma_rdata;
 
-    logic        gx_dma_req, gx_dma_we, gx_dma_ready;
-    logic [24:0] gx_dma_addr;
-    logic [31:0] gx_dma_wdata, gx_dma_rdata;
+    logic         gx_dma_req, gx_dma_we, gx_dma_burst, gx_dma_ready;
+    logic [24:0]  gx_dma_addr;
+    logic [31:0]  gx_dma_wdata, gx_dma_rdata;
+    logic [255:0] gx_dma_wdata256;
 
-    // 2-Way GX DMA Arbiter -> flipper_mi Master 1 (HP2, same port as CP Ring FIFO reads -> strict AXI4 ordering!)
-    logic        mi_gx_req, mi_gx_we, mi_gx_ready;
-    logic [24:0] mi_gx_addr;
-    logic [31:0] mi_gx_wdata, mi_gx_rdata;
-    logic [1:0]  gx_dma_owner; // 0=idle, 1=WGP, 2=EFB
+    // 2-Way Zero-Bubble GX DMA Arbiter -> flipper_mi Master 1 (HP2, same port as CP Ring FIFO reads -> strict AXI4 ordering!)
+    logic         mi_gx_req, mi_gx_we, mi_gx_burst, mi_gx_snoop_skip, mi_gx_ready, mi_gx_wr_outstanding;
+    logic [24:0]  mi_gx_addr;
+    logic [31:0]  mi_gx_wdata, mi_gx_rdata;
+    logic [255:0] mi_gx_wdata256;
+    logic [1:0]   gx_dma_owner; // 0=idle, 1=WGP, 2=EFB
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -505,29 +532,41 @@ module gamecube_top
         end
     end
 
-    assign mi_gx_req     = (gx_dma_owner == 2'd1) ? wgp_dma_req   :
-                           (gx_dma_owner == 2'd2) ? gx_dma_req    : 1'b0;
-    assign mi_gx_we      = (gx_dma_owner == 2'd1) ? wgp_dma_we    :
-                           (gx_dma_owner == 2'd2) ? gx_dma_we     : 1'b0;
-    assign mi_gx_addr    = (gx_dma_owner == 2'd1) ? wgp_dma_addr  :
-                           (gx_dma_owner == 2'd2) ? gx_dma_addr   : 25'd0;
-    assign mi_gx_wdata   = (gx_dma_owner == 2'd1) ? wgp_dma_wdata :
-                           (gx_dma_owner == 2'd2) ? gx_dma_wdata  : 32'd0;
-    assign wgp_dma_ready = (gx_dma_owner == 2'd1) && mi_gx_ready;
-    assign gx_dma_ready  = (gx_dma_owner == 2'd2) && mi_gx_ready;
-    assign gx_dma_rdata  = mi_gx_rdata;
+    wire [1:0] eff_gx_dma_owner = (gx_dma_owner != 2'd0) ? gx_dma_owner :
+                                  wgp_dma_req            ? 2'd1 :
+                                  gx_dma_req             ? 2'd2 : 2'd0;
 
-    logic        gx_rd_req, gx_rd_ready;
+    assign mi_gx_req        = (eff_gx_dma_owner == 2'd1) ? wgp_dma_req      :
+                              (eff_gx_dma_owner == 2'd2) ? gx_dma_req       : 1'b0;
+    assign mi_gx_we         = (eff_gx_dma_owner == 2'd1) ? wgp_dma_we       :
+                              (eff_gx_dma_owner == 2'd2) ? gx_dma_we        : 1'b0;
+    assign mi_gx_burst      = (eff_gx_dma_owner == 2'd1) ? wgp_dma_burst    :
+                              (eff_gx_dma_owner == 2'd2) ? gx_dma_burst     : 1'b0;
+    assign mi_gx_snoop_skip = (eff_gx_dma_owner == 2'd1); // WGP ring buffer is write-only by CPU (uncached WPAR)
+    assign mi_gx_addr       = (eff_gx_dma_owner == 2'd1) ? wgp_dma_addr     :
+                              (eff_gx_dma_owner == 2'd2) ? gx_dma_addr      : 25'd0;
+    assign mi_gx_wdata      = (eff_gx_dma_owner == 2'd1) ? wgp_dma_wdata    :
+                              (eff_gx_dma_owner == 2'd2) ? gx_dma_wdata     : 32'd0;
+    assign mi_gx_wdata256   = (eff_gx_dma_owner == 2'd1) ? wgp_dma_wdata256 :
+                              (eff_gx_dma_owner == 2'd2) ? gx_dma_wdata256  : 256'd0;
+    assign wgp_dma_ready    = (gx_dma_owner == 2'd1) && mi_gx_ready;
+    assign gx_dma_ready     = (gx_dma_owner == 2'd2) && mi_gx_ready;
+    assign gx_dma_rdata     = mi_gx_rdata;
+
+    logic        gx_rd_req, gx_rd_burst, gx_rd_ready;
     logic [2:0]  gx_rd_size;
     logic [24:0] gx_rd_addr;
     logic [31:0] gx_rd_rdata;
+    logic [63:0] gx_rd_rdata64;
+    logic        gx_rd_burst_valid;
+    logic [1:0]  gx_rd_burst_idx;
     assign gx_rd_size = 3'd4;
 
-    // 2-Way MEM1 Read Arbiter for GX (TEX priority > CP DisplayList/Index)
-    logic        tex_dma_req, tex_dma_ready;
+    // 2-Way MEM1 Read Arbiter for GX (TEX priority > CP DisplayList/Index/Ring)
+    logic        tex_dma_req, tex_dma_burst, tex_dma_ready, tex_dma_burst_valid;
     logic [24:0] tex_dma_addr;
     logic [31:0] tex_dma_rdata;
-    logic        cp_rd_req, cp_rd_ready;
+    logic        cp_rd_req, cp_rd_burst, cp_rd_ready, cp_rd_burst_valid;
     logic [24:0] cp_rd_addr;
     logic [31:0] cp_rd_rdata;
     logic [1:0]  gx_rd_owner; // 0=idle, 1=tex, 2=cp
@@ -545,16 +584,22 @@ module gamecube_top
         end
     end
 
-    assign gx_rd_req     = (gx_rd_owner == 2'd1) ? tex_dma_req :
-                           (gx_rd_owner == 2'd2) ? cp_rd_req   :
-                           (tex_dma_req | cp_rd_req);
-    assign gx_rd_addr    = (gx_rd_owner == 2'd1) ? tex_dma_addr :
-                           (gx_rd_owner == 2'd2) ? cp_rd_addr   :
-                           (tex_dma_req ? tex_dma_addr : cp_rd_addr);
-    assign tex_dma_ready = (gx_rd_owner == 2'd1) && gx_rd_ready;
-    assign cp_rd_ready   = (gx_rd_owner == 2'd2) && gx_rd_ready;
-    assign tex_dma_rdata = gx_rd_rdata;
-    assign cp_rd_rdata   = gx_rd_rdata;
+    wire [1:0] eff_gx_rd_owner = (gx_rd_owner != 2'd0) ? gx_rd_owner :
+                                 tex_dma_req           ? 2'd1 :
+                                 cp_rd_req             ? 2'd2 : 2'd0;
+
+    assign gx_rd_req           = (eff_gx_rd_owner == 2'd1) ? tex_dma_req   :
+                                 (eff_gx_rd_owner == 2'd2) ? cp_rd_req     : 1'b0;
+    assign gx_rd_burst         = (eff_gx_rd_owner == 2'd1) ? tex_dma_burst :
+                                 (eff_gx_rd_owner == 2'd2) ? cp_rd_burst   : 1'b0;
+    assign gx_rd_addr          = (eff_gx_rd_owner == 2'd1) ? tex_dma_addr  :
+                                 (eff_gx_rd_owner == 2'd2) ? cp_rd_addr    : 25'd0;
+    assign tex_dma_ready       = (gx_rd_owner == 2'd1) && gx_rd_ready;
+    assign tex_dma_burst_valid = (gx_rd_owner == 2'd1) && gx_rd_burst_valid;
+    assign cp_rd_ready         = (gx_rd_owner == 2'd2) && gx_rd_ready;
+    assign cp_rd_burst_valid   = (gx_rd_owner == 2'd2) && gx_rd_burst_valid;
+    assign tex_dma_rdata       = gx_rd_rdata;
+    assign cp_rd_rdata         = gx_rd_rdata;
 
     // 3-Way System DMA Arbiter -> flipper_mi Master 3 (HP3: DSP/ARAM > EXI/MemCard > DI)
     logic        dsp_dma_req, dsp_dma_we, dsp_dma_ready;
@@ -616,15 +661,19 @@ module gamecube_top
     gekko_l2_cache u_l2_cache (
         .clk        (clk),
         .rst_n      (rst_n),
-        .cpu_req    (l2_cpu_req),
-        .cpu_we     (cpu_bus_we),
-        .cpu_cached (cpu_bus_cached),
-        .cpu_size   (cpu_bus_size),
-        .cpu_addr   (cpu_bus_addr[24:0]),
-        .cpu_wdata  (cpu_bus_wdata),
-        .cpu_ready  (l2_cpu_ready),
-        .cpu_rdata      (l2_cpu_rdata),
-        .wr_posted_busy (l2_wr_posted),
+        .cpu_req     (l2_cpu_req),
+        .cpu_we      (cpu_bus_we),
+        .cpu_cached  (cpu_bus_cached),
+        .cpu_is_inst (cpu_bus_is_inst),
+        .cpu_size    (cpu_bus_size),
+        .cpu_addr    (cpu_bus_addr[24:0]),
+        .cpu_wdata   (cpu_bus_wdata),
+        .cpu_ready   (l2_cpu_ready),
+        .cpu_rdata       (l2_cpu_rdata),
+        .wr_posted_busy  (l2_wr_posted),
+        .ic_burst_valid  (l2_ic_burst_valid),
+        .ic_burst_idx    (l2_ic_burst_idx),
+        .ic_burst_data64 (l2_ic_burst_data64),
         .cpu_inval_en     (cpu_inval_en),
         .cpu_inval_addr   (cpu_inval_addr),
         .snoop_inval_en   (l2_snoop_inval),
@@ -633,6 +682,9 @@ module gamecube_top
         .di_inval_addr    (di_cache_inval_addr),
         .di_inval_len     (di_cache_inval_len),
         .di_inval_done    (di_cache_inval_done),
+        .di_ic_inval_en   (l2_di_ic_inval_en),
+        .di_ic_inval_addr (l2_di_ic_inval_addr),
+        .di_ic_inval_all  (l2_di_ic_inval_all),
         .mi_req            (mi_cpu_req),
         .mi_we             (mi_cpu_we),
         .mi_burst          (mi_cpu_burst),
@@ -664,17 +716,25 @@ module gamecube_top
         .vi_addr        (vi_dma_addr),
         .vi_ready       (vi_dma_ready),
         .vi_rdata       (vi_dma_rdata),
-        .gx_req         (mi_gx_req),
-        .gx_we          (mi_gx_we),
-        .gx_addr        (mi_gx_addr),
-        .gx_wdata       (mi_gx_wdata),
-        .gx_ready       (mi_gx_ready),
-        .gx_rdata       (mi_gx_rdata),
-        .gx_rd_req      (gx_rd_req),
-        .gx_rd_size     (gx_rd_size),
-        .gx_rd_addr     (gx_rd_addr),
-        .gx_rd_ready    (gx_rd_ready),
-        .gx_rd_rdata    (gx_rd_rdata),
+        .gx_req            (mi_gx_req),
+        .gx_we             (mi_gx_we),
+        .gx_burst          (mi_gx_burst),
+        .gx_snoop_skip     (mi_gx_snoop_skip),
+        .gx_addr           (mi_gx_addr),
+        .gx_wdata          (mi_gx_wdata),
+        .gx_wdata256       (mi_gx_wdata256),
+        .gx_ready          (mi_gx_ready),
+        .gx_rdata          (mi_gx_rdata),
+        .gx_wr_outstanding (mi_gx_wr_outstanding),
+        .gx_rd_req         (gx_rd_req),
+        .gx_rd_burst       (gx_rd_burst),
+        .gx_rd_size        (gx_rd_size),
+        .gx_rd_addr        (gx_rd_addr),
+        .gx_rd_ready       (gx_rd_ready),
+        .gx_rd_rdata       (gx_rd_rdata),
+        .gx_rd_rdata64     (gx_rd_rdata64),
+        .gx_rd_burst_valid (gx_rd_burst_valid),
+        .gx_rd_burst_idx   (gx_rd_burst_idx),
         .dma_req        (sys_dma_req),
         .dma_we         (sys_dma_we),
         .dma_addr       (sys_dma_addr),
@@ -1041,6 +1101,7 @@ module gamecube_top
     logic [7:0]  tev_ras_r,  tev_ras_g,  tev_ras_b,  tev_ras_a;
     logic [7:0]  tev_ras1_r, tev_ras1_g, tev_ras1_b, tev_ras1_a;
     logic [7:0][23:0] tev_u_texel, tev_v_texel;
+    logic [7:0][3:0]  tev_pix_lod;
     logic [23:0] tev_pix_z;
     logic [7:0]  tev_out_r, tev_out_g, tev_out_b, tev_out_a;
     logic [23:0] tev_out_ztex;
@@ -1048,6 +1109,7 @@ module gamecube_top
     logic        tex_req_valid, tex_resp_valid, tex_busy;
     logic [2:0]  tex_req_map;
     logic signed [23:0] tex_req_u, tex_req_v;
+    logic [3:0]  tex_req_lod;
     logic [7:0]  tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a;
     logic [7:0][10:0] map_width, map_height;
 
@@ -1068,10 +1130,16 @@ module gamecube_top
         .fifo_byte       (wgp_cp_byte),
         .fifo_ready      (wgp_cp_ready),
         .wgp_burst32     (wgp_burst32),
-        .mem_rd_req      (cp_rd_req),
-        .mem_rd_addr     (cp_rd_addr),
-        .mem_rd_ready    (cp_rd_ready),
-        .mem_rd_rdata    (cp_rd_rdata),
+        .mem_rd_req         (cp_rd_req),
+        .mem_rd_addr        (cp_rd_addr),
+        .mem_rd_burst       (cp_rd_burst),
+        .mem_rd_ready       (cp_rd_ready),
+        .mem_rd_rdata       (cp_rd_rdata),
+        .mem_rd_burst_cap   (1'b1),
+        .mem_rd_rdata64     (gx_rd_rdata64),
+        .mem_rd_burst_valid (cp_rd_burst_valid),
+        .mem_rd_burst_idx   (gx_rd_burst_idx),
+        .gx_wr_outstanding  (mi_gx_wr_outstanding),
         .xf_we           (xf_we),
         .xf_addr         (xf_addr),
         .xf_wdata        (xf_wdata),
@@ -1166,28 +1234,34 @@ module gamecube_top
     );
 
     flipper_gx_tex u_gx_tex (
-        .clk         (clk),
-        .rst_n       (rst_n),
-        .bp_we       (bp_we),
-        .bp_reg      (bp_reg),
-        .bp_val      (bp_val),
-        .req_valid   (tex_req_valid),
-        .req_map     (tex_req_map),
-        .req_u       (tex_req_u),
-        .req_v       (tex_req_v),
-        .resp_valid  (tex_resp_valid),
-        .resp_r      (tex_resp_r),
-        .resp_g      (tex_resp_g),
-        .resp_b      (tex_resp_b),
-        .resp_a      (tex_resp_a),
-        .tex_busy    (tex_busy),
-        .map_width   (map_width),
-        .map_height  (map_height),
-        .dma_req     (tex_dma_req),
-        .dma_addr    (tex_dma_addr),
-        .dma_ready   (tex_dma_ready),
-        .dma_rdata   (tex_dma_rdata),
-        .dbg_tex_st  (dbg_tex_st)
+        .clk             (clk),
+        .rst_n           (rst_n),
+        .bp_we           (bp_we),
+        .bp_reg          (bp_reg),
+        .bp_val          (bp_val),
+        .req_valid       (tex_req_valid),
+        .req_map         (tex_req_map),
+        .req_u           (tex_req_u),
+        .req_v           (tex_req_v),
+        .req_lod         (tex_req_lod),
+        .resp_valid      (tex_resp_valid),
+        .resp_r          (tex_resp_r),
+        .resp_g          (tex_resp_g),
+        .resp_b          (tex_resp_b),
+        .resp_a          (tex_resp_a),
+        .tex_busy        (tex_busy),
+        .map_width       (map_width),
+        .map_height      (map_height),
+        .dma_req         (tex_dma_req),
+        .dma_burst       (tex_dma_burst),
+        .dma_addr        (tex_dma_addr),
+        .dma_ready       (tex_dma_ready),
+        .dma_rdata       (tex_dma_rdata),
+        .dma_burst_cap   (1'b1),
+        .dma_rdata64     (gx_rd_rdata64),
+        .dma_burst_valid (tex_dma_burst_valid),
+        .dma_burst_idx   (gx_rd_burst_idx),
+        .dbg_tex_st      (dbg_tex_st)
     );
 
     flipper_gx_tev u_gx_tev (
@@ -1207,6 +1281,7 @@ module gamecube_top
         .ras1_a         (tev_ras1_a),
         .pix_u_texel    (tev_u_texel),
         .pix_v_texel    (tev_v_texel),
+        .pix_lod        (tev_pix_lod),
         .pix_z          (tev_pix_z),
         .out_valid      (tev_out_valid),
         .out_alpha_pass (tev_out_alpha_pass),
@@ -1219,6 +1294,7 @@ module gamecube_top
         .tex_req_map    (tex_req_map),
         .tex_req_u      (tex_req_u),
         .tex_req_v      (tex_req_v),
+        .tex_req_lod    (tex_req_lod),
         .tex_resp_valid (tex_resp_valid),
         .tex_resp_r     (tex_resp_r),
         .tex_resp_g     (tex_resp_g),
@@ -1247,6 +1323,7 @@ module gamecube_top
         .tev_ras1_a         (tev_ras1_a),
         .tev_u_texel        (tev_u_texel),
         .tev_v_texel        (tev_v_texel),
+        .tev_pix_lod        (tev_pix_lod),
         .tev_pix_z          (tev_pix_z),
         .tev_out_valid      (tev_out_valid),
         .tev_out_alpha_pass (tev_out_alpha_pass),
@@ -1280,7 +1357,7 @@ module gamecube_top
         .clear_z            (clear_z),
         .efb_busy           (efb_busy),
         .dbg_efb_st         (dbg_efb_st),
-        .cpu_efb_req        (cpu_bus_req && is_efb_space && !l2_wr_posted),
+        .cpu_efb_req        (cpu_bus_req && is_efb_space),
         .cpu_efb_we         (cpu_bus_we),
         .cpu_efb_addr       (cpu_bus_addr[23:0]),
         .cpu_efb_wdata      (cpu_bus_wdata),
@@ -1288,8 +1365,10 @@ module gamecube_top
         .cpu_efb_rdata      (cpu_efb_rdata),
         .dma_req            (gx_dma_req),
         .dma_we             (gx_dma_we),
+        .dma_burst          (gx_dma_burst),
         .dma_addr           (gx_dma_addr),
         .dma_wdata          (gx_dma_wdata),
+        .dma_wdata256       (gx_dma_wdata256),
         .dma_ready          (gx_dma_ready)
     );
 

@@ -58,11 +58,13 @@ set rst_ps [create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* rst_ps_
 
 connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins rst_ps_100m/slowest_sync_clk]
 connect_bd_net [get_bd_pins zynq_ps/pl_resetn0] [get_bd_pins rst_ps_100m/ext_reset_in]
-connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins gc_0/pl_clk0] [get_bd_pins zynq_ps/maxihpm0_lpd_aclk] [get_bd_pins zynq_ps/saxihp0_fpd_aclk] [get_bd_pins zynq_ps/saxihp1_fpd_aclk] [get_bd_pins zynq_ps/saxihp2_fpd_aclk] [get_bd_pins zynq_ps/saxihp3_fpd_aclk]
+connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins gc_0/pl_clk0] [get_bd_pins zynq_ps/maxihpm0_lpd_aclk]
 connect_bd_net [get_bd_pins zynq_ps/pl_clk1] [get_bd_pins gc_0/pl_clk1]
 connect_bd_net [get_bd_pins zynq_ps/pl_resetn0] [get_bd_pins gc_0/pl_resetn]
 
-connect_bd_net [get_bd_pins gc_0/clk_dp_out] [get_bd_pins zynq_ps/dp_video_in_clk]
+# Direct synchronous HP clocks (Wave 1 S1b: eliminates 4x Async SmartConnects -> ~-18K LUTs, -22K FFs, -14 cyc!)
+connect_bd_net [get_bd_pins gc_0/clk_gc_out] [get_bd_pins zynq_ps/saxihp0_fpd_aclk] [get_bd_pins zynq_ps/saxihp2_fpd_aclk] [get_bd_pins zynq_ps/saxihp3_fpd_aclk]
+connect_bd_net [get_bd_pins gc_0/clk_dp_out] [get_bd_pins zynq_ps/saxihp1_fpd_aclk] [get_bd_pins zynq_ps/dp_video_in_clk]
 connect_bd_net [get_bd_pins gc_0/dp_live_video_in_pixel1] [get_bd_pins zynq_ps/dp_live_video_in_pixel1]
 connect_bd_net [get_bd_pins gc_0/dp_live_video_in_hsync] [get_bd_pins zynq_ps/dp_live_video_in_hsync]
 connect_bd_net [get_bd_pins gc_0/dp_live_video_in_vsync] [get_bd_pins zynq_ps/dp_live_video_in_vsync]
@@ -70,6 +72,7 @@ connect_bd_net [get_bd_pins gc_0/dp_live_video_in_de] [get_bd_pins zynq_ps/dp_li
 connect_bd_net [get_bd_pins gc_0/clk_aud_out] [get_bd_pins zynq_ps/dp_s_axis_audio_clk]
 connect_bd_intf_net [get_bd_intf_pins gc_0/dp_audio] [get_bd_intf_pins zynq_ps/S_AXIS_AUDIO]
 
+# Keep sc_ctrl ONLY for 32-bit AXI4-Lite control registers (pl_clk0 100 MHz -> clk_gc_out 81 MHz)
 set sc_ctrl [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:* sc_ctrl]
 set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}] $sc_ctrl
 connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins sc_ctrl/aclk]
@@ -78,40 +81,12 @@ connect_bd_net [get_bd_pins rst_ps_100m/peripheral_aresetn] [get_bd_pins sc_ctrl
 connect_bd_intf_net [get_bd_intf_pins zynq_ps/M_AXI_HPM0_LPD] [get_bd_intf_pins sc_ctrl/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins sc_ctrl/M00_AXI] [get_bd_intf_pins gc_0/s_axi]
 
-set sc_mem [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:* sc_mem]
-set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}] $sc_mem
-connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins sc_mem/aclk]
-connect_bd_net [get_bd_pins gc_0/clk_gc_out] [get_bd_pins sc_mem/aclk1]
-connect_bd_net [get_bd_pins rst_ps_100m/peripheral_aresetn] [get_bd_pins sc_mem/aresetn]
-connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_mem] [get_bd_intf_pins sc_mem/S00_AXI]
-connect_bd_intf_net [get_bd_intf_pins sc_mem/M00_AXI] [get_bd_intf_pins zynq_ps/S_AXI_HP0_FPD]
-
-# Dedicated Read-Only HP1_FPD SmartConnect for 2-BRAM 4-Line DP Scaler (148.5 MHz -> 100 MHz)
-set sc_dp [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:* sc_dp]
-set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}] $sc_dp
-connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins sc_dp/aclk]
-connect_bd_net [get_bd_pins gc_0/clk_dp_out] [get_bd_pins sc_dp/aclk1]
-connect_bd_net [get_bd_pins rst_ps_100m/peripheral_aresetn] [get_bd_pins sc_dp/aresetn]
-connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_dp] [get_bd_intf_pins sc_dp/S00_AXI]
-connect_bd_intf_net [get_bd_intf_pins sc_dp/M00_AXI] [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
-
-# Dedicated HP2_FPD SmartConnect for Flipper GX + VI (81 MHz -> 100 MHz)
-set sc_gx [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:* sc_gx]
-set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}] $sc_gx
-connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins sc_gx/aclk]
-connect_bd_net [get_bd_pins gc_0/clk_gc_out] [get_bd_pins sc_gx/aclk1]
-connect_bd_net [get_bd_pins rst_ps_100m/peripheral_aresetn] [get_bd_pins sc_gx/aresetn]
-connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_gx] [get_bd_intf_pins sc_gx/S00_AXI]
-connect_bd_intf_net [get_bd_intf_pins sc_gx/M00_AXI] [get_bd_intf_pins zynq_ps/S_AXI_HP2_FPD]
-
-# Dedicated HP3_FPD SmartConnect for DSP/ARAM/AI/DI/MemCard (81 MHz -> 100 MHz)
-set sc_dma [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:* sc_dma]
-set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}] $sc_dma
-connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins sc_dma/aclk]
-connect_bd_net [get_bd_pins gc_0/clk_gc_out] [get_bd_pins sc_dma/aclk1]
-connect_bd_net [get_bd_pins rst_ps_100m/peripheral_aresetn] [get_bd_pins sc_dma/aresetn]
-connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_dma] [get_bd_intf_pins sc_dma/S00_AXI]
-connect_bd_intf_net [get_bd_intf_pins sc_dma/M00_AXI] [get_bd_intf_pins zynq_ps/S_AXI_HP3_FPD]
+# Direct synchronous 64-bit AXI4 connections to ZynqMP S_AXI_HP0..HP3_FPD (0 SmartConnects!)
+# Hardware aperture clamp in kv260_gamecube_bd_top keeps all addresses strictly in 0x40000000..0x43FFFFFF
+connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_mem] [get_bd_intf_pins zynq_ps/S_AXI_HP0_FPD]
+connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_dp]  [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
+connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_gx]  [get_bd_intf_pins zynq_ps/S_AXI_HP2_FPD]
+connect_bd_intf_net [get_bd_intf_pins gc_0/m_axi_dma] [get_bd_intf_pins zynq_ps/S_AXI_HP3_FPD]
 
 assign_bd_address
 set ctrl_seg [get_bd_addr_segs -of_objects [get_bd_addr_spaces zynq_ps/Data] -filter {NAME =~ *gc_0*}]

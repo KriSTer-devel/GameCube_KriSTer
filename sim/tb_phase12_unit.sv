@@ -56,7 +56,7 @@ module tb_phase12_unit
         .tev_pix_valid(tev_pv),
         .tev_ras_r(tev_rr), .tev_ras_g(tev_rg), .tev_ras_b(tev_rb), .tev_ras_a(tev_ra),
         .tev_ras1_r(tev_r1r), .tev_ras1_g(tev_r1g), .tev_ras1_b(tev_r1b), .tev_ras1_a(tev_r1a),
-        .tev_u_texel(tev_u), .tev_v_texel(tev_v), .tev_pix_z(tev_pz),
+        .tev_u_texel(tev_u), .tev_v_texel(tev_v), .tev_pix_lod(), .tev_pix_z(tev_pz),
         .tev_out_valid(tev_ov), .tev_out_alpha_pass(1'b1),
         .tev_out_r(tev_or), .tev_out_g(tev_og), .tev_out_b(tev_ob), .tev_out_a(tev_oa),
         .tev_out_ztex(24'd0),
@@ -72,7 +72,8 @@ module tb_phase12_unit
         .dbg_efb_st     (),
         .cpu_efb_req(cpu_req), .cpu_efb_we(cpu_we), .cpu_efb_addr(cpu_addr),
         .cpu_efb_wdata(cpu_wdata), .cpu_efb_ready(cpu_rdy), .cpu_efb_rdata(cpu_rdata),
-        .dma_req(dma_req), .dma_we(dma_we), .dma_addr(dma_addr), .dma_wdata(dma_wdata), .dma_ready(1'b1)
+        .dma_req(dma_req), .dma_we(dma_we), .dma_burst(), .dma_addr(dma_addr),
+        .dma_wdata(dma_wdata), .dma_wdata256(), .dma_ready(1'b1)
     );
 
     // ---- DUT 2: flipper_gx_xf (X_CL_EMIT guard-band test) ----

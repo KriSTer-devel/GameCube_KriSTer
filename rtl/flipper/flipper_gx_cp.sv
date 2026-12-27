@@ -27,6 +27,22 @@ module gx_sh_poly_ram #(
     assign rdata = mem[raddr];
 endmodule
 
+// Dedicated reset-free 256x24 Distributed LUTRAM for BP_MASK (0xFE) register shadow (reclaims 6,144 FFs!)
+module gx_bp_shadow_ram (
+    input  logic        clk,
+    input  logic        we,
+    input  logic [7:0]  waddr,
+    input  logic [23:0] wdata,
+    input  logic [7:0]  raddr,
+    output logic [23:0] rdata
+);
+    (* ram_style = "distributed" *) logic [23:0] mem [0:255];
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+    end
+    assign rdata = mem[raddr];
+endmodule
+
 module flipper_gx_cp
     import gc_types_pkg::*;
 (
@@ -56,8 +72,14 @@ module flipper_gx_cp
     // MEM1 Read Master (for Display Lists, Indexed Vertex Arrays, LOAD_INDX, Ring FIFO)
     output logic        mem_rd_req,
     output logic [24:0] mem_rd_addr,
+    output logic        mem_rd_burst,       // 1 = 4-beat 64-bit (32B) ARLEN=3 burst
     input  logic        mem_rd_ready,
     input  logic [31:0] mem_rd_rdata,
+    input  logic        mem_rd_burst_cap   = 1'b0,
+    input  logic [63:0] mem_rd_rdata64     = 64'd0,
+    input  logic        mem_rd_burst_valid = 1'b0,
+    input  logic [1:0]  mem_rd_burst_idx   = 2'd0,
+    input  logic        gx_wr_outstanding  = 1'b0,
 
     // XF Register / Matrix RAM Write Bus -> flipper_gx_xf
     output logic        xf_we,
@@ -181,8 +203,9 @@ module flipper_gx_cp
     logic [23:0] r_copy_src, r_copy_size, r_copy_dst, r_copy_stride;
     logic [23:0] r_clear_ar, r_clear_gb, r_clear_z;
     // Authentic Flipper BP 0xFE (BPMEM_BP_MASK / GX_BP_REG_SSMASK) write-mask state
-    (* ram_style = "distributed" *) logic [23:0] bp_shadow [0:255];
+    // Stored in reset-free Distributed LUTRAM u_bp_shadow (reclaims 6,144 FFs)
     logic [255:0] bp_shadow_valid;
+    logic [23:0]  bp_shadow_rdata;
     logic [23:0]  bp_mask;
 
     assign bp_z_enable     = r_zmode[0];
@@ -192,6 +215,7 @@ module flipper_gx_cp
     assign bp_cull_mode    = r_genmode[15:14];
     // Authentic Flipper Scissor: 11-bit coordinates minus 2x BP_SCISSOR_OFFSET (0x59, typically 171*2 = 342).
     // If BP[59] has not been written yet but BP[20] uses Dolphin SDK's +342 coordinates, apply the default 342 offset.
+    // Phase 19 / S4: Registered scissor outputs break Phase 18 #1 critical path (11.866 ns CP->EFB ST_TRI_SETUP!).
     wire               auto_scis_342 = !r_scis_off_set && ((r_scis_tl[22:12] >= 11'd342) || (r_scis_tl[10:0] >= 11'd342));
     wire signed [12:0] sc_off_x = auto_scis_342 ? 13'sd342 : {2'b00, r_scis_off[9:0],  1'b0};
     wire signed [12:0] sc_off_y = auto_scis_342 ? 13'sd342 : {2'b00, r_scis_off[19:10], 1'b0};
@@ -199,10 +223,24 @@ module flipper_gx_cp
     wire signed [12:0] sc_y0_s  = {2'b00, r_scis_tl[10:0]}  - sc_off_y;
     wire signed [12:0] sc_x1_s  = {2'b00, r_scis_br[22:12]} - sc_off_x;
     wire signed [12:0] sc_y1_s  = {2'b00, r_scis_br[10:0]}  - sc_off_y;
-    assign bp_scissor_x0 = (sc_x0_s < 13'sd0) ? 10'd0 : (sc_x0_s > 13'sd639) ? 10'd639 : sc_x0_s[9:0];
-    assign bp_scissor_y0 = (sc_y0_s < 13'sd0) ? 10'd0 : (sc_y0_s > 13'sd527) ? 10'd527 : sc_y0_s[9:0];
-    assign bp_scissor_x1 = (sc_x1_s < 13'sd0) ? 10'd0 : (sc_x1_s > 13'sd639) ? 10'd639 : sc_x1_s[9:0];
-    assign bp_scissor_y1 = (sc_y1_s < 13'sd0) ? 10'd0 : (sc_y1_s > 13'sd527) ? 10'd527 : sc_y1_s[9:0];
+    wire [9:0] sc_x0_c = (sc_x0_s < 13'sd0) ? 10'd0 : (sc_x0_s > 13'sd639) ? 10'd639 : sc_x0_s[9:0];
+    wire [9:0] sc_y0_c = (sc_y0_s < 13'sd0) ? 10'd0 : (sc_y0_s > 13'sd527) ? 10'd527 : sc_y0_s[9:0];
+    wire [9:0] sc_x1_c = (sc_x1_s < 13'sd0) ? 10'd0 : (sc_x1_s > 13'sd639) ? 10'd639 : sc_x1_s[9:0];
+    wire [9:0] sc_y1_c = (sc_y1_s < 13'sd0) ? 10'd0 : (sc_y1_s > 13'sd527) ? 10'd527 : sc_y1_s[9:0];
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            bp_scissor_x0 <= 10'd0;
+            bp_scissor_y0 <= 10'd0;
+            bp_scissor_x1 <= 10'd639;
+            bp_scissor_y1 <= 10'd527;
+        end else begin
+            bp_scissor_x0 <= sc_x0_c;
+            bp_scissor_y0 <= sc_y0_c;
+            bp_scissor_x1 <= sc_x1_c;
+            bp_scissor_y1 <= sc_y1_c;
+        end
+    end
 
     assign copy_src_x      = r_copy_src[9:0];
     assign copy_src_y      = r_copy_src[19:10];
@@ -309,14 +347,21 @@ module flipper_gx_cp
         endcase
     endfunction
 
+    // Authentic Flipper VAT_A[30] ByteDequant: only gates 8-bit formats (U8/S8); 16-bit (U16/S16) ALWAYS shifts!
+    function automatic logic [4:0] dequant_shft(input logic byte_dequant, input logic [2:0] fmt, input logic [4:0] frac);
+        dequant_shft = (byte_dequant || fmt[1]) ? frac : 5'd0;
+    endfunction
+
     // -------------------------------------------------------------------------
     // Unified Byte Stream Source (Display List DMA > CP Ring FIFO > Direct WGP FIFO)
+    // 32-byte indexed prefetch buffers for 4-beat 64-bit (ARLEN=3) MEM1 bursts!
     // -------------------------------------------------------------------------
     logic        dl_active;
     logic [24:0] dl_addr;
     logic [31:0] dl_rem;
-    logic [31:0] dl_buf;
-    logic [2:0]  dl_buf_cnt; // 0..4 valid bytes in dl_buf (MSB-first)
+    logic [7:0]  dl_buf [0:31];
+    logic [4:0]  dl_rd_idx;
+    logic [5:0]  dl_buf_cnt; // 0..32 valid bytes in dl_buf
 
     // Unlinked CP Ring FIFO DMA (active when GP_READ_EN=1, GP_LINK_EN=0, RPTR != WPTR)
     wire [24:0] cp_rptr_full = {cp_fifo_rptr_hi[8:0], cp_fifo_rptr_lo};
@@ -333,8 +378,10 @@ module flipper_gx_cp
     assign      cp_ring_full  = cp_cr[4] && cp_cr[0] && (cp_end_full != 25'd0) &&
                                 (cp_wptr_next == {cp_rptr_full[24:5], 5'b00000});
 
-    logic [31:0] ring_buf;
-    logic [2:0]  ring_buf_cnt;
+    logic [7:0]  ring_buf [0:31];
+    logic [4:0]  ring_rd_idx;
+    logic [5:0]  ring_buf_cnt;
+    logic        refill_is_burst;
     logic        ring_refill_abort;
     logic [15:0] pe_finish_cnt_r;
     logic [31:0] gx_tri_cnt_r, gx_bp_cnt_r;
@@ -393,11 +440,11 @@ module flipper_gx_cp
 
     always_comb begin
         if (dl_active) begin
-            strm_valid = (dl_buf_cnt != 3'd0);
-            strm_byte  = dl_buf[31:24];
-        end else if (ring_buf_cnt != 3'd0) begin
+            strm_valid = (dl_buf_cnt != 6'd0);
+            strm_byte  = dl_buf[dl_rd_idx];
+        end else if (ring_buf_cnt != 6'd0) begin
             strm_valid = cp_cr[0];
-            strm_byte  = ring_buf[31:24];
+            strm_byte  = ring_buf[ring_rd_idx];
         end else if (ring_has_data) begin
             strm_valid = 1'b0; // triggers P_RING_REFILL
             strm_byte  = 8'd0;
@@ -409,10 +456,11 @@ module flipper_gx_cp
 
     // Only accept WGP byte when not in DL/Ring mode and parser is actively consuming stream
     // Ensure state-changing commands (BP/XF/CP/INDX) never overtake an in-flight triangle in XF/EFB!
+    // P11 fix: tex_busy is gated inside !strm_byte[7] so primitive opcodes never stall on texture fetches.
     logic        tri_vreg;
     wire hold_state_cmd = (pst == P_OP) && strm_valid &&
                           (strm_byte != GXC_NOP) && (strm_byte != GXC_CALL_DL) &&
-                          (tex_busy || (!strm_byte[7] && (xf_busy || efb_busy || tri_vreg)));
+                          !strm_byte[7] && (xf_busy || efb_busy || tri_vreg || tex_busy);
 
     wire parser_wants_byte =
         ((pst == P_OP) && !hold_state_cmd) || (pst == P_CP_REG) || (pst == P_CP_VAL) ||
@@ -421,7 +469,7 @@ module flipper_gx_cp
         (pst == P_LEG_VTX) || (pst == P_VTX_READ_STREAM);
 
     assign strm_pop   = parser_wants_byte && strm_valid;
-    assign fifo_ready = strm_pop && !dl_active && (ring_buf_cnt == 3'd0) && !ring_has_data;
+    assign fifo_ready = strm_pop && !dl_active && (ring_buf_cnt == 6'd0) && !ring_has_data;
 
     // Parser working registers
     logic [7:0]  cur_cp_reg;
@@ -560,6 +608,15 @@ module flipper_gx_cp
         .raddr(sh_raddr), .rdata(sh_rdata_bits)
     );
 
+    gx_bp_shadow_ram u_bp_shadow (
+        .clk   (clk),
+        .we    (bp_we),
+        .waddr (bp_reg),
+        .wdata (bp_val),
+        .raddr (accum32[23:16]),
+        .rdata (bp_shadow_rdata)
+    );
+
     assign tri_valid         = tri_vreg;
     assign tri_out           = tri_reg;
     assign dbg_cp_pst        = pst;
@@ -575,7 +632,7 @@ module flipper_gx_cp
     assign dbg_gx_bp_cnt     = gx_bp_cnt_r;
 
     // CP Status Register: bit0=OVF, bit1=UDF, bit2=READ_IDLE, bit3=CMD_IDLE, bit4=BP_INT
-    wire cp_is_idle = (pst == P_OP) && !dl_active && !ring_has_data && (ring_buf_cnt == 3'd0) && !fifo_valid && !xf_busy && !efb_busy && !tri_vreg;
+    wire cp_is_idle = (pst == P_OP) && !dl_active && !ring_has_data && (ring_buf_cnt == 6'd0) && !fifo_valid && !xf_busy && !efb_busy && !tri_vreg && !gx_wr_outstanding;
     wire [15:0] cp_sr = {11'd0, 1'b0, cp_is_idle, cp_is_idle, 1'b0, 1'b0};
 
     // CP/PE MMIO Reads
@@ -779,6 +836,44 @@ module flipper_gx_cp
     logic [3:0]  abuf_len;
     logic [7:0]  cur_byte;
 
+    // Reset-free 32-byte prefetch line storage for Display List & CP Ring FIFO
+    always_ff @(posedge clk) begin
+        if (pst == P_DL_REFILL) begin
+            if (refill_is_burst && mem_rd_burst_valid) begin
+                dl_buf[{mem_rd_burst_idx, 3'd0}] <= mem_rd_rdata64[7:0];
+                dl_buf[{mem_rd_burst_idx, 3'd1}] <= mem_rd_rdata64[15:8];
+                dl_buf[{mem_rd_burst_idx, 3'd2}] <= mem_rd_rdata64[23:16];
+                dl_buf[{mem_rd_burst_idx, 3'd3}] <= mem_rd_rdata64[31:24];
+                dl_buf[{mem_rd_burst_idx, 3'd4}] <= mem_rd_rdata64[39:32];
+                dl_buf[{mem_rd_burst_idx, 3'd5}] <= mem_rd_rdata64[47:40];
+                dl_buf[{mem_rd_burst_idx, 3'd6}] <= mem_rd_rdata64[55:48];
+                dl_buf[{mem_rd_burst_idx, 3'd7}] <= mem_rd_rdata64[63:56];
+            end else if (!refill_is_burst && mem_rd_ready) begin
+                dl_buf[0] <= mem_rd_rdata[31:24];
+                dl_buf[1] <= mem_rd_rdata[23:16];
+                dl_buf[2] <= mem_rd_rdata[15:8];
+                dl_buf[3] <= mem_rd_rdata[7:0];
+            end
+        end
+        if (pst == P_RING_REFILL) begin
+            if (refill_is_burst && mem_rd_burst_valid) begin
+                ring_buf[{mem_rd_burst_idx, 3'd0}] <= mem_rd_rdata64[7:0];
+                ring_buf[{mem_rd_burst_idx, 3'd1}] <= mem_rd_rdata64[15:8];
+                ring_buf[{mem_rd_burst_idx, 3'd2}] <= mem_rd_rdata64[23:16];
+                ring_buf[{mem_rd_burst_idx, 3'd3}] <= mem_rd_rdata64[31:24];
+                ring_buf[{mem_rd_burst_idx, 3'd4}] <= mem_rd_rdata64[39:32];
+                ring_buf[{mem_rd_burst_idx, 3'd5}] <= mem_rd_rdata64[47:40];
+                ring_buf[{mem_rd_burst_idx, 3'd6}] <= mem_rd_rdata64[55:48];
+                ring_buf[{mem_rd_burst_idx, 3'd7}] <= mem_rd_rdata64[63:56];
+            end else if (!refill_is_burst && mem_rd_ready) begin
+                ring_buf[0] <= mem_rd_rdata[31:24];
+                ring_buf[1] <= mem_rd_rdata[23:16];
+                ring_buf[2] <= mem_rd_rdata[15:8];
+                ring_buf[3] <= mem_rd_rdata[7:0];
+            end
+        end
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             cp_cr           <= 16'h0011; // GP_LINK_EN=1, GP_READ_EN=1
@@ -812,7 +907,7 @@ module flipper_gx_cp
             r_scis_off    <= 24'd0;
             r_scis_off_set <= 1'b0;
             r_zmode       <= 24'h00_0017;
-            r_blend       <= 24'h00_0008;
+            r_blend       <= 24'h00_0018; // col_upd=1, alpha_upd=1 (matches flipper_gx_efb reset)
             r_copy_src    <= 24'd0;
             r_copy_size   <= {4'd0, 10'd479, 10'd639};
             r_copy_dst    <= 24'd0;
@@ -828,10 +923,10 @@ module flipper_gx_cp
             bp_we        <= 1'b0; bp_reg      <= 8'd0;  bp_val    <= 24'd0;
             vtx_in_valid <= 1'b0; vtx_in      <= '0;    vtx_out_ready <= 1'b0;
             clip_req_valid <= 1'b0; clip_plane <= 3'd0; clip_v_in <= '0; clip_v_out <= '0;
-            mem_rd_req   <= 1'b0; mem_rd_addr <= 25'd0;
+            mem_rd_req   <= 1'b0; mem_rd_addr <= 25'd0; mem_rd_burst <= 1'b0;
 
-            dl_active    <= 1'b0; dl_addr <= 25'd0; dl_rem <= 32'd0; dl_buf <= 32'd0; dl_buf_cnt <= 3'd0;
-            ring_buf     <= 32'd0; ring_buf_cnt <= 3'd0; ring_refill_abort <= 1'b0;
+            dl_active    <= 1'b0; dl_addr <= 25'd0; dl_rem <= 32'd0; dl_rd_idx <= 5'd0; dl_buf_cnt <= 6'd0;
+            ring_rd_idx  <= 5'd0; ring_buf_cnt <= 6'd0; refill_is_burst <= 1'b0; ring_refill_abort <= 1'b0;
             pe_finish_cnt_r <= 16'd0; gx_tri_cnt_r <= 32'd0; gx_bp_cnt_r <= 32'd0;
 
             pst <= P_OP; pst_ret <= P_OP;
@@ -861,6 +956,11 @@ module flipper_gx_cp
             vtx_out_ready  <= 1'b0;
             clip_req_valid <= 1'b0;
 
+            // Drain any orphaned XF output vertex (e.g., after CP_FIFO_RPTR reset mid-primitive)
+            // so vout_valid_reg=1 -> xf_busy=1 never deadlocks hold_state_cmd, P_WAIT_DRAIN, or P_VTX_SEND_XF!
+            if ((pst != P_VTX_WAIT_XF) && vtx_out_valid && !vtx_out_ready)
+                vtx_out_ready <= 1'b1;
+
             if (tri_vreg && tri_ready) begin
                 tri_vreg     <= 1'b0;
                 gx_tri_cnt_r <= gx_tri_cnt_r + 32'd1;
@@ -869,18 +969,18 @@ module flipper_gx_cp
             // Advance DL / Ring byte buffer whenever popped
             if (strm_pop) begin
                 if (dl_active) begin
-                    dl_buf     <= {dl_buf[23:0], 8'd0};
-                    dl_buf_cnt <= dl_buf_cnt - 3'd1;
+                    dl_rd_idx  <= dl_rd_idx + 5'd1;
+                    dl_buf_cnt <= dl_buf_cnt - 6'd1;
                     if (dl_rem <= 32'd1) begin
                         dl_active  <= 1'b0;
                         dl_rem     <= 32'd0;
-                        dl_buf_cnt <= 3'd0;
+                        dl_buf_cnt <= 6'd0;
                     end else begin
                         dl_rem <= dl_rem - 32'd1;
                     end
-                end else if (ring_buf_cnt != 3'd0) begin
-                    ring_buf     <= {ring_buf[23:0], 8'd0};
-                    ring_buf_cnt <= ring_buf_cnt - 3'd1;
+                end else if (ring_buf_cnt != 6'd0) begin
+                    ring_rd_idx  <= ring_rd_idx + 5'd1;
+                    ring_buf_cnt <= ring_buf_cnt - 6'd1;
                 end
             end
 
@@ -922,10 +1022,12 @@ module flipper_gx_cp
                         else
                             cp_fifo_rptr_hi <= cp_mmio_wdata & 16'h01FF;
                         // Explicit CP_FIFO_RPTR write resets parser cleanly to P_OP
-                        ring_buf_cnt <= 3'd0;
+                        ring_buf_cnt <= 6'd0;
+                        ring_rd_idx  <= 5'd0;
                         dl_active    <= 1'b0;
                         dl_rem       <= 32'd0;
-                        dl_buf_cnt   <= 3'd0;
+                        dl_buf_cnt   <= 6'd0;
+                        dl_rd_idx    <= 5'd0;
                         q2_pend      <= 1'b0;
                         bcnt         <= 4'd0;
                         prim_rem     <= 16'd0;
@@ -962,29 +1064,38 @@ module flipper_gx_cp
             // Automatic Display List or Ring FIFO Refill interception when parser needs a byte
             if (cp_rptr_wr) begin
                 // Let CP_FIFO_RPTR write take priority cleanly without starting a new refill
-            end else if (parser_wants_byte && dl_active && (dl_buf_cnt == 3'd0) && (dl_rem != 32'd0)) begin
-                mem_rd_req  <= 1'b1;
-                mem_rd_addr <= dl_addr;
-                pst_ret     <= pst;
-                pst         <= P_DL_REFILL;
-            end else if (parser_wants_byte && !dl_active && (ring_buf_cnt == 3'd0) && ring_has_data) begin
-                mem_rd_req  <= 1'b1;
-                mem_rd_addr <= cp_rptr_full;
-                pst_ret     <= pst;
-                pst         <= P_RING_REFILL;
+            end else if (parser_wants_byte && dl_active && (dl_buf_cnt == 6'd0) && (dl_rem != 32'd0)) begin
+                logic use_dl_burst;
+                use_dl_burst = mem_rd_burst_cap && (dl_addr[4:0] == 5'd0) && (dl_rem >= 32'd32);
+                mem_rd_req      <= 1'b1;
+                mem_rd_addr     <= dl_addr;
+                mem_rd_burst    <= use_dl_burst;
+                refill_is_burst <= use_dl_burst;
+                pst_ret         <= pst;
+                pst             <= P_DL_REFILL;
+            end else if (parser_wants_byte && !dl_active && (ring_buf_cnt == 6'd0) && ring_has_data) begin
+                logic use_ring_burst;
+                use_ring_burst = mem_rd_burst_cap && (cp_rptr_full[4:0] == 5'd0) && (cp_rw_dist >= 25'd32);
+                mem_rd_req      <= 1'b1;
+                mem_rd_addr     <= cp_rptr_full;
+                mem_rd_burst    <= use_ring_burst;
+                refill_is_burst <= use_ring_burst;
+                pst_ret         <= pst;
+                pst             <= P_RING_REFILL;
             end else begin
                 // Main Parser FSM
                 case (pst)
                     P_DL_REFILL: begin
                         if (mem_rd_ready) begin
-                            mem_rd_req <= 1'b0;
+                            mem_rd_req   <= 1'b0;
+                            mem_rd_burst <= 1'b0;
                             if (ring_refill_abort || cp_rptr_wr) begin
                                 ring_refill_abort <= 1'b0;
                                 pst               <= P_OP;
                             end else begin
-                                dl_buf     <= mem_rd_rdata;
-                                dl_buf_cnt <= 3'd4;
-                                dl_addr    <= dl_addr + 25'd4;
+                                dl_rd_idx  <= 5'd0;
+                                dl_buf_cnt <= refill_is_burst ? 6'd32 : 6'd4;
+                                dl_addr    <= dl_addr + (refill_is_burst ? 25'd32 : 25'd4);
                                 pst        <= pst_ret;
                             end
                         end
@@ -992,14 +1103,15 @@ module flipper_gx_cp
 
                     P_RING_REFILL: begin
                         if (mem_rd_ready) begin
-                            mem_rd_req <= 1'b0;
+                            mem_rd_req   <= 1'b0;
+                            mem_rd_burst <= 1'b0;
                             if (ring_refill_abort || cp_rptr_wr) begin
                                 ring_refill_abort <= 1'b0;
                                 pst               <= P_OP;
                             end else begin
-                                ring_buf     <= mem_rd_rdata;
-                                ring_buf_cnt <= 3'd4;
-                                next_rptr    = cp_rptr_full + 25'd4;
+                                ring_rd_idx  <= 5'd0;
+                                ring_buf_cnt <= refill_is_burst ? 6'd32 : 6'd4;
+                                next_rptr    = cp_rptr_full + (refill_is_burst ? 25'd32 : 25'd4);
                                 if (next_rptr >= (cp_end_full + 25'd32)) next_rptr = cp_base_full;
                                 cp_fifo_rptr_lo <= next_rptr[15:0];
                                 cp_fifo_rptr_hi <= {7'd0, next_rptr[24:16]};
@@ -1119,10 +1231,11 @@ module flipper_gx_cp
                                 indx_words_rem <= {1'b0, i_dst[15:12]} + 5'd1;
                                 cur_xf_addr    <= {4'd0, i_dst[11:0]};
                                 indx_mem_addr  <= array_base[{2'b11, indx_arr_id}][24:0] +
-                                                  25'(i_idx * array_stride[{2'b11, indx_arr_id}][15:0]);
+                                                  (25'(i_idx) * 25'(array_stride[{2'b11, indx_arr_id}][15:0]));
                                 mem_rd_req     <= 1'b1;
+                                mem_rd_burst   <= 1'b0;
                                 mem_rd_addr    <= array_base[{2'b11, indx_arr_id}][24:0] +
-                                                  25'(i_idx * array_stride[{2'b11, indx_arr_id}][15:0]);
+                                                  (25'(i_idx) * 25'(array_stride[{2'b11, indx_arr_id}][15:0]));
                                 pst            <= P_INDX_RD;
                             end else begin
                                 bcnt <= bcnt + 4'd1;
@@ -1169,7 +1282,8 @@ module flipper_gx_cp
                                     dl_active  <= 1'b1;
                                     dl_addr    <= dl_addr_tmp[24:0];
                                     dl_rem     <= dl_sz;
-                                    dl_buf_cnt <= 3'd0;
+                                    dl_rd_idx  <= 5'd0;
+                                    dl_buf_cnt <= 6'd0;
                                 end
                                 pst <= P_OP;
                             end else begin
@@ -1193,7 +1307,7 @@ module flipper_gx_cp
                                     pst     <= P_OP;
                                 end else begin
                                     if (bp_shadow_valid[bp_id_w]) begin
-                                        bp_old_w = bp_shadow[bp_id_w];
+                                        bp_old_w = bp_shadow_rdata;
                                     end else begin
                                         case (bp_id_w)
                                             BP_GENMODE:    bp_old_w = r_genmode;
@@ -1202,6 +1316,7 @@ module flipper_gx_cp
                                             BP_ZMODE:      bp_old_w = r_zmode;
                                             BP_BLEND:      bp_old_w = r_blend;
                                             8'h43:         bp_old_w = 24'h00_0040; // PE_CONTROL: zcomp_before_tex=1
+                                            8'hF3:         bp_old_w = 24'h3F_0000; // TEV_ALPHAFUNC: ALWAYS
                                             8'hF6, 8'hF8, 8'hFA, 8'hFC: bp_old_w = 24'h00_0004;
                                             8'hF7, 8'hF9, 8'hFB, 8'hFD: bp_old_w = 24'h00_000E;
                                             default:       bp_old_w = 24'd0;
@@ -1209,7 +1324,6 @@ module flipper_gx_cp
                                     end
                                     bp_merged_w = (bp_mask == 24'hFF_FFFF) ? bp_val_w
                                                   : ((bp_old_w & ~bp_mask) | (bp_val_w & bp_mask));
-                                    bp_shadow[bp_id_w]       <= bp_merged_w;
                                     bp_shadow_valid[bp_id_w] <= 1'b1;
                                     bp_mask                  <= 24'hFF_FFFF;
 
@@ -1270,7 +1384,7 @@ module flipper_gx_cp
                     P_WAIT_DRAIN: begin
                         if (copy_wait_busy) begin
                             copy_wait_busy <= 1'b0;
-                        end else if (!xf_busy && !efb_busy && !tri_vreg && !tex_busy) begin
+                        end else if (!xf_busy && !efb_busy && !tri_vreg && !tex_busy && !gx_wr_outstanding) begin
                             if (pend_copy) begin
                                 copy_start     <= 1'b1;
                                 copy_to_xfb    <= pend_copy_xfb;
@@ -1424,9 +1538,9 @@ module flipper_gx_cp
                                                 cur_vin.pos_z         <= {8'd0, abuf_aligned[63:48], 8'd0};
                                                 cur_vin.is_raw_screen <= 1'b1;
                                             end else begin
-                                                cur_vin.pos_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[3:1], cur_va[30] ? cur_va[8:4] : 5'd0);
-                                                cur_vin.pos_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[3:1], cur_va[30] ? cur_va[8:4] : 5'd0);
-                                                cur_vin.pos_z <= cur_va[0] ? unpack_comp(abuf_aligned, 2'd2, cur_va[3:1], cur_va[30] ? cur_va[8:4] : 5'd0) : 32'd0;
+                                                cur_vin.pos_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4]));
+                                                cur_vin.pos_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4]));
+                                                cur_vin.pos_z <= cur_va[0] ? unpack_comp(abuf_aligned, 2'd2, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4])) : 32'd0;
                                             end
                                         end
                                         5'd10: begin // NRM (S8 shft=6, S16 shft=14, F32 shft=0)
@@ -1446,36 +1560,36 @@ module flipper_gx_cp
                                             cur_vin.b1 <= dec_c0[15:8];  cur_vin.a1 <= dec_c0[7:0];
                                         end
                                         5'd13: begin // TEX0
-                                            cur_vin.tex_u[0] <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], cur_va[30] ? cur_va[29:25] : 5'd0);
-                                            cur_vin.tex_v[0] <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], cur_va[30] ? cur_va[29:25] : 5'd0) : 32'd0;
+                                            cur_vin.tex_u[0] <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], dequant_shft(cur_va[30], cur_va[24:22], cur_va[29:25]));
+                                            cur_vin.tex_v[0] <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], dequant_shft(cur_va[30], cur_va[24:22], cur_va[29:25])) : 32'd0;
                                         end
                                         5'd14: begin // TEX1
-                                            cur_vin.tex_u[1] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[3:1], cur_va[30] ? cur_vb[8:4] : 5'd0);
-                                            cur_vin.tex_v[1] <= cur_vb[0] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[3:1], cur_va[30] ? cur_vb[8:4] : 5'd0) : 32'd0;
+                                            cur_vin.tex_u[1] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[3:1], dequant_shft(cur_va[30], cur_vb[3:1], cur_vb[8:4]));
+                                            cur_vin.tex_v[1] <= cur_vb[0] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[3:1], dequant_shft(cur_va[30], cur_vb[3:1], cur_vb[8:4])) : 32'd0;
                                         end
                                         5'd15: begin // TEX2
-                                            cur_vin.tex_u[2] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[12:10], cur_va[30] ? cur_vb[17:13] : 5'd0);
-                                            cur_vin.tex_v[2] <= cur_vb[9] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[12:10], cur_va[30] ? cur_vb[17:13] : 5'd0) : 32'd0;
+                                            cur_vin.tex_u[2] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[12:10], dequant_shft(cur_va[30], cur_vb[12:10], cur_vb[17:13]));
+                                            cur_vin.tex_v[2] <= cur_vb[9] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[12:10], dequant_shft(cur_va[30], cur_vb[12:10], cur_vb[17:13])) : 32'd0;
                                         end
                                         5'd16: begin // TEX3
-                                            cur_vin.tex_u[3] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[21:19], cur_va[30] ? cur_vb[26:22] : 5'd0);
-                                            cur_vin.tex_v[3] <= cur_vb[18] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[21:19], cur_va[30] ? cur_vb[26:22] : 5'd0) : 32'd0;
+                                            cur_vin.tex_u[3] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[21:19], dequant_shft(cur_va[30], cur_vb[21:19], cur_vb[26:22]));
+                                            cur_vin.tex_v[3] <= cur_vb[18] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[21:19], dequant_shft(cur_va[30], cur_vb[21:19], cur_vb[26:22])) : 32'd0;
                                         end
                                         5'd17: begin // TEX4
-                                            cur_vin.tex_u[4] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[30:28], cur_va[30] ? cur_vc[4:0] : 5'd0);
-                                            cur_vin.tex_v[4] <= cur_vb[27] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[30:28], cur_va[30] ? cur_vc[4:0] : 5'd0) : 32'd0;
+                                            cur_vin.tex_u[4] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[30:28], dequant_shft(cur_va[30], cur_vb[30:28], cur_vc[4:0]));
+                                            cur_vin.tex_v[4] <= cur_vb[27] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[30:28], dequant_shft(cur_va[30], cur_vb[30:28], cur_vc[4:0])) : 32'd0;
                                         end
                                         5'd18: begin // TEX5
-                                            cur_vin.tex_u[5] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[8:6], cur_va[30] ? cur_vc[13:9] : 5'd0);
-                                            cur_vin.tex_v[5] <= cur_vc[5] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[8:6], cur_va[30] ? cur_vc[13:9] : 5'd0) : 32'd0;
+                                            cur_vin.tex_u[5] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[8:6], dequant_shft(cur_va[30], cur_vc[8:6], cur_vc[13:9]));
+                                            cur_vin.tex_v[5] <= cur_vc[5] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[8:6], dequant_shft(cur_va[30], cur_vc[8:6], cur_vc[13:9])) : 32'd0;
                                         end
                                         5'd19: begin // TEX6
-                                            cur_vin.tex_u[6] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[17:15], cur_va[30] ? cur_vc[22:18] : 5'd0);
-                                            cur_vin.tex_v[6] <= cur_vc[14] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[17:15], cur_va[30] ? cur_vc[22:18] : 5'd0) : 32'd0;
+                                            cur_vin.tex_u[6] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[17:15], dequant_shft(cur_va[30], cur_vc[17:15], cur_vc[22:18]));
+                                            cur_vin.tex_v[6] <= cur_vc[14] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[17:15], dequant_shft(cur_va[30], cur_vc[17:15], cur_vc[22:18])) : 32'd0;
                                         end
                                         5'd20: begin // TEX7
-                                            cur_vin.tex_u[7] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[26:24], cur_va[30] ? cur_vc[31:27] : 5'd0);
-                                            cur_vin.tex_v[7] <= cur_vc[23] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[26:24], cur_va[30] ? cur_vc[31:27] : 5'd0) : 32'd0;
+                                            cur_vin.tex_u[7] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[26:24], dequant_shft(cur_va[30], cur_vc[26:24], cur_vc[31:27]));
+                                            cur_vin.tex_v[7] <= cur_vc[23] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[26:24], dequant_shft(cur_va[30], cur_vc[26:24], cur_vc[31:27])) : 32'd0;
                                         end
                                         default: ;
                                     endcase
@@ -1496,7 +1610,7 @@ module flipper_gx_cp
                                         // For NRM (including NBT), fetch only the 3 N components (<= 12B)
                                         fetch_nbytes = (attr_id == 5'd10) ? (6'd3 * {2'd0, comp_bytes(cur_va[12:10])}) : next_abytes;
                                         a_byte_addr  = array_base[next_arr_idx][24:0] +
-                                                       25'(v_idx * array_stride[next_arr_idx][15:0]);
+                                                       (25'(v_idx) * 25'(array_stride[next_arr_idx][15:0]));
                                         idx_fetch_addr <= {a_byte_addr[24:2], 2'b00};
                                         idx_byte_off   <= a_byte_addr[1:0];
                                         idx_bytes_rem  <= fetch_nbytes;
@@ -1504,6 +1618,7 @@ module flipper_gx_cp
                                         attr_nbytes    <= fetch_nbytes;
                                         attr_buf       <= 96'd0;
                                         mem_rd_req     <= 1'b1;
+                                        mem_rd_burst   <= 1'b0;
                                         mem_rd_addr    <= {a_byte_addr[24:2], 2'b00};
                                         pst            <= P_VTX_IDX_FETCH;
                                     end else begin
@@ -1547,9 +1662,9 @@ module flipper_gx_cp
                                 abuf_aligned = nb_buf << ((6'd12 - attr_nbytes) * 8);
                                 case (attr_id)
                                     5'd9: begin
-                                        cur_vin.pos_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[3:1], cur_va[30] ? cur_va[8:4] : 5'd0);
-                                        cur_vin.pos_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[3:1], cur_va[30] ? cur_va[8:4] : 5'd0);
-                                        cur_vin.pos_z <= cur_va[0] ? unpack_comp(abuf_aligned, 2'd2, cur_va[3:1], cur_va[30] ? cur_va[8:4] : 5'd0) : 32'd0;
+                                        cur_vin.pos_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4]));
+                                        cur_vin.pos_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4]));
+                                        cur_vin.pos_z <= cur_va[0] ? unpack_comp(abuf_aligned, 2'd2, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4])) : 32'd0;
                                     end
                                     5'd10: begin
                                         n_shft = (cur_va[12:10] == 3'd1) ? 5'd6 : (cur_va[12:10] == 3'd3) ? 5'd14 : 5'd0;
@@ -1568,36 +1683,36 @@ module flipper_gx_cp
                                         cur_vin.b1 <= dec_c0[15:8];  cur_vin.a1 <= dec_c0[7:0];
                                     end
                                     5'd13: begin
-                                        cur_vin.tex_u[0] <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], cur_va[30] ? cur_va[29:25] : 5'd0);
-                                        cur_vin.tex_v[0] <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], cur_va[30] ? cur_va[29:25] : 5'd0) : 32'd0;
+                                        cur_vin.tex_u[0] <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], dequant_shft(cur_va[30], cur_va[24:22], cur_va[29:25]));
+                                        cur_vin.tex_v[0] <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], dequant_shft(cur_va[30], cur_va[24:22], cur_va[29:25])) : 32'd0;
                                     end
                                     5'd14: begin
-                                        cur_vin.tex_u[1] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[3:1], cur_va[30] ? cur_vb[8:4] : 5'd0);
-                                        cur_vin.tex_v[1] <= cur_vb[0] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[3:1], cur_va[30] ? cur_vb[8:4] : 5'd0) : 32'd0;
+                                        cur_vin.tex_u[1] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[3:1], dequant_shft(cur_va[30], cur_vb[3:1], cur_vb[8:4]));
+                                        cur_vin.tex_v[1] <= cur_vb[0] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[3:1], dequant_shft(cur_va[30], cur_vb[3:1], cur_vb[8:4])) : 32'd0;
                                     end
                                     5'd15: begin
-                                        cur_vin.tex_u[2] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[12:10], cur_va[30] ? cur_vb[17:13] : 5'd0);
-                                        cur_vin.tex_v[2] <= cur_vb[9] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[12:10], cur_va[30] ? cur_vb[17:13] : 5'd0) : 32'd0;
+                                        cur_vin.tex_u[2] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[12:10], dequant_shft(cur_va[30], cur_vb[12:10], cur_vb[17:13]));
+                                        cur_vin.tex_v[2] <= cur_vb[9] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[12:10], dequant_shft(cur_va[30], cur_vb[12:10], cur_vb[17:13])) : 32'd0;
                                     end
                                     5'd16: begin
-                                        cur_vin.tex_u[3] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[21:19], cur_va[30] ? cur_vb[26:22] : 5'd0);
-                                        cur_vin.tex_v[3] <= cur_vb[18] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[21:19], cur_va[30] ? cur_vb[26:22] : 5'd0) : 32'd0;
+                                        cur_vin.tex_u[3] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[21:19], dequant_shft(cur_va[30], cur_vb[21:19], cur_vb[26:22]));
+                                        cur_vin.tex_v[3] <= cur_vb[18] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[21:19], dequant_shft(cur_va[30], cur_vb[21:19], cur_vb[26:22])) : 32'd0;
                                     end
                                     5'd17: begin
-                                        cur_vin.tex_u[4] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[30:28], cur_va[30] ? cur_vc[4:0] : 5'd0);
-                                        cur_vin.tex_v[4] <= cur_vb[27] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[30:28], cur_va[30] ? cur_vc[4:0] : 5'd0) : 32'd0;
+                                        cur_vin.tex_u[4] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[30:28], dequant_shft(cur_va[30], cur_vb[30:28], cur_vc[4:0]));
+                                        cur_vin.tex_v[4] <= cur_vb[27] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[30:28], dequant_shft(cur_va[30], cur_vb[30:28], cur_vc[4:0])) : 32'd0;
                                     end
                                     5'd18: begin
-                                        cur_vin.tex_u[5] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[8:6], cur_va[30] ? cur_vc[13:9] : 5'd0);
-                                        cur_vin.tex_v[5] <= cur_vc[5] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[8:6], cur_va[30] ? cur_vc[13:9] : 5'd0) : 32'd0;
+                                        cur_vin.tex_u[5] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[8:6], dequant_shft(cur_va[30], cur_vc[8:6], cur_vc[13:9]));
+                                        cur_vin.tex_v[5] <= cur_vc[5] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[8:6], dequant_shft(cur_va[30], cur_vc[8:6], cur_vc[13:9])) : 32'd0;
                                     end
                                     5'd19: begin
-                                        cur_vin.tex_u[6] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[17:15], cur_va[30] ? cur_vc[22:18] : 5'd0);
-                                        cur_vin.tex_v[6] <= cur_vc[14] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[17:15], cur_va[30] ? cur_vc[22:18] : 5'd0) : 32'd0;
+                                        cur_vin.tex_u[6] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[17:15], dequant_shft(cur_va[30], cur_vc[17:15], cur_vc[22:18]));
+                                        cur_vin.tex_v[6] <= cur_vc[14] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[17:15], dequant_shft(cur_va[30], cur_vc[17:15], cur_vc[22:18])) : 32'd0;
                                     end
                                     5'd20: begin
-                                        cur_vin.tex_u[7] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[26:24], cur_va[30] ? cur_vc[31:27] : 5'd0);
-                                        cur_vin.tex_v[7] <= cur_vc[23] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[26:24], cur_va[30] ? cur_vc[31:27] : 5'd0) : 32'd0;
+                                        cur_vin.tex_u[7] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[26:24], dequant_shft(cur_va[30], cur_vc[26:24], cur_vc[31:27]));
+                                        cur_vin.tex_v[7] <= cur_vc[23] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[26:24], dequant_shft(cur_va[30], cur_vc[26:24], cur_vc[31:27])) : 32'd0;
                                     end
                                     default: ;
                                 endcase

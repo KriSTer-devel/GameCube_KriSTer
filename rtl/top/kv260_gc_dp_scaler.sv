@@ -224,11 +224,60 @@ module kv260_gc_dp_scaler #(
     end
 
     // =========================================================================
-    // 3. Zero-Tear XFB Descriptor Snapshot + 4-Line AXI4 DDR4 Prefetch Engine
+    // 3. Zero-Tear XFB Descriptor Handshake CDC + 4-Line AXI4 DDR4 Prefetch Engine
     // =========================================================================
-    // Synchronize enable bit + latch quasi-static XFB descriptor once per DP frame (during VBlank)
-    (* ASYNC_REG = "TRUE" *) logic [2:0] xfb_en_sync;
+    // Closed-loop req/ack toggle handshake CDC (clk_gc -> clk_dp) for multi-bit XFB descriptor
+    // Eliminates unsynchronized multi-bit sampling (C5) while preserving zero mid-frame tearing!
+    (* ASYNC_REG = "TRUE" *) logic [2:0] gc_xfb_ack_sync;
+    logic        cdc_xfb_req_tog;
+    logic        cdc_xfb_en;
+    logic [24:0] cdc_xfb_tfbl;
+    logic [24:0] cdc_xfb_bfbl;
+    logic [15:0] cdc_xfb_stride;
+    logic        cdc_xfb_weave;
+    logic        cdc_xfb_dbl;
+
+    wire cdc_xfb_changed = (vi_xfb_en     != cdc_xfb_en)     ||
+                           (vi_xfb_tfbl   != cdc_xfb_tfbl)   ||
+                           (vi_xfb_bfbl   != cdc_xfb_bfbl)   ||
+                           (vi_xfb_stride != cdc_xfb_stride) ||
+                           (vi_xfb_weave  != cdc_xfb_weave)  ||
+                           (vi_xfb_dbl    != cdc_xfb_dbl);
+
+    always_ff @(posedge clk_gc or negedge rst_gc_n) begin
+        if (!rst_gc_n) begin
+            gc_xfb_ack_sync <= 3'd0;
+            cdc_xfb_req_tog <= 1'b0;
+            cdc_xfb_en      <= 1'b0;
+            cdc_xfb_tfbl    <= 25'd0;
+            cdc_xfb_bfbl    <= 25'd0;
+            cdc_xfb_stride  <= 16'd1280;
+            cdc_xfb_weave   <= 1'b0;
+            cdc_xfb_dbl     <= 1'b0;
+        end else begin
+            gc_xfb_ack_sync <= {gc_xfb_ack_sync[1:0], dp_xfb_ack_tog};
+            if ((cdc_xfb_req_tog == gc_xfb_ack_sync[2]) && cdc_xfb_changed) begin
+                cdc_xfb_en      <= vi_xfb_en;
+                cdc_xfb_tfbl    <= vi_xfb_tfbl;
+                cdc_xfb_bfbl    <= vi_xfb_bfbl;
+                cdc_xfb_stride  <= vi_xfb_stride;
+                cdc_xfb_weave   <= vi_xfb_weave;
+                cdc_xfb_dbl     <= vi_xfb_dbl;
+                cdc_xfb_req_tog <= ~cdc_xfb_req_tog;
+            end
+        end
+    end
+
+    (* ASYNC_REG = "TRUE" *) logic [2:0] dp_xfb_req_sync;
     (* ASYNC_REG = "TRUE" *) logic [2:0] dp_quiesce_sync;
+    logic        dp_xfb_ack_tog;
+    logic        dp_pend_en;
+    logic [24:0] dp_pend_tfbl;
+    logic [24:0] dp_pend_bfbl;
+    logic [15:0] dp_pend_stride;
+    logic        dp_pend_weave;
+    logic        dp_pend_dbl;
+
     logic        frm_en;
     logic [24:0] frm_tfbl;
     logic [24:0] frm_bfbl;
@@ -300,7 +349,14 @@ module kv260_gc_dp_scaler #(
 
     always_ff @(posedge clk_dp) begin
         if (rst_dp) begin
-            xfb_en_sync      <= 3'd0;
+            dp_xfb_req_sync  <= 3'd0;
+            dp_xfb_ack_tog   <= 1'b0;
+            dp_pend_en       <= 1'b0;
+            dp_pend_tfbl     <= 25'd0;
+            dp_pend_bfbl     <= 25'd0;
+            dp_pend_stride   <= 16'd1280;
+            dp_pend_weave    <= 1'b0;
+            dp_pend_dbl      <= 1'b0;
             dp_quiesce_sync  <= 3'b111;
             frm_en           <= 1'b0;
             frm_tfbl         <= 25'd0;
@@ -317,17 +373,28 @@ module kv260_gc_dp_scaler #(
             m_axi_dp_arvalid <= 1'b0;
             m_axi_dp_rready  <= 1'b0;
         end else begin
-            xfb_en_sync     <= {xfb_en_sync[1:0], vi_xfb_en};
+            dp_xfb_req_sync <= {dp_xfb_req_sync[1:0], cdc_xfb_req_tog};
             dp_quiesce_sync <= {dp_quiesce_sync[1:0], dp_quiesce};
 
-            // Latch frame XFB descriptor at VSync start (safe, zero tearing!)
+            // Capture coherent multi-bit XFB descriptor from clk_gc handshake
+            if (dp_xfb_req_sync[2] != dp_xfb_ack_tog) begin
+                dp_pend_en     <= cdc_xfb_en;
+                dp_pend_tfbl   <= cdc_xfb_tfbl;
+                dp_pend_bfbl   <= cdc_xfb_bfbl;
+                dp_pend_stride <= cdc_xfb_stride;
+                dp_pend_weave  <= cdc_xfb_weave;
+                dp_pend_dbl    <= cdc_xfb_dbl;
+                dp_xfb_ack_tog <= dp_xfb_req_sync[2];
+            end
+
+            // Latch frame XFB descriptor at VSync start (100% clk_dp synchronous, zero tearing!)
             if (pf_frame_reset) begin
-                frm_en     <= xfb_en_sync[2];
-                frm_tfbl   <= vi_xfb_tfbl;
-                frm_bfbl   <= vi_xfb_bfbl;
-                frm_stride <= (vi_xfb_stride == 16'd0) ? 16'd1280 : vi_xfb_stride;
-                frm_weave  <= vi_xfb_weave;
-                frm_dbl    <= vi_xfb_dbl;
+                frm_en     <= dp_pend_en;
+                frm_tfbl   <= dp_pend_tfbl;
+                frm_bfbl   <= dp_pend_bfbl;
+                frm_stride <= (dp_pend_stride == 16'd0) ? 16'd1280 : dp_pend_stride;
+                frm_weave  <= dp_pend_weave;
+                frm_dbl    <= dp_pend_dbl;
                 if (pf_st == PF_IDLE) begin
                     pf_line_y <= 10'd0;
                     pf_beat   <= 8'd0;

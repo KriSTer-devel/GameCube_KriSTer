@@ -460,12 +460,19 @@ int main(int argc, char** argv) {
 
     // -------------------------------------------------------------------------
     // TEST (e): EFB Clear-on-Copy Respects color_update / alpha_update / z_update
+    //           (Authentic DOL-001 RGBA6_Z24 in 48b URAM + RGB8_Z24 alpha=0xFF)
     // -------------------------------------------------------------------------
     {
-        h.efb_poke(16, 16, false, 0xAA336699); // A=0xAA, RGB=0x336699
+        // Switch PE_CONTROL (BP 0x43) to RGBA6_Z24 (fmt=1, zcomp_before_tex=1) to test independent alpha mask
+        std::vector<uint8_t> s;
+        push_bp(s, 0x43, 0x000041);
+        h.send_bytes(s);
+        h.wait_idle();
+
+        h.efb_poke(16, 16, false, 0xAA30659A); // Exact 6-bit-expandable A=0xAA, RGB=0x30659A
         h.efb_poke(16, 16, true,  0x00123456); // Z=0x123456
 
-        std::vector<uint8_t> s;
+        s.clear();
         // Pass 1: Z-only clear (color_upd=0, alpha_upd=0, z_upd=1)
         push_bp(s, 0x41, 0x000000); // BLEND: color_upd=0, alpha_upd=0
         push_bp(s, 0x40, 0x000017); // ZMODE: z_en=1, z_upd=1
@@ -483,7 +490,7 @@ int main(int argc, char** argv) {
         uint32_t c1 = h.efb_peek(16, 16, false);
         uint32_t z1 = h.efb_peek(16, 16, true) & 0xFFFFFF;
 
-        // Pass 2: Color-only clear (color_upd=1, alpha_upd=0, z_upd=0)
+        // Pass 2: Color-only clear in RGBA6_Z24 (color_upd=1, alpha_upd=0, z_upd=0)
         h.efb_poke(16, 16, true, 0x00555555);
         s.clear();
         push_bp(s, 0x41, 0x000008); // BLEND: color_upd=1, alpha_upd=0
@@ -495,10 +502,19 @@ int main(int argc, char** argv) {
         uint32_t c2 = h.efb_peek(16, 16, false);
         uint32_t z2 = h.efb_peek(16, 16, true) & 0xFFFFFF;
 
-        bool ok = (c1 == 0xAA336699) && (z1 == 0xFFFFFF) &&
-                  (c2 == 0xAA000000) && (z2 == 0x555555);
-        printf("[Test e: EFB Clear Masks] p1=(%08X,Z=%06X) p2=(%08X,Z=%06X) -> %s\n",
-               c1, z1, c2, z2, ok ? "PASS" : "FAIL");
+        // Pass 3: Switch back to RGB8_Z24 (BP 0x43 = 0x40) -> alpha ALWAYS reads back 0xFF!
+        s.clear();
+        push_bp(s, 0x43, 0x000040);
+        h.send_bytes(s);
+        h.wait_idle();
+        h.efb_poke(16, 16, false, 0x12336699);
+        uint32_t c3 = h.efb_peek(16, 16, false);
+
+        bool ok = (c1 == 0xAA30659A) && (z1 == 0xFFFFFF) &&
+                  (c2 == 0xAA000000) && (z2 == 0x555555) &&
+                  (c3 == 0xFF336699);
+        printf("[Test e: EFB Clear Masks + RGBA6/RGB8] p1=(%08X,Z=%06X) p2=(%08X,Z=%06X) rgb8=%08X -> %s\n",
+               c1, z1, c2, z2, c3, ok ? "PASS" : "FAIL");
         ok ? pass++ : fail++;
     }
 
@@ -517,8 +533,8 @@ int main(int argc, char** argv) {
         setup_3d_pipeline(s);
         push_bp(s, 0x20, (318u << 12) | 238u);
         push_bp(s, 0x21, (322u << 12) | 242u);
-        // 2 TEV stages (num_stages_m1 = 1 -> bits[13:10]=1), GX_CULL_BACK (1<<14), 1 texgen
-        push_bp(s, 0x00, (1u << 14) | (1u << 10) | 1u);
+        // 2 TEV stages (num_stages_m1 = 1 -> bits[13:10]=1), 1 ind stage (1<<16), GX_CULL_BACK (1<<14), 1 texgen
+        push_bp(s, 0x00, (1u << 16) | (1u << 14) | (1u << 10) | 1u);
         push_bp(s, 0x66, 0x000000); // TEX_INVAL
         // Map 0: 64x64 RGB565 repeat nearest
         push_bp(s, 0x80, 0x000005);

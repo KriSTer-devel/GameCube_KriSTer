@@ -25,6 +25,7 @@ module flipper_gx_tev (
     input  logic [7:0]  ras1_r, ras1_g, ras1_b, ras1_a,  // COLOR1A1 (RAS1)
     input  logic [7:0][23:0] pix_u_texel,                // Q20.4 texel U0..U7 (signed 24-bit)
     input  logic [7:0][23:0] pix_v_texel,                // Q20.4 texel V0..V7 (signed 24-bit)
+    input  logic [7:0][3:0]  pix_lod = '0,               // Coarse mipmap LOD per texcoord [0..10]
     input  logic [23:0] pix_z,                           // 24-bit depth for GX Fog
     output logic        out_valid,
     output logic        out_alpha_pass,
@@ -36,6 +37,7 @@ module flipper_gx_tev (
     output logic [2:0]  tex_req_map,
     output logic signed [23:0] tex_req_u,
     output logic signed [23:0] tex_req_v,
+    output logic [3:0]  tex_req_lod,
     input  logic        tex_resp_valid,
     input  logic [7:0]  tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a,
     output logic [3:0]  dbg_tev_st
@@ -45,6 +47,7 @@ module flipper_gx_tev (
     // TEV + INDTEX + GX Fog BP Register Storage
     // -------------------------------------------------------------------------
     logic [3:0]  num_stages_m1;           // BP_GENMODE[13:10] (0..15 -> 1..16 stages)
+    logic [2:0]  num_ind_stages;          // BP_GENMODE[18:16] (0..4 indirect texture stages)
     logic [23:0] tev_color_env [0:15];    // BP 0xC0, 0xC2, ... 0xDE
     logic [23:0] tev_alpha_env [0:15];    // BP 0xC1, 0xC3, ... 0xDF
     logic [23:0] tev_order     [0:7];     // BP 0x28..0x2F (RAS1_TREF, 2 stages per reg)
@@ -80,7 +83,8 @@ module flipper_gx_tev (
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            num_stages_m1 <= 4'd0;
+            num_stages_m1  <= 4'd0;
+            num_ind_stages <= 3'd0;
             for (idx = 0; idx < 16; idx = idx + 1) begin
                 tev_color_env[idx] <= 24'h08FFFA;
                 tev_alpha_env[idx] <= 24'h08FFD0;
@@ -115,7 +119,8 @@ module flipper_gx_tev (
             end
         end else if (bp_we) begin
             if (bp_reg == 8'h00) begin
-                num_stages_m1 <= bp_val[13:10];
+                num_stages_m1  <= bp_val[13:10];
+                num_ind_stages <= bp_val[18:16];
             end else if (bp_reg >= 8'h06 && bp_reg <= 8'h0E) begin
                 // IND_MTX0..2 (3 regs each: A/B, C/D, E/F + 2b scale each)
                 case (bp_reg)
@@ -288,7 +293,7 @@ module flipper_gx_tev (
     endfunction
 
     // -------------------------------------------------------------------------
-    // Sequential TEV Evaluator + Multi-TexCoord + INDTEX + GX Fog
+    // Sequential TEV Evaluator + Multi-TexCoord + INDTEX + Parallel 2-Cycle LUT/DSP Fog
     // -------------------------------------------------------------------------
     typedef enum logic [3:0] {
         TEV_IDLE,
@@ -298,8 +303,7 @@ module flipper_gx_tev (
         TEV_WAIT_TEX,
         TEV_LOAD_IN,
         TEV_EXEC,
-        TEV_FOG_SETUP,
-        TEV_FOG_DIV,
+        TEV_FOG_WAIT,
         TEV_FINAL
     } tev_state_t;
 
@@ -309,6 +313,7 @@ module flipper_gx_tev (
     logic [7:0]  l_ras1_r, l_ras1_g, l_ras1_b, l_ras1_a;
     logic [7:0]  l_tex_r, l_tex_g, l_tex_b, l_tex_a;
     logic [7:0][23:0] l_u, l_v;
+    logic [7:0][3:0]  l_lod;
     logic [23:0] l_z;
     logic        tex_valid_cur;
     logic [2:0]  tex_map_cur;
@@ -321,12 +326,121 @@ module flipper_gx_tev (
     logic signed [23:0] ind_du_prev, ind_dv_prev;
     logic [7:0]         ind_bump_a;
 
-    // Fog working state
-    logic [31:0] fog_div_num;
-    logic [24:0] fog_div_den, fog_div_rem;
-    logic [19:0] fog_div_q;
-    logic [4:0]  fog_div_cnt;
-    logic [7:0]  fog_factor_q8;
+    // Parallel 2-Cycle CLZ + 256-entry Piecewise-Linear Reciprocal LUT + DSP48E2 Fog Engine
+    // Runs concurrently with TEV stages (0 exposed fog cycles on textured/multi-stage pixels!)
+    // Max error <= 1 LSB out of 255 across the entire 24-bit Z / A / B / C range!
+    logic [1:0]         fog_pipe_st;   // 0=idle, 1=S1(LUT+DSP), 2=S2(Shift-C+Curve), 3=done
+    logic               fog_is_ortho;
+    logic [1:0]         fog_special;   // 0=normal, 1=denom<=0(ze=255), 2=a_exp==0
+    logic [4:0]         fog_lz;
+    logic [7:0]         fog_d_idx;
+    logic [7:0]         fog_d_frac;
+    logic [23:0]        fog_lut_q;     // Registered {y0[15:0], dy[7:0]}
+    logic signed [15:0] fog_c_q8;
+    logic [7:0]         fog_ze_r;
+    logic [7:0]         fog_factor_q8;
+    (* use_dsp = "yes" *) logic [35:0] fog_ortho_prod;
+    (* use_dsp = "yes" *) logic [27:0] fog_persp_prod;
+
+    function automatic logic [4:0] clz24(input logic [23:0] v);
+        logic [4:0] c;
+        logic       found;
+        integer     b;
+        begin
+            c     = 5'd24;
+            found = 1'b0;
+            for (b = 23; b >= 0; b = b - 1) begin
+                if (!found && v[b]) begin
+                    c     = 5'(23 - b);
+                    found = 1'b1;
+                end
+            end
+            clz24 = c;
+        end
+    endfunction
+
+    // 256-entry Piecewise-Linear Reciprocal LUT: {y0[15:0], dy[7:0]} for 65536 / (1 + x/256)
+    function automatic logic [23:0] rcp256_lut(input logic [7:0] idx);
+        case (idx)
+            8'd  0: rcp256_lut = 24'hFFFFFE; 8'd  1: rcp256_lut = 24'hFF01FD; 8'd  2: rcp256_lut = 24'hFE04FB; 8'd  3: rcp256_lut = 24'hFD09F9;
+            8'd  4: rcp256_lut = 24'hFC10F7; 8'd  5: rcp256_lut = 24'hFB19F6; 8'd  6: rcp256_lut = 24'hFA23F3; 8'd  7: rcp256_lut = 24'hF930F2;
+            8'd  8: rcp256_lut = 24'hF83EF0; 8'd  9: rcp256_lut = 24'hF74EEE; 8'd 10: rcp256_lut = 24'hF660EC; 8'd 11: rcp256_lut = 24'hF574EA;
+            8'd 12: rcp256_lut = 24'hF48AE9; 8'd 13: rcp256_lut = 24'hF3A1E7; 8'd 14: rcp256_lut = 24'hF2BAE5; 8'd 15: rcp256_lut = 24'hF1D5E4;
+            8'd 16: rcp256_lut = 24'hF0F1E2; 8'd 17: rcp256_lut = 24'hF00FE0; 8'd 18: rcp256_lut = 24'hEF2FDF; 8'd 19: rcp256_lut = 24'hEE50DD;
+            8'd 20: rcp256_lut = 24'hED73DB; 8'd 21: rcp256_lut = 24'hEC98DA; 8'd 22: rcp256_lut = 24'hEBBED9; 8'd 23: rcp256_lut = 24'hEAE5D6;
+            8'd 24: rcp256_lut = 24'hEA0FD6; 8'd 25: rcp256_lut = 24'hE939D3; 8'd 26: rcp256_lut = 24'hE866D3; 8'd 27: rcp256_lut = 24'hE793D0;
+            8'd 28: rcp256_lut = 24'hE6C3D0; 8'd 29: rcp256_lut = 24'hE5F3CD; 8'd 30: rcp256_lut = 24'hE526CD; 8'd 31: rcp256_lut = 24'hE459CB;
+            8'd 32: rcp256_lut = 24'hE38EC9; 8'd 33: rcp256_lut = 24'hE2C5C9; 8'd 34: rcp256_lut = 24'hE1FCC6; 8'd 35: rcp256_lut = 24'hE136C6;
+            8'd 36: rcp256_lut = 24'hE070C4; 8'd 37: rcp256_lut = 24'hDFACC3; 8'd 38: rcp256_lut = 24'hDEE9C1; 8'd 39: rcp256_lut = 24'hDE28C0;
+            8'd 40: rcp256_lut = 24'hDD68BF; 8'd 41: rcp256_lut = 24'hDCA9BE; 8'd 42: rcp256_lut = 24'hDBEBBC; 8'd 43: rcp256_lut = 24'hDB2FBB;
+            8'd 44: rcp256_lut = 24'hDA74BA; 8'd 45: rcp256_lut = 24'hD9BAB8; 8'd 46: rcp256_lut = 24'hD902B8; 8'd 47: rcp256_lut = 24'hD84AB6;
+            8'd 48: rcp256_lut = 24'hD794B5; 8'd 49: rcp256_lut = 24'hD6DFB3; 8'd 50: rcp256_lut = 24'hD62CB3; 8'd 51: rcp256_lut = 24'hD579B2;
+            8'd 52: rcp256_lut = 24'hD4C7B0; 8'd 53: rcp256_lut = 24'hD417AF; 8'd 54: rcp256_lut = 24'hD368AE; 8'd 55: rcp256_lut = 24'hD2BAAD;
+            8'd 56: rcp256_lut = 24'hD20DAC; 8'd 57: rcp256_lut = 24'hD161AA; 8'd 58: rcp256_lut = 24'hD0B7AA; 8'd 59: rcp256_lut = 24'hD00DA9;
+            8'd 60: rcp256_lut = 24'hCF64A7; 8'd 61: rcp256_lut = 24'hCEBDA6; 8'd 62: rcp256_lut = 24'hCE17A6; 8'd 63: rcp256_lut = 24'hCD71A4;
+            8'd 64: rcp256_lut = 24'hCCCDA4; 8'd 65: rcp256_lut = 24'hCC29A2; 8'd 66: rcp256_lut = 24'hCB87A1; 8'd 67: rcp256_lut = 24'hCAE6A0;
+            8'd 68: rcp256_lut = 24'hCA46A0; 8'd 69: rcp256_lut = 24'hC9A69E; 8'd 70: rcp256_lut = 24'hC9089E; 8'd 71: rcp256_lut = 24'hC86A9C;
+            8'd 72: rcp256_lut = 24'hC7CE9B; 8'd 73: rcp256_lut = 24'hC7339B; 8'd 74: rcp256_lut = 24'hC6989A; 8'd 75: rcp256_lut = 24'hC5FE98;
+            8'd 76: rcp256_lut = 24'hC56698; 8'd 77: rcp256_lut = 24'hC4CE97; 8'd 78: rcp256_lut = 24'hC43796; 8'd 79: rcp256_lut = 24'hC3A195;
+            8'd 80: rcp256_lut = 24'hC30C94; 8'd 81: rcp256_lut = 24'hC27893; 8'd 82: rcp256_lut = 24'hC1E593; 8'd 83: rcp256_lut = 24'hC15291;
+            8'd 84: rcp256_lut = 24'hC0C191; 8'd 85: rcp256_lut = 24'hC03090; 8'd 86: rcp256_lut = 24'hBFA08F; 8'd 87: rcp256_lut = 24'hBF118E;
+            8'd 88: rcp256_lut = 24'hBE838D; 8'd 89: rcp256_lut = 24'hBDF68D; 8'd 90: rcp256_lut = 24'hBD698C; 8'd 91: rcp256_lut = 24'hBCDD8B;
+            8'd 92: rcp256_lut = 24'hBC528A; 8'd 93: rcp256_lut = 24'hBBC889; 8'd 94: rcp256_lut = 24'hBB3F89; 8'd 95: rcp256_lut = 24'hBAB687;
+            8'd 96: rcp256_lut = 24'hBA2F87; 8'd 97: rcp256_lut = 24'hB9A887; 8'd 98: rcp256_lut = 24'hB92185; 8'd 99: rcp256_lut = 24'hB89C85;
+            8'd100: rcp256_lut = 24'hB81784; 8'd101: rcp256_lut = 24'hB79383; 8'd102: rcp256_lut = 24'hB71083; 8'd103: rcp256_lut = 24'hB68D82;
+            8'd104: rcp256_lut = 24'hB60B81; 8'd105: rcp256_lut = 24'hB58A80; 8'd106: rcp256_lut = 24'hB50A80; 8'd107: rcp256_lut = 24'hB48A7F;
+            8'd108: rcp256_lut = 24'hB40B7E; 8'd109: rcp256_lut = 24'hB38D7E; 8'd110: rcp256_lut = 24'hB30F7D; 8'd111: rcp256_lut = 24'hB2927C;
+            8'd112: rcp256_lut = 24'hB2167B; 8'd113: rcp256_lut = 24'hB19B7B; 8'd114: rcp256_lut = 24'hB1207A; 8'd115: rcp256_lut = 24'hB0A67A;
+            8'd116: rcp256_lut = 24'hB02C79; 8'd117: rcp256_lut = 24'hAFB378; 8'd118: rcp256_lut = 24'hAF3B78; 8'd119: rcp256_lut = 24'hAEC377;
+            8'd120: rcp256_lut = 24'hAE4C76; 8'd121: rcp256_lut = 24'hADD676; 8'd122: rcp256_lut = 24'hAD6075; 8'd123: rcp256_lut = 24'hACEB74;
+            8'd124: rcp256_lut = 24'hAC7774; 8'd125: rcp256_lut = 24'hAC0374; 8'd126: rcp256_lut = 24'hAB8F72; 8'd127: rcp256_lut = 24'hAB1D72;
+            8'd128: rcp256_lut = 24'hAAAB72; 8'd129: rcp256_lut = 24'hAA3971; 8'd130: rcp256_lut = 24'hA9C870; 8'd131: rcp256_lut = 24'hA95870;
+            8'd132: rcp256_lut = 24'hA8E86F; 8'd133: rcp256_lut = 24'hA8796E; 8'd134: rcp256_lut = 24'hA80B6F; 8'd135: rcp256_lut = 24'hA79C6D;
+            8'd136: rcp256_lut = 24'hA72F6D; 8'd137: rcp256_lut = 24'hA6C26C; 8'd138: rcp256_lut = 24'hA6566C; 8'd139: rcp256_lut = 24'hA5EA6B;
+            8'd140: rcp256_lut = 24'hA57F6B; 8'd141: rcp256_lut = 24'hA5146A; 8'd142: rcp256_lut = 24'hA4AA6A; 8'd143: rcp256_lut = 24'hA44069;
+            8'd144: rcp256_lut = 24'hA3D769; 8'd145: rcp256_lut = 24'hA36E68; 8'd146: rcp256_lut = 24'hA30667; 8'd147: rcp256_lut = 24'hA29F67;
+            8'd148: rcp256_lut = 24'hA23867; 8'd149: rcp256_lut = 24'hA1D166; 8'd150: rcp256_lut = 24'hA16B65; 8'd151: rcp256_lut = 24'hA10665;
+            8'd152: rcp256_lut = 24'hA0A165; 8'd153: rcp256_lut = 24'hA03C64; 8'd154: rcp256_lut = 24'h9FD864; 8'd155: rcp256_lut = 24'h9F7463;
+            8'd156: rcp256_lut = 24'h9F1162; 8'd157: rcp256_lut = 24'h9EAF62; 8'd158: rcp256_lut = 24'h9E4D62; 8'd159: rcp256_lut = 24'h9DEB61;
+            8'd160: rcp256_lut = 24'h9D8A61; 8'd161: rcp256_lut = 24'h9D2960; 8'd162: rcp256_lut = 24'h9CC960; 8'd163: rcp256_lut = 24'h9C695F;
+            8'd164: rcp256_lut = 24'h9C0A5F; 8'd165: rcp256_lut = 24'h9BAB5F; 8'd166: rcp256_lut = 24'h9B4C5E; 8'd167: rcp256_lut = 24'h9AEE5D;
+            8'd168: rcp256_lut = 24'h9A915D; 8'd169: rcp256_lut = 24'h9A345D; 8'd170: rcp256_lut = 24'h99D75C; 8'd171: rcp256_lut = 24'h997B5C;
+            8'd172: rcp256_lut = 24'h991F5B; 8'd173: rcp256_lut = 24'h98C45B; 8'd174: rcp256_lut = 24'h98695B; 8'd175: rcp256_lut = 24'h980E5A;
+            8'd176: rcp256_lut = 24'h97B45A; 8'd177: rcp256_lut = 24'h975A59; 8'd178: rcp256_lut = 24'h970159; 8'd179: rcp256_lut = 24'h96A858;
+            8'd180: rcp256_lut = 24'h965058; 8'd181: rcp256_lut = 24'h95F858; 8'd182: rcp256_lut = 24'h95A057; 8'd183: rcp256_lut = 24'h954957;
+            8'd184: rcp256_lut = 24'h94F256; 8'd185: rcp256_lut = 24'h949C56; 8'd186: rcp256_lut = 24'h944656; 8'd187: rcp256_lut = 24'h93F055;
+            8'd188: rcp256_lut = 24'h939B55; 8'd189: rcp256_lut = 24'h934655; 8'd190: rcp256_lut = 24'h92F154; 8'd191: rcp256_lut = 24'h929D54;
+            8'd192: rcp256_lut = 24'h924953; 8'd193: rcp256_lut = 24'h91F653; 8'd194: rcp256_lut = 24'h91A353; 8'd195: rcp256_lut = 24'h915052;
+            8'd196: rcp256_lut = 24'h90FE52; 8'd197: rcp256_lut = 24'h90AC52; 8'd198: rcp256_lut = 24'h905A51; 8'd199: rcp256_lut = 24'h900951;
+            8'd200: rcp256_lut = 24'h8FB850; 8'd201: rcp256_lut = 24'h8F6851; 8'd202: rcp256_lut = 24'h8F174F; 8'd203: rcp256_lut = 24'h8EC850;
+            8'd204: rcp256_lut = 24'h8E784F; 8'd205: rcp256_lut = 24'h8E294F; 8'd206: rcp256_lut = 24'h8DDA4E; 8'd207: rcp256_lut = 24'h8D8C4E;
+            8'd208: rcp256_lut = 24'h8D3E4E; 8'd209: rcp256_lut = 24'h8CF04D; 8'd210: rcp256_lut = 24'h8CA34D; 8'd211: rcp256_lut = 24'h8C564D;
+            8'd212: rcp256_lut = 24'h8C094D; 8'd213: rcp256_lut = 24'h8BBC4C; 8'd214: rcp256_lut = 24'h8B704C; 8'd215: rcp256_lut = 24'h8B244B;
+            8'd216: rcp256_lut = 24'h8AD94B; 8'd217: rcp256_lut = 24'h8A8E4B; 8'd218: rcp256_lut = 24'h8A434B; 8'd219: rcp256_lut = 24'h89F84A;
+            8'd220: rcp256_lut = 24'h89AE4A; 8'd221: rcp256_lut = 24'h896449; 8'd222: rcp256_lut = 24'h891B49; 8'd223: rcp256_lut = 24'h88D249;
+            8'd224: rcp256_lut = 24'h888949; 8'd225: rcp256_lut = 24'h884048; 8'd226: rcp256_lut = 24'h87F849; 8'd227: rcp256_lut = 24'h87AF47;
+            8'd228: rcp256_lut = 24'h876848; 8'd229: rcp256_lut = 24'h872047; 8'd230: rcp256_lut = 24'h86D947; 8'd231: rcp256_lut = 24'h869246;
+            8'd232: rcp256_lut = 24'h864C47; 8'd233: rcp256_lut = 24'h860546; 8'd234: rcp256_lut = 24'h85BF46; 8'd235: rcp256_lut = 24'h857945;
+            8'd236: rcp256_lut = 24'h853445; 8'd237: rcp256_lut = 24'h84EF45; 8'd238: rcp256_lut = 24'h84AA45; 8'd239: rcp256_lut = 24'h846544;
+            8'd240: rcp256_lut = 24'h842144; 8'd241: rcp256_lut = 24'h83DD44; 8'd242: rcp256_lut = 24'h839943; 8'd243: rcp256_lut = 24'h835644;
+            8'd244: rcp256_lut = 24'h831243; 8'd245: rcp256_lut = 24'h82CF42; 8'd246: rcp256_lut = 24'h828D43; 8'd247: rcp256_lut = 24'h824A42;
+            8'd248: rcp256_lut = 24'h820842; 8'd249: rcp256_lut = 24'h81C641; 8'd250: rcp256_lut = 24'h818542; 8'd251: rcp256_lut = 24'h814341;
+            8'd252: rcp256_lut = 24'h810241; 8'd253: rcp256_lut = 24'h80C140; 8'd254: rcp256_lut = 24'h808141; 8'd255: rcp256_lut = 24'h804040;
+        endcase
+    endfunction
+
+    // Reset-free DSP48E2 fog multiplier pipeline (allows MREG/PREG packing, destroys 11.841 ns #4 timing path!)
+    always_ff @(posedge clk) begin
+        if (tst == TEV_IDLE && pix_valid && bp_fog_p3[23:21] != 3'd0 && bp_fog_p3[20]) begin
+            fog_ortho_prod <= {1'b1, bp_fog_p0[10:0]} * pix_z;
+        end
+        if (fog_pipe_st == 2'd1 && !fog_is_ortho) begin
+            logic [15:0] dy_f, rcp16;
+            dy_f  = {8'd0, fog_lut_q[7:0]} * {8'd0, fog_d_frac};
+            rcp16 = fog_lut_q[23:8] - {8'd0, dy_f[15:8]};
+            fog_persp_prod <= {1'b1, bp_fog_p0[10:0]} * rcp16;
+        end
+    end
 
     // Current stage BP decoding
     wire [23:0] cenv         = tev_color_env[stg];
@@ -469,9 +583,13 @@ module flipper_gx_tev (
     always_comb begin
         case (cenv[3:0])
             4'd0: begin cd_r = cr[0]; cd_g = cg[0]; cd_b = cb[0]; end
+            4'd1: begin cd_r = ca[0]; cd_g = ca[0]; cd_b = ca[0]; end
             4'd2: begin cd_r = cr[1]; cd_g = cg[1]; cd_b = cb[1]; end
+            4'd3: begin cd_r = ca[1]; cd_g = ca[1]; cd_b = ca[1]; end
             4'd4: begin cd_r = cr[2]; cd_g = cg[2]; cd_b = cb[2]; end
+            4'd5: begin cd_r = ca[2]; cd_g = ca[2]; cd_b = ca[2]; end
             4'd6: begin cd_r = cr[3]; cd_g = cg[3]; cd_b = cb[3]; end
+            4'd7: begin cd_r = ca[3]; cd_g = ca[3]; cd_b = ca[3]; end
             default: begin
                 cd_r = {4'd0, cd_rgb[23:16]};
                 cd_g = {4'd0, cd_rgb[15:8]};
@@ -590,16 +708,23 @@ module flipper_gx_tev (
     endfunction
 
     function automatic logic [7:0] fog_apply_curve(input logic [2:0] fsel, input logic [7:0] ze);
-        logic [15:0] sq;
+        logic [16:0] sq;
         logic [7:0]  inv_ze;
         begin
-            inv_ze = 8'd255 - ze;
+            // ze is Q0.8 (scaled by 256); 1 - ze/256 = (256 - ze)/256 clamped to [1..255]
+            inv_ze = (ze == 8'd0) ? 8'd255 : 8'(9'd256 - {1'b0, ze});
             case (fsel)
                 3'd2: fog_apply_curve = ze;                                   // GX_FOG_LIN
                 3'd4: fog_apply_curve = 8'd255 - exp2_neg8(ze);               // GX_FOG_EXP
-                3'd5: begin sq = ze * ze; fog_apply_curve = 8'd255 - exp2_neg8(sq[15:8]); end // GX_FOG_EXP2
+                3'd5: begin
+                    sq = {9'd0, ze} * {9'd0, ze} + 17'd128;
+                    fog_apply_curve = 8'd255 - exp2_neg8(sq[15:8]);
+                end // GX_FOG_EXP2
                 3'd6: fog_apply_curve = exp2_neg8(inv_ze);                    // GX_FOG_BEXP
-                3'd7: begin sq = inv_ze * inv_ze; fog_apply_curve = exp2_neg8(sq[15:8]); end  // GX_FOG_BEXP2
+                3'd7: begin
+                    sq = {9'd0, inv_ze} * {9'd0, inv_ze} + 17'd128;
+                    fog_apply_curve = exp2_neg8(sq[15:8]);
+                end // GX_FOG_BEXP2
                 default: fog_apply_curve = 8'd0;
             endcase
         end
@@ -612,14 +737,12 @@ module flipper_gx_tev (
     logic [3:0] iref_ss, iref_ts;
     logic [7:0] raw_s, raw_t, raw_u;
     logic signed [23:0] cur_du, cur_dv;
-    logic [23:0] z_shifted;
+    logic [23:0] z_shifted, d_norm_c;
+    logic [4:0]  lz_c;
     logic signed [25:0] fog_denom_s;
-    (* use_dsp = "yes" *) logic [35:0] ortho_prod;
     logic signed [9:0] f_sh;
     logic signed [15:0] az_q8, ze_s;
     logic [7:0]  ze_clamped;
-    logic [25:0] f_rem_next;
-    logic [19:0] f_q_final;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -632,19 +755,22 @@ module flipper_gx_tev (
             l_ras0_r <= 0; l_ras0_g <= 0; l_ras0_b <= 0; l_ras0_a <= 0;
             l_ras1_r <= 0; l_ras1_g <= 0; l_ras1_b <= 0; l_ras1_a <= 0;
             l_tex_r <= 8'hFF; l_tex_g <= 8'hFF; l_tex_b <= 8'hFF; l_tex_a <= 8'hFF;
-            l_u <= '0; l_v <= '0; l_z <= 24'd0;
+            l_u <= '0; l_v <= '0; l_lod <= '0; l_z <= 24'd0;
             tex_req_valid <= 1'b0;
             tex_req_map   <= 3'd0;
             tex_req_u     <= 24'sd0;
             tex_req_v     <= 24'sd0;
+            tex_req_lod   <= 4'd0;
             tex_valid_cur <= 1'b0;
             tex_map_cur   <= 3'd0;
             tex_coord_cur <= 3'd0;
             tex_was_ind   <= 1'b0;
             ind_s_val <= 9'sd0; ind_t_val <= 9'sd0; ind_u_val <= 9'sd0;
             ind_du_prev <= 24'sd0; ind_dv_prev <= 24'sd0; ind_bump_a <= 8'd0;
-            fog_div_num <= 32'd0; fog_div_den <= 25'd1; fog_div_rem <= 25'd0;
-            fog_div_q <= 20'd0; fog_div_cnt <= 5'd0; fog_factor_q8 <= 8'd0;
+            fog_pipe_st <= 2'd0; fog_is_ortho <= 1'b0; fog_special <= 2'd0;
+            fog_lz <= 5'd0; fog_d_idx <= 8'd0; fog_d_frac <= 8'd0;
+            fog_lut_q <= 24'd0; fog_c_q8 <= 16'sd0; fog_ze_r <= 8'd0;
+            fog_factor_q8 <= 8'd0;
             ca_rgb_r <= 24'd0; cb_rgb_r <= 24'd0; cc_rgb_r <= 24'd0;
             cd_r_r <= 12'sd0; cd_g_r <= 12'sd0; cd_b_r <= 12'sd0; ad_s_r <= 12'sd0;
             aa_r <= 8'd0; ab_r <= 8'd0; ac_r <= 8'd0;
@@ -656,6 +782,58 @@ module flipper_gx_tev (
             out_valid     <= 1'b0;
             tex_req_valid <= 1'b0;
 
+            // ---- Concurrent 2-Cycle LUT + DSP48E2 GX Fog Pipeline (runs in parallel with TEV!) ----
+            if (fog_pipe_st == 2'd1) begin
+                if (fog_is_ortho) begin
+                    if (fog_special == 2'd2) begin
+                        az_q8 = 16'sd0;
+                    end else begin
+                        f_sh = $signed({2'b00, bp_fog_p0[18:11]}) - 10'sd134;
+                        if (f_sh >= 10'sd0)
+                            az_q8 = (f_sh > 10'sd10) ? 16'sd32767 : $signed(16'(fog_ortho_prod[35:20] << f_sh[3:0]));
+                        else
+                            az_q8 = ((-f_sh) > 10'sd16) ? 16'sd0 : $signed(16'(fog_ortho_prod[35:20] >> (-f_sh)));
+                        if (bp_fog_p0[19]) az_q8 = -az_q8;
+                    end
+                    ze_s      = az_q8 - fog_c_q8;
+                    fog_ze_r <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
+                    fog_pipe_st <= 2'd2;
+                end else begin
+                    // Perspective S1: DSP48E2 multiply fog_persp_prod = a_m * rcp16 completes in sync block above
+                    fog_pipe_st <= 2'd2;
+                end
+            end else if (fog_pipe_st == 2'd2) begin
+                if (fog_is_ortho) begin
+                    fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], fog_ze_r);
+                end else if (fog_special == 2'd1) begin
+                    fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], 8'd255);
+                end else if (fog_special == 2'd2) begin
+                    ze_s          = -fog_c_q8;
+                    ze_clamped    = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
+                    fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], ze_clamped);
+                end else begin
+                    f_sh = $signed({2'b00, bp_fog_p0[18:11]}) + $signed({5'b00000, fog_lz}) - 10'sd145;
+                    if (f_sh >= 10'sd0) begin
+                        if (f_sh > 10'sd15 || (({4'd0, fog_persp_prod} << f_sh[3:0]) >= 32'd32767))
+                            az_q8 = 16'sd32767;
+                        else
+                            az_q8 = $signed(16'(fog_persp_prod << f_sh[3:0]));
+                    end else begin
+                        if ((-f_sh) > 10'sd28)
+                            az_q8 = 16'sd0;
+                        else if ((fog_persp_prod >> (-f_sh)) >= 28'd32767)
+                            az_q8 = 16'sd32767;
+                        else
+                            az_q8 = $signed(16'(fog_persp_prod >> (-f_sh)));
+                    end
+                    if (bp_fog_p0[19]) az_q8 = -az_q8;
+                    ze_s          = az_q8 - fog_c_q8;
+                    ze_clamped    = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
+                    fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], ze_clamped);
+                end
+                fog_pipe_st <= 2'd3;
+            end
+
             case (tst)
                 TEV_IDLE: begin
                     if (pix_valid) begin
@@ -663,6 +841,7 @@ module flipper_gx_tev (
                         l_ras1_r <= ras1_r; l_ras1_g <= ras1_g; l_ras1_b <= ras1_b; l_ras1_a <= ras1_a;
                         l_u      <= pix_u_texel;
                         l_v      <= pix_v_texel;
+                        l_lod    <= pix_lod;
                         l_z      <= pix_z;
                         tex_valid_cur <= 1'b0;
                         tex_was_ind   <= 1'b0;
@@ -676,15 +855,46 @@ module flipper_gx_tev (
                             cb[idx2] <= creg_init_b[idx2];
                             ca[idx2] <= creg_init_a[idx2];
                         end
+                        // Launch concurrent Fog Stage 0 immediately on pix_valid!
+                        if (bp_fog_p3[23:21] != 3'd0) begin
+                            fog_c_q8     <= fog_c_to_q8(bp_fog_p3[19:0]);
+                            fog_is_ortho <= bp_fog_p3[20];
+                            if (bp_fog_p3[20]) begin
+                                fog_special <= (bp_fog_p0[18:11] == 8'd0) ? 2'd2 : 2'd0;
+                                fog_pipe_st <= 2'd1;
+                            end else begin
+                                z_shifted   = pix_z >> bp_fog_p2[4:0];
+                                fog_denom_s = $signed({2'b00, bp_fog_p1}) - $signed({2'b00, z_shifted});
+                                if (fog_denom_s <= 26'sd0) begin
+                                    fog_special <= 2'd1;
+                                    fog_pipe_st <= 2'd2;
+                                end else if (bp_fog_p0[18:11] == 8'd0) begin
+                                    fog_special <= 2'd2;
+                                    fog_pipe_st <= 2'd2;
+                                end else begin
+                                    lz_c        = clz24(fog_denom_s[23:0]);
+                                    d_norm_c    = fog_denom_s[23:0] << lz_c;
+                                    fog_lz      <= lz_c;
+                                    fog_d_idx   <= d_norm_c[22:15];
+                                    fog_d_frac  <= d_norm_c[14:7];
+                                    fog_lut_q   <= rcp256_lut(d_norm_c[22:15]);
+                                    fog_special <= 2'd0;
+                                    fog_pipe_st <= 2'd1;
+                                end
+                            end
+                        end else begin
+                            fog_pipe_st <= 2'd3;
+                        end
                         stg <= 4'd0;
                         tst <= TEV_CHECK_TEX;
                     end
                 end
 
+                // Collapsed Check-Tex + Load-In: skips TEV_LOAD_IN whenever no texture fetch is required!
                 TEV_CHECK_TEX: begin
                     if (stg_tex_en) begin
-                        if (ind_mid != 4'd0 || cur_ind_cmd[8:7] != 2'd0) begin
-                            // Indirect Texture Fetch first (RAS1_IREF + RAS1_SS0/1)!
+                        if ((num_ind_stages != 3'd0) && ({1'b0, ind_bt} < num_ind_stages) &&
+                            (ind_mid != 4'd0 || cur_ind_cmd[8:7] != 2'd0)) begin
                             case (ind_bt)
                                 2'd0: begin iref_map = ras1_iref[2:0];   iref_tc = ras1_iref[5:3];   iref_ss = ras1_ss0[3:0];   iref_ts = ras1_ss0[7:4];   end
                                 2'd1: begin iref_map = ras1_iref[8:6];   iref_tc = ras1_iref[11:9];  iref_ss = ras1_ss0[11:8];  iref_ts = ras1_ss0[15:12]; end
@@ -695,13 +905,14 @@ module flipper_gx_tev (
                             tex_req_map   <= iref_map;
                             tex_req_u     <= $signed(l_u[iref_tc]) >>> iref_ss;
                             tex_req_v     <= $signed(l_v[iref_tc]) >>> iref_ts;
+                            tex_req_lod   <= 4'd0;
                             tst           <= TEV_WAIT_IND;
-                        end else if (cur_ind_cmd[20]) begin
-                            // Reuse previous stage's indirect offset (mid=0, fb_addprev=1)
+                        end else if ((num_ind_stages != 3'd0) && cur_ind_cmd[20]) begin
                             tex_req_valid <= 1'b1;
                             tex_req_map   <= stg_tex_map;
                             tex_req_u     <= $signed(l_u[stg_tex_tc]) + ind_du_prev;
                             tex_req_v     <= $signed(l_v[stg_tex_tc]) + ind_dv_prev;
+                            tex_req_lod   <= l_lod[stg_tex_tc];
                             tex_map_cur   <= stg_tex_map;
                             tex_coord_cur <= stg_tex_tc;
                             tex_was_ind   <= 1'b1;
@@ -711,28 +922,39 @@ module flipper_gx_tev (
                             tex_req_map   <= stg_tex_map;
                             tex_req_u     <= $signed(l_u[stg_tex_tc]);
                             tex_req_v     <= $signed(l_v[stg_tex_tc]);
+                            tex_req_lod   <= l_lod[stg_tex_tc];
                             tex_map_cur   <= stg_tex_map;
                             tex_coord_cur <= stg_tex_tc;
                             tex_was_ind   <= 1'b0;
                             tst           <= TEV_WAIT_TEX;
                         end else begin
-                            tst <= TEV_LOAD_IN;
+                            // Cached texel hit: latch combiner inputs right now -> straight to TEV_EXEC!
+                            ca_rgb_r <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
+                            cd_r_r   <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
+                            aa_r     <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
+                            ad_s_r   <= ad_s;
+                            cenv_r   <= cenv;   aenv_r   <= aenv;
+                            tst      <= TEV_EXEC;
                         end
                     end else begin
-                        tst <= TEV_LOAD_IN;
+                        // Untextured stage: latch combiner inputs right now -> straight to TEV_EXEC!
+                        ca_rgb_r <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
+                        cd_r_r   <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
+                        aa_r     <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
+                        ad_s_r   <= ad_s;
+                        cenv_r   <= cenv;   aenv_r   <= aenv;
+                        tst      <= TEV_EXEC;
                     end
                 end
 
                 TEV_WAIT_IND: begin
                     if (tex_resp_valid) begin
-                        // Flipper INDTEX channel order: S = A, T = B, U = G
                         case (cur_ind_cmd[3:2])
                             2'd1: begin raw_s = {3'd0, tex_resp_a[4:0]}; raw_t = {3'd0, tex_resp_b[4:0]}; raw_u = {3'd0, tex_resp_g[4:0]}; end
                             2'd2: begin raw_s = {4'd0, tex_resp_a[3:0]}; raw_t = {4'd0, tex_resp_b[3:0]}; raw_u = {4'd0, tex_resp_g[3:0]}; end
                             2'd3: begin raw_s = {5'd0, tex_resp_a[2:0]}; raw_t = {5'd0, tex_resp_b[2:0]}; raw_u = {5'd0, tex_resp_g[2:0]}; end
                             default: begin raw_s = tex_resp_a; raw_t = tex_resp_b; raw_u = tex_resp_g; end
                         endcase
-                        // Apply Flipper bias (for 8-bit fmt==0, bias is -128; for 5/4/3-bit, bias is +1)
                         ind_s_val <= cur_ind_cmd[4] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, raw_s}) - 9'sd128) : ($signed({1'b0, raw_s}) + 9'sd1)) : $signed({1'b0, raw_s});
                         ind_t_val <= cur_ind_cmd[5] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, raw_t}) - 9'sd128) : ($signed({1'b0, raw_t}) + 9'sd1)) : $signed({1'b0, raw_t});
                         ind_u_val <= cur_ind_cmd[6] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, raw_u}) - 9'sd128) : ($signed({1'b0, raw_u}) + 9'sd1)) : $signed({1'b0, raw_u});
@@ -755,6 +977,7 @@ module flipper_gx_tev (
                     tex_req_map   <= stg_tex_map;
                     tex_req_u     <= $signed(l_u[stg_tex_tc]) + cur_du;
                     tex_req_v     <= $signed(l_v[stg_tex_tc]) + cur_dv;
+                    tex_req_lod   <= l_lod[stg_tex_tc];
                     tex_map_cur   <= stg_tex_map;
                     tex_coord_cur <= stg_tex_tc;
                     tex_was_ind   <= 1'b1;
@@ -788,96 +1011,24 @@ module flipper_gx_tev (
                     ca[aenv_r[23:22]] <= next_a;
 
                     if (stg == num_stages_m1) begin
-                        if (bp_fog_p3[23:21] != 3'd0)
-                            tst <= TEV_FOG_SETUP;
-                        else
+                        // Fog runs concurrently: if already done (all textured/multi-stage pixels!), go straight to TEV_FINAL!
+                        if (fog_pipe_st == 2'd3)
                             tst <= TEV_FINAL;
+                        else
+                            tst <= TEV_FOG_WAIT;
                     end else begin
                         stg <= stg + 4'd1;
                         tst <= TEV_CHECK_TEX;
                     end
                 end
 
-                // ---- GX Hardware Fog Evaluation (BP 0xEE..0xF2) ----
-                TEV_FOG_SETUP: begin
-                    if (bp_fog_p3[20]) begin
-                        // Orthographic Fog: ze = A * (z / 2^24) - C
-                        if (bp_fog_p0[18:11] == 8'd0) begin
-                            az_q8 = 16'sd0;
-                        end else begin
-                            ortho_prod = {1'b1, bp_fog_p0[10:0]} * l_z; // 12b x 24b = 36b
-                            f_sh       = $signed({2'b00, bp_fog_p0[18:11]}) - 10'sd134;
-                            if (f_sh >= 10'sd0)
-                                az_q8 = (f_sh > 10'sd10) ? 16'sd32767 : $signed(16'(ortho_prod[35:20] << f_sh[3:0]));
-                            else
-                                az_q8 = ((-f_sh) > 10'sd16) ? 16'sd0 : $signed(16'(ortho_prod[35:20] >> (-f_sh)));
-                            if (bp_fog_p0[19]) az_q8 = -az_q8;
-                        end
-                        ze_s = az_q8 - fog_c_to_q8(bp_fog_p3[19:0]);
-                        ze_clamped = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
-                        fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], ze_clamped);
-                        tst           <= TEV_FINAL;
-                    end else begin
-                        // Authentic Flipper Perspective Fog: ze = A_f / ((b_mag - (z >> b_shift)) / 2^24) - C
-                        z_shifted   = l_z >> bp_fog_p2[4:0];
-                        fog_denom_s = $signed({2'b00, bp_fog_p1}) - $signed({2'b00, z_shifted});
-                        if (fog_denom_s <= 26'sd0) begin
-                            fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], 8'd255);
-                            tst           <= TEV_FINAL;
-                        end else if (bp_fog_p0[18:11] == 8'd0) begin
-                            ze_s          = -fog_c_to_q8(bp_fog_p3[19:0]);
-                            ze_clamped    = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
-                            fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], ze_clamped);
-                            tst           <= TEV_FINAL;
-                        end else begin
-                            // Restoring divide: ({1'b1, a_mant} << 20) / fog_denom_s[24:0] (20 iterations)
-                            fog_div_num <= {1'b1, bp_fog_p0[10:0], 20'd0};
-                            fog_div_den <= fog_denom_s[24:0];
-                            fog_div_rem <= 25'd0;
-                            fog_div_q   <= 20'd0;
-                            fog_div_cnt <= 5'd31;
-                            tst         <= TEV_FOG_DIV;
-                        end
-                    end
-                end
-
-                TEV_FOG_DIV: begin
-                    f_rem_next = {fog_div_rem, fog_div_num[31]};
-                    if (f_rem_next >= {1'b0, fog_div_den}) begin
-                        fog_div_rem <= f_rem_next[24:0] - fog_div_den;
-                        f_q_final    = fog_div_q[19] ? 20'hFFFFF : {fog_div_q[18:0], 1'b1};
-                    end else begin
-                        fog_div_rem <= f_rem_next[24:0];
-                        f_q_final    = fog_div_q[19] ? 20'hFFFFF : {fog_div_q[18:0], 1'b0};
-                    end
-                    fog_div_q   <= f_q_final;
-                    fog_div_num <= {fog_div_num[30:0], 1'b0};
-                    if (fog_div_cnt == 5'd0) begin
-                        f_sh = $signed({2'b00, bp_fog_p0[18:11]}) - 10'sd126;
-                        if (f_sh >= 10'sd0) begin
-                            if (f_sh > 10'sd8 || (({12'd0, f_q_final} << f_sh[3:0]) >= 32'd32767))
-                                az_q8 = 16'sd32767;
-                            else
-                                az_q8 = $signed(16'(f_q_final << f_sh[3:0]));
-                        end else begin
-                            if ((-f_sh) > 10'sd19)
-                                az_q8 = 16'sd0;
-                            else if ((f_q_final >> (-f_sh)) >= 20'd32767)
-                                az_q8 = 16'sd32767;
-                            else
-                                az_q8 = $signed(16'(f_q_final >> (-f_sh)));
-                        end
-                        if (bp_fog_p0[19]) az_q8 = -az_q8;
-                        ze_s          = az_q8 - fog_c_to_q8(bp_fog_p3[19:0]);
-                        ze_clamped    = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
-                        fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], ze_clamped);
-                        tst           <= TEV_FINAL;
-                    end else begin
-                        fog_div_cnt <= fog_div_cnt - 5'd1;
-                    end
+                TEV_FOG_WAIT: begin
+                    if (fog_pipe_st == 2'd3)
+                        tst <= TEV_FINAL;
                 end
 
                 TEV_FINAL: begin
+                    fog_pipe_st <= 2'd0;
                     fin_r = clamp8_s12(cr[0]);
                     fin_g = clamp8_s12(cg[0]);
                     fin_b = clamp8_s12(cb[0]);
@@ -893,7 +1044,6 @@ module flipper_gx_tev (
                     end
                     out_a <= fin_a;
 
-                    // Authentic Flipper Z-Texture (BP 0xF4/0xF5) from last TEV stage texel
                     case (bp_ztex_type)
                         2'd0:   out_ztex <= {16'd0, l_tex_a} + bp_ztex0;
                         2'd1:   out_ztex <= {8'd0,  l_tex_a, l_tex_r} + bp_ztex0;

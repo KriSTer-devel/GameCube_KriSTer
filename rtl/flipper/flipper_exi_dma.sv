@@ -114,6 +114,7 @@ module flipper_exi_dma #(
     // EXI Hardware DMA & MemCard FSM
     typedef enum logic [3:0] {
         EDMA_IDLE,
+        EDMA_ROM_RD,       // 1-cycle wait for synchronous gc_exi_font_bram to latch new ipl_byte_pos
         EDMA_ROM_WAIT,
         EDMA_WR_MEM,
         EDMA_RD_MEM,
@@ -247,6 +248,11 @@ module flipper_exi_dma #(
                     dma_req <= 1'b0;
                 end
 
+                EDMA_ROM_RD: begin
+                    // ipl_byte_pos is now stable; gc_exi_font_bram latches font_rd_data on this posedge
+                    edma_st <= EDMA_ROM_WAIT;
+                end
+
                 EDMA_ROM_WAIT: begin
                     dma_req   <= 1'b1;
                     dma_we    <= 1'b1;
@@ -274,7 +280,7 @@ module flipper_exi_dma #(
                                 dma_addr  <= {1'b0, edma_mar + 25'd4};
                                 dma_wdata <= read_sram32(ipl_byte_pos[5:0] + 6'd4);
                             end else if (edma_ch == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_rom) begin
-                                edma_st <= EDMA_ROM_WAIT;
+                                edma_st <= EDMA_ROM_RD;
                             end else begin
                                 dma_req   <= 1'b1;
                                 dma_we    <= 1'b1;
@@ -507,7 +513,7 @@ module flipper_exi_dma #(
                                         edma_st  <= EDMA_RD_MEM;
                                     end else begin
                                         if (ch_idx == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_rom) begin
-                                            edma_st <= EDMA_ROM_WAIT;
+                                            edma_st <= EDMA_ROM_RD;
                                         end else begin
                                             dma_req   <= 1'b1;
                                             dma_we    <= 1'b1;

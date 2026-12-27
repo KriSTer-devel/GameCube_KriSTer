@@ -40,9 +40,10 @@ module tb_phase13_gx
     logic [24:0] tex_dma_addr;
     logic [31:0] tex_dma_rdata;
 
-    logic        efb_dma_req, efb_dma_we, efb_dma_ready;
+    logic        efb_dma_req, efb_dma_we, efb_dma_burst, efb_dma_ready;
     logic [24:0] efb_dma_addr;
     logic [31:0] efb_dma_wdata;
+    logic [255:0] efb_dma_wdata256;
 
     logic        xf_we;
     logic [15:0] xf_addr;
@@ -82,6 +83,7 @@ module tb_phase13_gx
     logic [7:0]  tev_ras_r, tev_ras_g, tev_ras_b, tev_ras_a;
     logic [7:0]  tev_ras1_r, tev_ras1_g, tev_ras1_b, tev_ras1_a;
     logic [7:0][23:0] tev_u_texel, tev_v_texel;
+    logic [7:0][3:0]  tev_pix_lod;
     logic [23:0] tev_pix_z;
     logic [7:0]  tev_out_r, tev_out_g, tev_out_b, tev_out_a;
     logic [23:0] tev_out_ztex;
@@ -89,6 +91,7 @@ module tb_phase13_gx
     logic        tex_req_valid, tex_resp_valid;
     logic [2:0]  tex_req_map;
     logic signed [23:0] tex_req_u, tex_req_v;
+    logic [3:0]  tex_req_lod;
     logic [7:0]  tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a;
     logic [7:0][10:0] map_width, map_height;
 
@@ -124,8 +127,20 @@ module tb_phase13_gx
             end
 
             efb_dma_ready <= efb_dma_req && !efb_dma_ready;
-            if (efb_dma_req && !efb_dma_ready && efb_dma_we)
-                mem1[efb_dma_addr[19:2]] <= efb_dma_wdata;
+            if (efb_dma_req && !efb_dma_ready && efb_dma_we) begin
+                if (efb_dma_burst) begin
+                    mem1[{efb_dma_addr[19:5], 3'd0}] <= efb_dma_wdata256[255:224];
+                    mem1[{efb_dma_addr[19:5], 3'd1}] <= efb_dma_wdata256[223:192];
+                    mem1[{efb_dma_addr[19:5], 3'd2}] <= efb_dma_wdata256[191:160];
+                    mem1[{efb_dma_addr[19:5], 3'd3}] <= efb_dma_wdata256[159:128];
+                    mem1[{efb_dma_addr[19:5], 3'd4}] <= efb_dma_wdata256[127:96];
+                    mem1[{efb_dma_addr[19:5], 3'd5}] <= efb_dma_wdata256[95:64];
+                    mem1[{efb_dma_addr[19:5], 3'd6}] <= efb_dma_wdata256[63:32];
+                    mem1[{efb_dma_addr[19:5], 3'd7}] <= efb_dma_wdata256[31:0];
+                end else begin
+                    mem1[efb_dma_addr[19:2]] <= efb_dma_wdata;
+                end
+            end
         end
     end
 
@@ -148,6 +163,7 @@ module tb_phase13_gx
         .wgp_burst32     (1'b0),
         .mem_rd_req      (cp_mem_req),
         .mem_rd_addr     (cp_mem_addr),
+        .mem_rd_burst    (),
         .mem_rd_ready    (cp_mem_ready),
         .mem_rd_rdata    (cp_mem_rdata),
         .xf_we           (xf_we),
@@ -253,6 +269,7 @@ module tb_phase13_gx
         .req_map    (tex_req_map),
         .req_u      (tex_req_u),
         .req_v      (tex_req_v),
+        .req_lod    (tex_req_lod),
         .resp_valid (tex_resp_valid),
         .resp_r     (tex_resp_r),
         .resp_g     (tex_resp_g),
@@ -262,6 +279,7 @@ module tb_phase13_gx
         .map_width  (map_width),
         .map_height (map_height),
         .dma_req    (tex_dma_req),
+        .dma_burst  (),
         .dma_addr   (tex_dma_addr),
         .dma_ready  (tex_dma_ready),
         .dma_rdata  (tex_dma_rdata),
@@ -285,6 +303,7 @@ module tb_phase13_gx
         .ras1_a         (tev_ras1_a),
         .pix_u_texel    (tev_u_texel),
         .pix_v_texel    (tev_v_texel),
+        .pix_lod        (tev_pix_lod),
         .pix_z          (tev_pix_z),
         .out_valid      (tev_out_valid),
         .out_alpha_pass (tev_out_alpha_pass),
@@ -297,6 +316,7 @@ module tb_phase13_gx
         .tex_req_map    (tex_req_map),
         .tex_req_u      (tex_req_u),
         .tex_req_v      (tex_req_v),
+        .tex_req_lod    (tex_req_lod),
         .tex_resp_valid (tex_resp_valid),
         .tex_resp_r     (tex_resp_r),
         .tex_resp_g     (tex_resp_g),
@@ -325,6 +345,7 @@ module tb_phase13_gx
         .tev_ras1_a         (tev_ras1_a),
         .tev_u_texel        (tev_u_texel),
         .tev_v_texel        (tev_v_texel),
+        .tev_pix_lod        (tev_pix_lod),
         .tev_pix_z          (tev_pix_z),
         .tev_out_valid      (tev_out_valid),
         .tev_out_alpha_pass (tev_out_alpha_pass),
@@ -366,8 +387,10 @@ module tb_phase13_gx
         .cpu_efb_rdata      (cpu_efb_rdata),
         .dma_req            (efb_dma_req),
         .dma_we             (efb_dma_we),
+        .dma_burst          (efb_dma_burst),
         .dma_addr           (efb_dma_addr),
         .dma_wdata          (efb_dma_wdata),
+        .dma_wdata256       (efb_dma_wdata256),
         .dma_ready          (efb_dma_ready)
     );
 
