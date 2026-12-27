@@ -278,6 +278,7 @@ module gamecube_top
     logic        wgp_dma_req, wgp_dma_we, wgp_dma_ready;
     logic [24:0] wgp_dma_addr;
     logic [31:0] wgp_dma_wdata;
+    logic        cp_ring_full;
 
     gekko_wgp u_wgp (
         .clk           (clk),
@@ -289,6 +290,7 @@ module gamecube_top
         .wgp_flush     (wgp_flush | pi_fifo_reset_pulse),
         .pi_fifo_en    (pi_fifo_end_out != 32'd0),
         .pi_fifo_wptr  (pi_fifo_wptr_out[24:0]),
+        .cp_ring_full  (cp_ring_full),
         .dma_req       (wgp_dma_req),
         .dma_we        (wgp_dma_we),
         .dma_addr      (wgp_dma_addr),
@@ -468,6 +470,35 @@ module gamecube_top
     logic [24:0] gx_dma_addr;
     logic [31:0] gx_dma_wdata, gx_dma_rdata;
 
+    // 2-Way GX DMA Arbiter -> flipper_mi Master 1 (HP2, same port as CP Ring FIFO reads -> strict AXI4 ordering!)
+    logic        mi_gx_req, mi_gx_we, mi_gx_ready;
+    logic [24:0] mi_gx_addr;
+    logic [31:0] mi_gx_wdata, mi_gx_rdata;
+    logic [1:0]  gx_dma_owner; // 0=idle, 1=WGP, 2=EFB
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            gx_dma_owner <= 2'd0;
+        end else if (gx_dma_owner == 2'd0) begin
+            if (wgp_dma_req)     gx_dma_owner <= 2'd1;
+            else if (gx_dma_req) gx_dma_owner <= 2'd2;
+        end else if (mi_gx_ready) begin
+            gx_dma_owner <= 2'd0;
+        end
+    end
+
+    assign mi_gx_req     = (gx_dma_owner == 2'd1) ? wgp_dma_req   :
+                           (gx_dma_owner == 2'd2) ? gx_dma_req    : 1'b0;
+    assign mi_gx_we      = (gx_dma_owner == 2'd1) ? wgp_dma_we    :
+                           (gx_dma_owner == 2'd2) ? gx_dma_we     : 1'b0;
+    assign mi_gx_addr    = (gx_dma_owner == 2'd1) ? wgp_dma_addr  :
+                           (gx_dma_owner == 2'd2) ? gx_dma_addr   : 25'd0;
+    assign mi_gx_wdata   = (gx_dma_owner == 2'd1) ? wgp_dma_wdata :
+                           (gx_dma_owner == 2'd2) ? gx_dma_wdata  : 32'd0;
+    assign wgp_dma_ready = (gx_dma_owner == 2'd1) && mi_gx_ready;
+    assign gx_dma_ready  = (gx_dma_owner == 2'd2) && mi_gx_ready;
+    assign gx_dma_rdata  = mi_gx_rdata;
+
     logic        gx_rd_req, gx_rd_ready;
     logic [2:0]  gx_rd_size;
     logic [24:0] gx_rd_addr;
@@ -507,7 +538,7 @@ module gamecube_top
     assign tex_dma_rdata = gx_rd_rdata;
     assign cp_rd_rdata   = gx_rd_rdata;
 
-    // 4-Way System DMA Arbiter -> flipper_mi Master 3 (Priority: DSP/ARAM > WGP > EXI/MemCard > DI)
+    // 3-Way System DMA Arbiter -> flipper_mi Master 3 (HP3: DSP/ARAM > EXI/MemCard > DI)
     logic        dsp_dma_req, dsp_dma_we, dsp_dma_ready;
     logic [25:0] dsp_dma_addr;
     logic [31:0] dsp_dma_wdata, dsp_dma_rdata;
@@ -523,14 +554,13 @@ module gamecube_top
     logic        sys_dma_req, sys_dma_we, sys_dma_ready;
     logic [25:0] sys_dma_addr;
     logic [31:0] sys_dma_wdata, sys_dma_rdata;
-    logic [2:0]  sys_dma_owner; // 0=idle, 1=DSP, 2=WGP, 3=EXI, 4=DI
+    logic [2:0]  sys_dma_owner; // 0=idle, 1=DSP, 3=EXI, 4=DI
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             sys_dma_owner <= 3'd0;
         end else if (sys_dma_owner == 3'd0) begin
             if (dsp_dma_req)      sys_dma_owner <= 3'd1;
-            else if (wgp_dma_req) sys_dma_owner <= 3'd2;
             else if (exi_dma_req) sys_dma_owner <= 3'd3;
             else if (di_dma_req)  sys_dma_owner <= 3'd4;
         end else if (sys_dma_ready) begin
@@ -539,24 +569,19 @@ module gamecube_top
     end
 
     assign sys_dma_req   = (sys_dma_owner == 3'd1) ? dsp_dma_req   :
-                           (sys_dma_owner == 3'd2) ? wgp_dma_req   :
                            (sys_dma_owner == 3'd3) ? exi_dma_req   :
                            (sys_dma_owner == 3'd4) ? di_dma_req    : 1'b0;
     assign sys_dma_we    = (sys_dma_owner == 3'd1) ? dsp_dma_we    :
-                           (sys_dma_owner == 3'd2) ? wgp_dma_we    :
                            (sys_dma_owner == 3'd3) ? exi_dma_we    :
                            (sys_dma_owner == 3'd4) ? di_dma_we     : 1'b0;
     assign sys_dma_addr  = (sys_dma_owner == 3'd1) ? dsp_dma_addr          :
-                           (sys_dma_owner == 3'd2) ? {1'b0, wgp_dma_addr}  :
                            (sys_dma_owner == 3'd3) ? exi_dma_addr          :
                            (sys_dma_owner == 3'd4) ? {1'b0, di_dma_addr}   : 26'd0;
     assign sys_dma_wdata = (sys_dma_owner == 3'd1) ? dsp_dma_wdata :
-                           (sys_dma_owner == 3'd2) ? wgp_dma_wdata :
                            (sys_dma_owner == 3'd3) ? exi_dma_wdata :
                            (sys_dma_owner == 3'd4) ? di_dma_wdata  : 32'd0;
 
     assign dsp_dma_ready = (sys_dma_owner == 3'd1) && sys_dma_ready;
-    assign wgp_dma_ready = (sys_dma_owner == 3'd2) && sys_dma_ready;
     assign exi_dma_ready = (sys_dma_owner == 3'd3) && sys_dma_ready;
     assign di_dma_ready  = (sys_dma_owner == 3'd4) && sys_dma_ready;
     assign dsp_dma_rdata = sys_dma_rdata;
@@ -621,12 +646,12 @@ module gamecube_top
         .vi_addr        (vi_dma_addr),
         .vi_ready       (vi_dma_ready),
         .vi_rdata       (vi_dma_rdata),
-        .gx_req         (gx_dma_req),
-        .gx_we          (gx_dma_we),
-        .gx_addr        (gx_dma_addr),
-        .gx_wdata       (gx_dma_wdata),
-        .gx_ready       (gx_dma_ready),
-        .gx_rdata       (gx_dma_rdata),
+        .gx_req         (mi_gx_req),
+        .gx_we          (mi_gx_we),
+        .gx_addr        (mi_gx_addr),
+        .gx_wdata       (mi_gx_wdata),
+        .gx_ready       (mi_gx_ready),
+        .gx_rdata       (mi_gx_rdata),
         .gx_rd_req      (gx_rd_req),
         .gx_rd_size     (gx_rd_size),
         .gx_rd_addr     (gx_rd_addr),
@@ -1074,7 +1099,8 @@ module gamecube_top
         .tex_busy        (tex_busy),
         .cp_irq          (irq_cp),
         .pe_token_irq    (irq_pe_token),
-        .pe_finish_irq   (irq_pe_finish)
+        .pe_finish_irq   (irq_pe_finish),
+        .cp_ring_full    (cp_ring_full)
     );
 
     flipper_gx_xf u_gx_xf (

@@ -1295,7 +1295,9 @@ module flipper_gx_xf
                 end
                 X_CL_RCP: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=cl_da; fp_b<=fp_res; xst<=X_CL_T; end
                 X_CL_T: if (fp_done) begin
-                    cl_t <= fp_res;
+                    if (fp_res[31])                         cl_t <= 32'h0000_0000;
+                    else if (fp_res[30:0] > 31'h3F80_0000)  cl_t <= 32'h3F80_0000;
+                    else                                    cl_t <= fp_res;
                     dot_q8 = fp32_to_fixed(fp_res, 4'd8);
                     cl_tq8 <= (dot_q8 <= 26'sd0) ? 9'd0 : (dot_q8 >= 26'sd256) ? 9'd256 : dot_q8[8:0];
                     fp_start <= 1; fp_op <= FP_OP_ADD; fp_a <= cl_b.cx; fp_b <= {~cl_a.cx[31], cl_a.cx[30:0]}; xst <= X_CL_DX;
@@ -1315,9 +1317,11 @@ module flipper_gx_xf
                 X_CL_DW: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_MUL; fp_a<=fp_res; fp_b<=cl_t; xst<=X_CL_MW; end
                 X_CL_MW: if (fp_done) begin fp_start<=1; fp_op<=FP_OP_ADD; fp_a<=cl_a.cw; fp_b<=fp_res; xst<=X_CL_AW; end
                 X_CL_AW: if (fp_done) begin
-                    cw       <= fp_res;
+                    logic [31:0] cw_safe;
+                    cw_safe   = (fp_res[31] || fp_res[30:23] < 8'd113) ? 32'h3C23_D70A : fp_res;
+                    cw       <= cw_safe;
                     fp_start <= 1; fp_op <= FP_OP_RCP;
-                    fp_a     <= (fp_res[31] || fp_res[30:23] < 8'd113) ? 32'h3C23_D70A : fp_res;
+                    fp_a     <= cw_safe;
                     xst      <= X_RCP_W;
                 end
 

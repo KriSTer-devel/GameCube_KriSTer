@@ -200,7 +200,8 @@ module tb_phase13_gx
         .tex_busy        (tex_busy),
         .cp_irq          (cp_irq_unused),
         .pe_token_irq    (pe_tok_unused),
-        .pe_finish_irq   (pe_fin_unused)
+        .pe_finish_irq   (pe_fin_unused),
+        .cp_ring_full       ()
     );
 
     flipper_gx_xf u_xf (

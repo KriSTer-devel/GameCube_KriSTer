@@ -74,7 +74,9 @@ module l1_meta_ram (
     assign rdata_c = mem[raddr_c];
 endmodule
 
-module gekko_l2_cache (
+module gekko_l2_cache #(
+    parameter bit RST_SWEEP_L2 = 1'b1
+) (
     input  logic        clk,
     input  logic        rst_n,
 
@@ -290,17 +292,18 @@ module gekko_l2_cache (
     logic [12:0] pend_inval32_base; // PA[17:5]
     logic [1:0]  inval32_sub;
 
-    // Pending Host DI DMA range invalidation (1 slot/cycle across 8B L2 lines, max 32,768 = full L2)
+    // Pending Host DI DMA / Soft-Reset full-L2 URAM invalidation (1 slot/cycle, 32,768 cycles = 0.40 ms @ 81 MHz)
     logic        di_inv_pend;
+    logic        rst_inv_active;
     logic [14:0] di_inv_idx;
     logic [15:0] di_inv_rem;
 
-    // 4-entry FIFO for 8-byte MI DMA write snoops (zero dropped snoops!)
-    logic [14:0] snoop_fifo [0:3];
-    logic [1:0]  snoop_wptr, snoop_rptr;
-    logic [2:0]  snoop_cnt;
-    wire         snoop_empty = (snoop_cnt == 3'd0);
-    wire         snoop_full  = (snoop_cnt == 3'd4);
+    // 16-entry FIFO for 8-byte MI DMA write snoops (zero dropped snoops!)
+    logic [14:0] snoop_fifo [0:15];
+    logic [3:0]  snoop_wptr, snoop_rptr;
+    logic [4:0]  snoop_cnt;
+    wire         snoop_empty = (snoop_cnt == 5'd0);
+    wire         snoop_full  = (snoop_cnt == 5'd16);
 
     wire snoop_push = snoop_inval_en && !snoop_full;
     wire snoop_pop  = (st == L2_IDLE) && !cpu_inval_en && !pend_inval32 && !di_inv_pend && !snoop_empty;
@@ -383,14 +386,15 @@ module gekko_l2_cache (
             pend_inval32      <= 1'b0;
             pend_inval32_base <= 13'd0;
             inval32_sub       <= 2'd0;
-            di_inv_pend       <= 1'b0;
+            di_inv_pend       <= RST_SWEEP_L2;
+            rst_inv_active    <= RST_SWEEP_L2;
             di_inv_idx        <= 15'd0;
-            di_inv_rem        <= 16'd0;
+            di_inv_rem        <= RST_SWEEP_L2 ? 16'd32768 : 16'd0;
             di_inval_done     <= 1'b0;
-            snoop_wptr        <= 2'd0;
-            snoop_rptr        <= 2'd0;
-            snoop_cnt         <= 3'd0;
-            for (si = 0; si < 4; si = si + 1) snoop_fifo[si] <= 15'd0;
+            snoop_wptr        <= 4'd0;
+            snoop_rptr        <= 4'd0;
+            snoop_cnt         <= 5'd0;
+            for (si = 0; si < 16; si = si + 1) snoop_fifo[si] <= 15'd0;
         end else begin
             logic pw_push, pw_pop;
             pw_push       = 1'b0;
@@ -440,9 +444,10 @@ module gekko_l2_cache (
                     req_snoop_hit_r <= 1'b1;
                 di_slots_w  = (di_inval_len + {22'd0, di_inval_addr[2:0]} + 25'd7) >> 3;
                 di_inv_idx  <= di_inval_addr[17:3];
-                di_inv_rem  <= (di_slots_w == 25'd0) ? 16'd1 :
-                               (di_slots_w >= 25'd32768) ? 16'd32768 : di_slots_w[15:0];
-                di_inv_pend <= 1'b1;
+                di_inv_rem     <= (di_slots_w == 25'd0) ? 16'd1 :
+                                  (di_slots_w >= 25'd32768) ? 16'd32768 : di_slots_w[15:0];
+                di_inv_pend    <= 1'b1;
+                rst_inv_active <= 1'b0;
             end else begin
                 if (snoop_l1_tag_hit) begin
                     l1_line_valid[snoop_inval_addr[13:5]] <= 1'b0;
@@ -455,14 +460,14 @@ module gekko_l2_cache (
             // Always capture 8-byte MI DMA snoop into L2 FIFO (never dropped!)
             if (snoop_push) begin
                 snoop_fifo[snoop_wptr] <= snoop_inval_addr[17:3];
-                snoop_wptr             <= snoop_wptr + 2'd1;
+                snoop_wptr             <= snoop_wptr + 4'd1;
             end
             if (snoop_pop) begin
-                snoop_rptr <= snoop_rptr + 2'd1;
+                snoop_rptr <= snoop_rptr + 4'd1;
             end
             case ({snoop_push, snoop_pop})
-                2'b10: snoop_cnt <= snoop_cnt + 3'd1;
-                2'b01: snoop_cnt <= snoop_cnt - 3'd1;
+                2'b10: snoop_cnt <= snoop_cnt + 5'd1;
+                2'b01: snoop_cnt <= snoop_cnt - 5'd1;
                 default: ;
             endcase
 
@@ -518,9 +523,10 @@ module gekko_l2_cache (
                         u_idx   <= di_inv_idx;
                         u_wdata <= 72'd0;
                         if (di_inv_rem <= 16'd1) begin
-                            di_inv_pend   <= 1'b0;
-                            di_inval_done <= 1'b1;
-                            st            <= L2_IDLE;
+                            di_inv_pend    <= 1'b0;
+                            di_inval_done  <= !rst_inv_active;
+                            rst_inv_active <= 1'b0;
+                            st             <= L2_IDLE;
                         end else begin
                             di_inv_idx <= di_inv_idx + 15'd1;
                             di_inv_rem <= di_inv_rem - 16'd1;
@@ -618,9 +624,10 @@ module gekko_l2_cache (
                     u_idx   <= di_inv_idx;
                     u_wdata <= 72'd0;
                     if (di_inv_rem <= 16'd1) begin
-                        di_inv_pend   <= 1'b0;
-                        di_inval_done <= 1'b1;
-                        st            <= L2_IDLE;
+                        di_inv_pend    <= 1'b0;
+                        di_inval_done  <= !rst_inv_active;
+                        rst_inv_active <= 1'b0;
+                        st             <= L2_IDLE;
                     end else begin
                         di_inv_idx <= di_inv_idx + 15'd1;
                         di_inv_rem <= di_inv_rem - 16'd1;

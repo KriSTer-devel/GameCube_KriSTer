@@ -120,10 +120,11 @@ module flipper_gx_cp
     input  logic        efb_busy,
     input  logic        tex_busy,
 
-    // PI Interrupts
+    // Interrupts & Linked-FIFO Backpressure -> Flipper PI / WGP
     output logic        cp_irq,
     output logic        pe_token_irq,
-    output logic        pe_finish_irq
+    output logic        pe_finish_irq,
+    output logic        cp_ring_full
 );
 
     // -------------------------------------------------------------------------
@@ -309,6 +310,9 @@ module flipper_gx_cp
     wire [24:0] cp_ring_size  = (cp_end_full >= cp_base_full) ? (cp_end_full - cp_base_full + 25'd32) : 25'd0;
     wire [24:0] cp_rw_dist    = (cp_wptr_full >= cp_rptr_full) ? (cp_wptr_full - cp_rptr_full)
                                                                : (cp_ring_size - (cp_rptr_full - cp_wptr_full));
+    wire [24:0] cp_wptr_next  = (cp_wptr_full >= cp_end_full) ? cp_base_full : (cp_wptr_full + 25'd32);
+    assign      cp_ring_full  = cp_cr[4] && cp_cr[0] && (cp_end_full != 25'd0) &&
+                                (cp_wptr_next == {cp_rptr_full[24:5], 5'b00000});
 
     logic [31:0] ring_buf;
     logic [2:0]  ring_buf_cnt;
@@ -462,11 +466,11 @@ module flipper_gx_cp
         begin
             w4 = fp32_mul4_cp(v.cw);
             case (plane)
-                3'd0: vtx_in_plane = v.clip_in;                                          // Near: cz + cw >= 0
-                3'd1: vtx_in_plane = !v.cx[31] || (v.cx[30:0] <= w4[30:0]);              // Left: cx >= -4*cw
-                3'd2: vtx_in_plane =  v.cx[31] || (v.cx[30:0] <= w4[30:0]);              // Right: cx <= +4*cw
-                3'd3: vtx_in_plane = !v.cy[31] || (v.cy[30:0] <= w4[30:0]);              // Bottom: cy >= -4*cw
-                3'd4: vtx_in_plane =  v.cy[31] || (v.cy[30:0] <= w4[30:0]);              // Top: cy <= +4*cw
+                3'd0: vtx_in_plane = v.clip_in;                                                             // Near: cz + cw >= 0
+                3'd1: vtx_in_plane = !v.cw[31] && (!v.cx[31] || (v.cx[30:0] <= w4[30:0]));                  // Left: cx >= -4*cw
+                3'd2: vtx_in_plane = !v.cw[31] && ( v.cx[31] || (v.cx[30:0] <= w4[30:0]));                  // Right: cx <= +4*cw
+                3'd3: vtx_in_plane = !v.cw[31] && (!v.cy[31] || (v.cy[30:0] <= w4[30:0]));                  // Bottom: cy >= -4*cw
+                3'd4: vtx_in_plane = !v.cw[31] && ( v.cy[31] || (v.cy[30:0] <= w4[30:0]));                  // Top: cy <= +4*cw
                 default: vtx_in_plane = v.clip_in;
             endcase
         end
@@ -476,7 +480,7 @@ module flipper_gx_cp
         logic [31:0] w4;
         begin
             w4 = fp32_mul4_cp(v.cw);
-            vtx_fast_in = v.clip_in && (v.cx[30:0] <= w4[30:0]) && (v.cy[30:0] <= w4[30:0]);
+            vtx_fast_in = v.clip_in && !v.cw[31] && (v.cx[30:0] <= w4[30:0]) && (v.cy[30:0] <= w4[30:0]);
         end
     endfunction
 
@@ -858,7 +862,10 @@ module flipper_gx_cp
             // MMIO Writes (CP + PE) — hardware 32-byte alignment (& 16'hFFE0) matches Flipper & flipper_pi.sv!
             if (cp_mmio_req && cp_mmio_we) begin
                 case (cp_mmio_off[7:0])
-                    8'h02: cp_cr           <= cp_mmio_wdata;
+                    8'h02: begin
+                        cp_cr <= cp_mmio_wdata;
+                        if (!cp_mmio_wdata[0]) ring_buf_cnt <= 3'd0;
+                    end
                     8'h20: cp_fifo_base_lo <= cp_mmio_wdata & 16'hFFE0;
                     8'h22: cp_fifo_base_hi <= cp_mmio_wdata & 16'h01FF;
                     8'h24: cp_fifo_end_lo  <= cp_mmio_wdata & 16'hFFE0;
@@ -871,8 +878,8 @@ module flipper_gx_cp
                     8'h32: cp_fifo_dist_hi <= cp_mmio_wdata & 16'h01FF;
                     8'h34: cp_fifo_wptr_lo <= cp_mmio_wdata & 16'hFFE0;
                     8'h36: cp_fifo_wptr_hi <= cp_mmio_wdata & 16'h01FF;
-                    8'h38: cp_fifo_rptr_lo <= cp_mmio_wdata & 16'hFFE0;
-                    8'h3A: cp_fifo_rptr_hi <= cp_mmio_wdata & 16'h01FF;
+                    8'h38: begin cp_fifo_rptr_lo <= cp_mmio_wdata & 16'hFFE0; ring_buf_cnt <= 3'd0; end
+                    8'h3A: begin cp_fifo_rptr_hi <= cp_mmio_wdata & 16'h01FF; ring_buf_cnt <= 3'd0; end
                     8'h3C: cp_fifo_bp_lo   <= cp_mmio_wdata & 16'hFFE0;
                     8'h3E: cp_fifo_bp_hi   <= cp_mmio_wdata & 16'h01FF;
                     default: ;

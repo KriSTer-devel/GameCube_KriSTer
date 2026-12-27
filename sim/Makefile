@@ -34,7 +34,7 @@ ALL_RTL    := $(PKG_SV) $(GEKKO_SV) $(FLIPPER_SV) $(TOP_SV)
 
 .PHONY: all check lint clean \
         run_phase13_audio run_phase13_gx run_phase13_speed \
-        run_phase12_unit run_phase11_unit run_phase10_unit
+        run_phase12_unit run_phase11_unit run_phase10_unit run_phase14_sky_ocean run_phase14_pe_finish run_phase14_soft_reset
 
 all: check
 
@@ -147,7 +147,7 @@ run_phase10_unit: obj_phase10_unit/Vtb_phase10_unit
 # Full Shift-Left Check Gate (ALL tests + gamecube_top --lint-only)
 # -----------------------------------------------------------------------------
 check: lint run_phase13_audio run_phase13_gx run_phase13_speed \
-       run_phase12_unit run_phase11_unit run_phase10_unit
+       run_phase12_unit run_phase11_unit run_phase10_unit run_phase14_sky_ocean run_phase14_pe_finish run_phase14_soft_reset
 	@echo "=========================================="
 	@echo " ALL PHASE 13 CHECKS PASSED (100% GREEN!)"
 	@echo "=========================================="
@@ -155,3 +155,39 @@ check: lint run_phase13_audio run_phase13_gx run_phase13_speed \
 clean:
 	rm -rf obj_phase13_audio obj_phase13_gx obj_phase13_speed \
 	       obj_phase12_unit obj_phase11_unit obj_phase10_unit
+
+# -----------------------------------------------------------------------------
+# Phase 14 Verification Gates (Sky/Ocean, 1000-Frame PE_FINISH, Soft-Reset L2)
+# -----------------------------------------------------------------------------
+obj_phase14_sky_ocean/Vtb_phase13_gx: $(VINC)/verilated.cpp tb_phase13_gx.sv tb_phase14_sky_ocean.cpp $(PKG_SV) \
+                                      $(wildcard $(RTL_DIR)/flipper/flipper_gx_*.sv)
+	$(VERILATOR) $(VFLAGS) --Mdir obj_phase14_sky_ocean --top-module tb_phase13_gx \
+		$(PKG_SV) $(wildcard $(RTL_DIR)/flipper/flipper_gx_*.sv) \
+		tb_phase13_gx.sv tb_phase14_sky_ocean.cpp
+	$(MAKE) -C obj_phase14_sky_ocean -f Vtb_phase13_gx.mk VERILATOR_ROOT=$(VROOT) CXX=$(CXX) LINK=$(CXX) -j $(JOBS)
+
+run_phase14_sky_ocean: obj_phase14_sky_ocean/Vtb_phase13_gx
+	./obj_phase14_sky_ocean/Vtb_phase13_gx
+
+obj_phase14_pe_finish/Vgamecube_top: $(VINC)/verilated.cpp $(ALL_RTL) tb_phase14_pe_finish.cpp common/axi4_ddr4_model.hpp
+	$(VERILATOR) $(VFLAGS) --Mdir obj_phase14_pe_finish --top-module gamecube_top \
+		-GENABLE_VI_DMA=0 -GVI_PIX_DIV=4 -GAI_DIV_48KHZ=2250 -GAI_DIV_32KHZ=3375 \
+		-GAI_FRAC_EN=0 -GTB_CLK_DIV=3 -GRTC_CLK_DIV=108000000 \
+		-CFLAGS "-std=c++17 -O2 -I$(CURDIR)" \
+		$(ALL_RTL) tb_phase14_pe_finish.cpp
+	$(MAKE) -C obj_phase14_pe_finish -f Vgamecube_top.mk VERILATOR_ROOT=$(VROOT) CXX=$(CXX) LINK=$(CXX) -j $(JOBS)
+
+run_phase14_pe_finish: obj_phase14_pe_finish/Vgamecube_top
+	./obj_phase14_pe_finish/Vgamecube_top
+
+obj_phase14_soft_reset/Vgamecube_top: $(VINC)/verilated.cpp $(ALL_RTL) tb_phase14_soft_reset.cpp common/axi4_ddr4_model.hpp
+	$(VERILATOR) $(VFLAGS) --Mdir obj_phase14_soft_reset --top-module gamecube_top \
+		-GENABLE_VI_DMA=0 -GVI_PIX_DIV=4 -GAI_DIV_48KHZ=2250 -GAI_DIV_32KHZ=3375 \
+		-GAI_FRAC_EN=0 -GTB_CLK_DIV=3 -GRTC_CLK_DIV=108000000 \
+		-CFLAGS "-std=c++17 -O2 -I$(CURDIR)" \
+		$(ALL_RTL) tb_phase14_soft_reset.cpp
+	$(MAKE) -C obj_phase14_soft_reset -f Vgamecube_top.mk VERILATOR_ROOT=$(VROOT) CXX=$(CXX) LINK=$(CXX) -j $(JOBS)
+
+run_phase14_soft_reset: obj_phase14_soft_reset/Vgamecube_top
+	./obj_phase14_soft_reset/Vgamecube_top
+

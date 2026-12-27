@@ -788,8 +788,12 @@ module flipper_gx_efb
                 ST_TRI_SETUP: begin
                     begin
                         (* use_dsp = "yes" *) logic signed [31:0] a2_dsp;
-                        a2_dsp = 32'((17'(vx1) - 17'(vx0)) * (17'(vy2) - 17'(vy0))) -
-                                 32'((17'(vy1) - 17'(vy0)) * (17'(vx2) - 17'(vx0)));
+                        logic signed [31:0] s_dx10, s_dy20, s_dy10, s_dx20;
+                        s_dx10 = $signed({{16{vx1[15]}}, vx1}) - $signed({{16{vx0[15]}}, vx0});
+                        s_dy20 = $signed({{16{vy2[15]}}, vy2}) - $signed({{16{vy0[15]}}, vy0});
+                        s_dy10 = $signed({{16{vy1[15]}}, vy1}) - $signed({{16{vy0[15]}}, vy0});
+                        s_dx20 = $signed({{16{vx2[15]}}, vx2}) - $signed({{16{vx0[15]}}, vx0});
+                        a2_dsp = (s_dx10 * s_dy20) - (s_dy10 * s_dx20);
                         a2_tmp = a2_dsp;
                     end
                     area2 <= a2_tmp;
@@ -843,27 +847,33 @@ module flipper_gx_efb
 
                             begin
                                 (* use_dsp = "yes" *) logic signed [31:0] e0_raw, e1_raw, e2_raw;
-                                logic signed [16:0] d21x, d21y, d02x, d02y, d10x, d10y;
-                                logic signed [16:0] b1x, b1y, b2x, b2y, b0x, b0y;
-                                d21x = 17'(vx2) - 17'(vx1); d21y = 17'(vy2) - 17'(vy1);
-                                d02x = 17'(vx0) - 17'(vx2); d02y = 17'(vy0) - 17'(vy2);
-                                d10x = 17'(vx1) - 17'(vx0); d10y = 17'(vy1) - 17'(vy0);
-                                b1x  = 17'(bx0) - 17'(vx1); b1y  = 17'(by0) - 17'(vy1);
-                                b2x  = 17'(bx0) - 17'(vx2); b2y  = 17'(by0) - 17'(vy2);
-                                b0x  = 17'(bx0) - 17'(vx0); b0y  = 17'(by0) - 17'(vy0);
-                                e0_raw = 32'(d21x * b1y) - 32'(d21y * b1x);
-                                e1_raw = 32'(d02x * b2y) - 32'(d02y * b2x);
-                                e2_raw = 32'(d10x * b0y) - 32'(d10y * b0x);
+                                logic signed [31:0] d21x, d21y, d02x, d02y, d10x, d10y;
+                                logic signed [31:0] b1x, b1y, b2x, b2y, b0x, b0y;
+                                d21x = $signed({{16{vx2[15]}}, vx2}) - $signed({{16{vx1[15]}}, vx1});
+                                d21y = $signed({{16{vy2[15]}}, vy2}) - $signed({{16{vy1[15]}}, vy1});
+                                d02x = $signed({{16{vx0[15]}}, vx0}) - $signed({{16{vx2[15]}}, vx2});
+                                d02y = $signed({{16{vy0[15]}}, vy0}) - $signed({{16{vy2[15]}}, vy2});
+                                d10x = $signed({{16{vx1[15]}}, vx1}) - $signed({{16{vx0[15]}}, vx0});
+                                d10y = $signed({{16{vy1[15]}}, vy1}) - $signed({{16{vy0[15]}}, vy0});
+                                b1x  = $signed({{16{bx0[15]}}, bx0}) - $signed({{16{vx1[15]}}, vx1});
+                                b1y  = $signed({{16{by0[15]}}, by0}) - $signed({{16{vy1[15]}}, vy1});
+                                b2x  = $signed({{16{bx0[15]}}, bx0}) - $signed({{16{vx2[15]}}, vx2});
+                                b2y  = $signed({{16{by0[15]}}, by0}) - $signed({{16{vy2[15]}}, vy2});
+                                b0x  = $signed({{16{bx0[15]}}, bx0}) - $signed({{16{vx0[15]}}, vx0});
+                                b0y  = $signed({{16{by0[15]}}, by0}) - $signed({{16{vy0[15]}}, vy0});
+                                e0_raw = (d21x * b1y) - (d21y * b1x);
+                                e1_raw = (d02x * b2y) - (d02y * b2x);
+                                e2_raw = (d10x * b0y) - (d10y * b0x);
                                 if (a2_tmp > 32'sd0) begin
-                                    de0_dx <= 32'(vy1 - vy2); de0_dy <= 32'(vx2 - vx1);
-                                    de1_dx <= 32'(vy2 - vy0); de1_dy <= 32'(vx0 - vx2);
-                                    de2_dx <= 32'(vy0 - vy1); de2_dy <= 32'(vx1 - vx0);
+                                    de0_dx <= -d21y; de0_dy <= d21x;
+                                    de1_dx <= -d02y; de1_dy <= d02x;
+                                    de2_dx <= -d10y; de2_dy <= d10x;
                                     e0_t = e0_raw; e1_t = e1_raw; e2_t = e2_raw;
                                     abs_area = a2_tmp;
                                 end else begin
-                                    de0_dx <= 32'(vy2 - vy1); de0_dy <= 32'(vx1 - vx2);
-                                    de1_dx <= 32'(vy0 - vy2); de1_dy <= 32'(vx2 - vx0);
-                                    de2_dx <= 32'(vy1 - vy0); de2_dy <= 32'(vx0 - vx1);
+                                    de0_dx <= d21y; de0_dy <= -d21x;
+                                    de1_dx <= d02y; de1_dy <= -d02x;
+                                    de2_dx <= d10y; de2_dy <= -d10x;
                                     e0_t = -e0_raw; e1_t = -e1_raw; e2_t = -e2_raw;
                                     abs_area = -a2_tmp;
                                 end

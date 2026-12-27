@@ -20,6 +20,7 @@ module gekko_wgp #(
     // PI FIFO configuration & MEM1 32-byte burst DMA master
     input  logic        pi_fifo_en,    // 1 when PI_FIFO_END != 0 (real hardware MEM1 FIFO mode)
     input  logic [24:0] pi_fifo_wptr,  // Current 32B-aligned PI_FIFO_WP physical address
+    input  logic        cp_ring_full = 1'b0, // Linked-mode backpressure when CP_WP+32 == CP_RP
     output logic        dma_req,
     output logic        dma_we,
     output logic [24:0] dma_addr,
@@ -184,7 +185,7 @@ module gekko_wgp #(
             case (dma_st)
                 WDMA_IDLE: begin
                     dma_req <= 1'b0;
-                    if (pi_fifo_en && !wgp_flush && (count >= (ADDR_W+1)'(32))) begin
+                    if (pi_fifo_en && !wgp_flush && !cp_ring_full && (count >= (ADDR_W+1)'(32))) begin
                         burst_base <= {pi_fifo_wptr[24:5], 5'b00000};
                         burst_word <= 3'd0;
                         pack_byte  <= 2'd0;
