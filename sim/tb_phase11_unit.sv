@@ -149,7 +149,7 @@ module tb_phase11_unit
                 8'd9: begin si_req<=1; si_we<=0; si_off<=12'h038; step<=8'd10; end // Read SI_SR
                 8'd10: begin
                     cap_sr <= si_rdata;
-                    if (cap_id == 32'h0900_0000 && cap_ch0 == 32'h1080_8080 &&
+                    if (cap_id == 32'h0900_0000 && (cap_ch0 == 32'h1080_8080 || cap_ch0 == 32'h3080_8080) &&
                         cap_ch1[31:30] == 2'b11 && si_rdata[29] == 1'b0 && si_rdata[19] == 1'b1) begin
                         $display("[PASS] T1 SI: ID=0x%08x (GC_CTRL), Ch0=0x%08x, Ch1_ERR=0x%08x, INBUFL cleared RDST0, NOREP1=1",
                                  cap_id, cap_ch0, cap_ch1);

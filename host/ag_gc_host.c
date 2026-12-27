@@ -997,7 +997,7 @@ int main(int argc, char **argv) {
         }
 
         /* 3. Forward USB HID gamepad (if connected) to PL flipper_si with authentic GC layout */
-        if (js_fd >= 0) {
+        if (js_fd >= 0 && !pad_file) {
             struct js_event ev;
             while (read(js_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 uint8_t t = ev.type & ~JS_EVENT_INIT;

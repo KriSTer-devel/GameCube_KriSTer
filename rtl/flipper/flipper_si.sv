@@ -44,11 +44,23 @@ module flipper_si (
     logic [31:0] si_sr;
     logic [31:0] si_exilk;
     logic [31:0] si_io [0:31]; // 128 bytes = 32 words
+    logic        pad0_origin_set; // Cleared on reset/0x00/0xFF; set on 0x41/0x42 (Dolphin SI_DeviceGCController.cpp)
 
-    // Standard GameCube Controller State Packed into INBUFH/INBUFL (Mode 3)
-    // [31]=ERRSTAT(0), [30]=ERRLATCH(0), [29:16]=buttons|PAD_USE_ORIGIN(0x0080), [15:8]=SX, [7:0]=SY
-    wire [31:0] pad0_word_h = {(pad0_buttons | 16'h0080) & 16'h3FFF, pad0_stick_x, pad0_stick_y};
-    wire [31:0] pad0_word_l = {pad0_cstick_x, pad0_cstick_y, pad0_trig_l, pad0_trig_r};
+    // Standard GameCube Controller State Packed into INBUFH/INBUFL (Analog Modes 0..4)
+    // [31]=ERRSTAT(0), [30]=ERRLATCH(0), [29]=PAD_GET_ORIGIN(!origin_set), [28:16]=buttons|0x0080, [15:8]=SX, [7:0]=SY
+    wire [15:0] pad0_btn_word = ((pad0_buttons & 16'h1F7F) | 16'h0080 | (pad0_origin_set ? 16'h0000 : 16'h2000));
+    wire [31:0] pad0_word_h   = {pad0_btn_word, pad0_stick_x, pad0_stick_y};
+    wire [2:0]  pad0_mode     = outbuf[0][10:8]; // Mode 0..4 from 0x00400M00
+    logic [31:0] pad0_word_l;
+    always_comb begin
+        case (pad0_mode)
+            3'd0:    pad0_word_l = {pad0_cstick_x, pad0_cstick_y, pad0_trig_l[7:4], pad0_trig_r[7:4], 8'h00};
+            3'd1:    pad0_word_l = {pad0_cstick_x[7:4], pad0_cstick_y[7:4], pad0_trig_l, pad0_trig_r, 8'h00};
+            3'd2:    pad0_word_l = {pad0_cstick_x[7:4], pad0_cstick_y[7:4], pad0_trig_l[7:4], pad0_trig_r[7:4], 16'h0000};
+            3'd4:    pad0_word_l = {pad0_cstick_x, pad0_cstick_y, 16'h0000};
+            default: pad0_word_l = {pad0_cstick_x, pad0_cstick_y, pad0_trig_l, pad0_trig_r}; // Mode 3 (default)
+        endcase
+    end
 
     // Interrupt if (TCINT & TCINTMSK) or (RDSTINT & RDSTINTMSK)
     assign si_irq = (si_comcsr[31] & si_comcsr[30]) | (si_comcsr[28] & si_comcsr[27]);
@@ -67,8 +79,9 @@ module flipper_si (
             for (i = 0; i < 32; i = i + 1) si_io[i] <= 32'd0;
             si_poll   <= 32'd0;
             si_comcsr <= 32'd0;
-            si_sr     <= 32'd0;
-            si_exilk  <= 32'd0;
+            si_sr           <= 32'd0;
+            si_exilk        <= 32'd0;
+            pad0_origin_set <= 1'b0;
         end else begin
             // 1. Reading INBUFH or INBUFL clears RDST for that channel and updates RDSTINT (Dolphin SI.cpp)
             if (mmio_req && !mmio_we) begin
@@ -106,16 +119,18 @@ module flipper_si (
                                     si_comcsr[29] <= 1'b0; // Clear COMERR
                                     case (joy_cmd)
                                         8'h00, 8'hFF: begin // ID / Reset -> SI_GC_CONTROLLER (0x09000000)
-                                            si_io[0] <= 32'h0900_0000;
+                                            si_io[0]        <= 32'h0900_0000;
+                                            if (joy_cmd == 8'hFF) pad0_origin_set <= 1'b0;
                                         end
                                         8'h40: begin // Poll Pad State
                                             si_io[0] <= pad0_word_h;
                                             si_io[1] <= pad0_word_l;
                                         end
                                         8'h41, 8'h42: begin // Origins / Calibrate (10-byte SOrigin)
-                                            si_io[0] <= 32'h0080_8080;
-                                            si_io[1] <= 32'h8080_0000;
-                                            si_io[2] <= 32'h0000_0000;
+                                            pad0_origin_set <= 1'b1;
+                                            si_io[0]        <= 32'h0080_8080;
+                                            si_io[1]        <= 32'h8080_0000;
+                                            si_io[2]        <= 32'h0000_0000;
                                         end
                                         default: si_io[0] <= 32'd0;
                                     endcase
@@ -135,14 +150,16 @@ module flipper_si (
                             if (mmio_wdata[31]) begin
                                 // Copy all out buffers -> refresh enabled channels immediately
                                 si_sr[28] <= 1'b0; si_sr[20] <= 1'b0; si_sr[12] <= 1'b0; si_sr[4] <= 1'b0;
-                                if (pad0_connected) begin
-                                    inbufh[0]     <= pad0_word_h;
-                                    inbufl[0]     <= pad0_word_l;
-                                    si_sr[29]     <= 1'b1;
-                                    si_comcsr[28] <= 1'b1;
-                                end else begin
-                                    inbufh[0][31:30] <= 2'b11;
-                                    si_sr[27]        <= 1'b1;
+                                if (si_poll[7]) begin
+                                    if (pad0_connected) begin
+                                        inbufh[0]     <= pad0_word_h;
+                                        inbufl[0]     <= pad0_word_l;
+                                        si_sr[29]     <= 1'b1;
+                                        si_comcsr[28] <= 1'b1;
+                                    end else begin
+                                        inbufh[0][31:30] <= 2'b11;
+                                        si_sr[27]        <= 1'b1;
+                                    end
                                 end
                                 if (si_poll[6]) begin inbufh[1][31:30] <= 2'b11; si_sr[19] <= 1'b1; end
                                 if (si_poll[5]) begin inbufh[2][31:30] <= 2'b11; si_sr[11] <= 1'b1; end

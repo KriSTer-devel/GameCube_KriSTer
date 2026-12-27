@@ -170,8 +170,10 @@ module flipper_gx_efb
         end
     end
     wire       blend_en        = bp_blend_reg[0];
+    wire       logic_en        = bp_blend_reg[1];
     wire       bp_alpha_update = bp_blend_reg[4];
     wire       blend_sub       = bp_blend_reg[11];
+    wire [3:0] logic_op        = bp_blend_reg[15:12];
     wire [2:0] blend_dst_f     = bp_blend_reg[7:5];
     wire [2:0] blend_src_f     = bp_blend_reg[10:8];
     wire [3:0] active_tc_cnt   = (bp_num_texgens == 4'd0) ? 4'd1 : (bp_num_texgens > 4'd8 ? 4'd8 : bp_num_texgens);
@@ -449,6 +451,27 @@ module flipper_gx_efb
         endcase
     endfunction
 
+    function automatic logic [7:0] logic_op8(input logic [7:0] sc, input logic [7:0] dc, input logic [3:0] op);
+        case (op)
+            4'h0: logic_op8 = 8'h00;          // CLEAR
+            4'h1: logic_op8 = sc & dc;        // AND
+            4'h2: logic_op8 = sc & ~dc;       // REVAND
+            4'h3: logic_op8 = sc;             // COPY
+            4'h4: logic_op8 = ~sc & dc;       // INVAND
+            4'h5: logic_op8 = dc;             // NOOP
+            4'h6: logic_op8 = sc ^ dc;        // XOR
+            4'h7: logic_op8 = sc | dc;        // OR
+            4'h8: logic_op8 = ~(sc | dc);     // NOR
+            4'h9: logic_op8 = ~(sc ^ dc);     // EQUIV
+            4'hA: logic_op8 = ~dc;            // INV
+            4'hB: logic_op8 = sc | ~dc;       // REVOR
+            4'hC: logic_op8 = ~sc;            // INVCOPY
+            4'hD: logic_op8 = ~sc | dc;       // INVOR
+            4'hE: logic_op8 = ~(sc & dc);     // NAND
+            4'hF: logic_op8 = 8'hFF;          // SET
+        endcase
+    endfunction
+
     function automatic logic [7:0] blend_ch(
         input logic [7:0] sc,
         input logic [7:0] dc,
@@ -546,9 +569,10 @@ module flipper_gx_efb
     logic signed [31:0] e0_row, e1_row, e2_row, e0_cur, e1_cur, e2_cur;
     logic               e0_tl, e1_tl, e2_tl;
 
-    // 32-cycle reciprocal divider for inv_area
+    // 32-cycle reciprocal divider for inv_area (with area_sh for large +-8192 triangles)
     logic [31:0]        div_num, div_den, div_rem, div_q, inv_area;
     logic [5:0]         div_cnt;
+    logic [1:0]         area_sh_sel;
 
     // Barycentric & Perspective weights
     logic [16:0]        u0_q16, u1_q16, u2_q16;
@@ -646,7 +670,7 @@ module flipper_gx_efb
             de0_dx<=0; de0_dy<=0; de1_dx<=0; de1_dy<=0; de2_dx<=0; de2_dy<=0;
             e0_row<=0; e1_row<=0; e2_row<=0; e0_cur<=0; e1_cur<=0; e2_cur<=0;
             e0_tl<=1'b1; e1_tl<=1'b1; e2_tl<=1'b1;
-            div_num<=0; div_den<=1; div_rem<=0; div_q<=0; inv_area<=0; div_cnt<=0;
+            div_num<=0; div_den<=1; div_rem<=0; div_q<=0; inv_area<=0; div_cnt<=0; area_sh_sel<=2'd0;
             u0_q16<=0; u1_q16<=0; u2_q16<=0; p0_q16<=0; p1_q16<=0; p2_q16<=0;
             w0_q_r<=0; w1_q_r<=0; r0_r<=0; qr_r<=0; lz_r<=0; tc_i<=0;
             ras0_r_reg<=0; ras0_g_reg<=0; ras0_b_reg<=0; ras0_a_reg<=8'hFF;
@@ -848,8 +872,17 @@ module flipper_gx_efb
                             e0_row <= e0_t; e1_row <= e1_t; e2_row <= e2_t;
                             e0_cur <= e0_t; e1_cur <= e1_t; e2_cur <= e2_t;
 
+                            begin
+                                logic [1:0]  asel;
+                                logic [31:0] den_sh;
+                                if      (abs_area[30:28] != 3'd0) begin asel = 2'd3; den_sh = {11'd0, abs_area[31:11]}; end
+                                else if (abs_area[27:24] != 4'd0) begin asel = 2'd2; den_sh = {8'd0,  abs_area[31:8]};  end
+                                else if (abs_area[23:20] != 4'd0) begin asel = 2'd1; den_sh = {4'd0,  abs_area[31:4]};  end
+                                else                              begin asel = 2'd0; den_sh = abs_area;                 end
+                                area_sh_sel <= asel;
+                                div_den     <= (den_sh == 32'd0) ? 32'd1 : den_sh;
+                            end
                             div_num <= 32'h8000_0000;
-                            div_den <= abs_area;
                             div_rem <= 32'd0;
                             div_q   <= 32'd0;
                             div_cnt <= 6'd32;
@@ -907,9 +940,14 @@ module flipper_gx_efb
                 end
 
                 // Cycle 1: Screen-space barycentric weights (u0, u1, u2)
+                // Phase 12: 1-LUT4 4-way mux shift so +-8192 sky/ocean triangles never wrap 24 bits & stay fast!
                 ST_TRI_INTERP: begin
-                    e0_u24 = e0_cur[23:0];
-                    e1_u24 = e1_cur[23:0];
+                    case (area_sh_sel)
+                        2'd3:    begin e0_u24 = {3'd0, e0_cur[31:11]}; e1_u24 = {3'd0, e1_cur[31:11]}; end
+                        2'd2:    begin e0_u24 = e0_cur[31:8];          e1_u24 = e1_cur[31:8];          end
+                        2'd1:    begin e0_u24 = e0_cur[27:4];          e1_u24 = e1_cur[27:4];          end
+                        default: begin e0_u24 = e0_cur[23:0];          e1_u24 = e1_cur[23:0];          end
+                    endcase
                     u0_mul = e0_u24 * inv_area;
                     u1_mul = e1_u24 * inv_area;
                     u0_tmp = (u0_mul[55:15] > 41'd65536) ? 17'd65536 : u0_mul[31:15];
@@ -1097,7 +1135,11 @@ module flipper_gx_efb
                     uram_wr_color <= bp_color_update;
                     uram_wr_alpha <= bp_alpha_update;
                     uram_wr_z     <= bp_z_update && bp_z_enable;
-                    uram_wcolor   <= {
+                    uram_wcolor   <= (!blend_en && logic_en) ? {
+                        logic_op8(tev_r_lat, dst_rgb_lat[23:16], logic_op),
+                        logic_op8(tev_g_lat, dst_rgb_lat[15:8],  logic_op),
+                        logic_op8(tev_b_lat, dst_rgb_lat[7:0],   logic_op)
+                    } : {
                         blend_ch(tev_r_lat, dst_rgb_lat[23:16], tev_a_lat, dst_a_lat, blend_en, blend_sub, blend_src_f, blend_dst_f),
                         blend_ch(tev_g_lat, dst_rgb_lat[15:8],  tev_a_lat, dst_a_lat, blend_en, blend_sub, blend_src_f, blend_dst_f),
                         blend_ch(tev_b_lat, dst_rgb_lat[7:0],   tev_a_lat, dst_a_lat, blend_en, blend_sub, blend_src_f, blend_dst_f)

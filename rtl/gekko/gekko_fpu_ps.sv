@@ -258,7 +258,8 @@ module gekko_fpu_ps (
         FS_DIV_NORM,
         FS_LANE_DONE,
         FS_CTIW,
-        FS_FRSP
+        FS_FRSP,
+        FS_CMP
     } fpu_st_t;
 
     fpu_st_t fst;
@@ -352,21 +353,21 @@ module gekko_fpu_ps (
                                 (fst == FS_LANE_DONE) ? lane_res : r_b0;
     wire [31:0] f64_to_f32_w  = fp64_to_fp32(f64_to_f32_in);
 
-    // 3 shared fp32_to_fp64 units (A, B, C) across IDLE, DECODE_LANE, LANE_DONE, FRSP
-    wire [31:0] f32_a_in = (fst == FS_IDLE)      ? ra_ps1_w :
-                           (fst == FS_DECODE_LANE) ? r_a1   :
-                           (fst == FS_LANE_DONE) ? (r_is_ps ? ps0_res_f32 : f64_to_f32_w) :
-                                                   f64_to_f32_w;
+    // 3 shared fp32_to_fp64 units (A, B, C) across IDLE, DECODE_LANE, LANE_DONE, FRSP, CMP
+    wire [31:0] f32_a_in = (fst == FS_IDLE)        ? ra_ps1_w :
+                           (fst == FS_DECODE_LANE || fst == FS_CMP) ? r_a1 :
+                           (fst == FS_LANE_DONE)   ? (r_is_ps ? ps0_res_f32 : f64_to_f32_w) :
+                                                     f64_to_f32_w;
     wire [31:0] f32_b_in = (fst == FS_IDLE) ? rb_ps1_w : r_b1;
     wire [31:0] f32_c_in = r_c1;
     wire [63:0] f32_a_w  = fp32_to_fp64(f32_a_in);
     wire [63:0] f32_b_w  = fp32_to_fp64(f32_b_in);
     wire [63:0] f32_c_w  = fp32_to_fp64(f32_c_in);
 
-    // 1 shared fp64_cmp unit for fcmpu/fcmpo/ps_cmpu0/ps_cmpo0/ps_cmpu1/ps_cmpo1
-    wire        cmp_use_ps1 = (req_opcd == 6'd4) && (req_xo == 10'd64 || req_xo == 10'd96);
-    wire [63:0] cmp_a_in    = cmp_use_ps1 ? f32_a_w : ra_ps0_w;
-    wire [63:0] cmp_b_in    = cmp_use_ps1 ? f32_b_w : rb_ps0_w;
+    // 1 shared fp64_cmp unit for fcmpu/fcmpo/ps_cmpu0/ps_cmpo0/ps_cmpu1/ps_cmpo1 (registered inputs in FS_CMP!)
+    wire        cmp_use_ps1 = (r_opcd == 6'd4) && (r_xo == 10'd64 || r_xo == 10'd96);
+    wire [63:0] cmp_a_in    = cmp_use_ps1 ? f32_a_w : r_a0;
+    wire [63:0] cmp_b_in    = cmp_use_ps1 ? f32_b_w : r_b0;
     wire [3:0]  cmp_res_w   = fp64_cmp(cmp_a_in, cmp_b_in);
 
 
@@ -523,12 +524,8 @@ module gekko_fpu_ps (
 
                         // Fast 1-cycle operations (cmp, moves, converts, FPSCR, merges)
                         if (req_opcd == 6'd63 && (req_xo == 10'd0 || req_xo == 10'd32)) begin
-                            // fcmpu / fcmpo
-                            resp_cr_we    <= 1'b1;
-                            resp_cr_field <= req_frd[4:2];
-                            resp_cr_val   <= cmp_res_w;
-                            fpscr[15:12]  <= cmp_res_w;
-                            resp_valid    <= 1'b1;
+                            // fcmpu / fcmpo: pipeline 1 cycle after FPR LUTRAM read for >108 MHz closure
+                            fst           <= FS_CMP;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd12) begin
                             // frsp: pipeline 1 cycle after FPR mux for >108 MHz timing closure
                             r_frd <= req_frd;
@@ -595,20 +592,9 @@ module gekko_fpu_ps (
                             resp_cr_field <= req_frd[4:2];
                             resp_cr_val   <= fpscr[31 - 4*req_fra[4:2] -: 4];
                             resp_valid    <= 1'b1;
-                        end else if (req_opcd == 6'd4 && (req_xo == 10'd0 || req_xo == 10'd32)) begin
-                            // ps_cmpu0 / ps_cmpo0
-                            resp_cr_we    <= 1'b1;
-                            resp_cr_field <= req_frd[4:2];
-                            resp_cr_val   <= cmp_res_w;
-                            fpscr[15:12]  <= cmp_res_w;
-                            resp_valid    <= 1'b1;
-                        end else if (req_opcd == 6'd4 && (req_xo == 10'd64 || req_xo == 10'd96)) begin
-                            // ps_cmpu1 / ps_cmpo1
-                            resp_cr_we    <= 1'b1;
-                            resp_cr_field <= req_frd[4:2];
-                            resp_cr_val   <= cmp_res_w;
-                            fpscr[15:12]  <= cmp_res_w;
-                            resp_valid    <= 1'b1;
+                        end else if (req_opcd == 6'd4 && (req_xo == 10'd0 || req_xo == 10'd32 || req_xo == 10'd64 || req_xo == 10'd96)) begin
+                            // ps_cmpu0 / ps_cmpo0 / ps_cmpu1 / ps_cmpo1: pipeline 1 cycle in FS_CMP
+                            fst           <= FS_CMP;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd40) begin // ps_neg
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
                             resp_valid       <= 1'b1;
@@ -1049,6 +1035,15 @@ module gekko_fpu_ps (
                 end
 
                 FS_CTIW: begin
+                    resp_valid     <= 1'b1;
+                    fst            <= FS_IDLE;
+                end
+
+                FS_CMP: begin
+                    resp_cr_we     <= 1'b1;
+                    resp_cr_field  <= r_frd[4:2];
+                    resp_cr_val    <= cmp_res_w;
+                    fpscr[15:12]   <= cmp_res_w;
                     resp_valid     <= 1'b1;
                     fst            <= FS_IDLE;
                 end

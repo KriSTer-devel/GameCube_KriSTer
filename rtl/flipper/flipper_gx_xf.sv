@@ -984,8 +984,12 @@ module flipper_gx_xf
                 X_TC_VS: if (fp_done) begin
                     fx_u = fp32_to_fixed(tu_f,   4'd4);
                     fx_v = fp32_to_fixed(fp_res, 4'd4);
-                    vout_reg.u[tc_idx] <= fx_u[15:0];
-                    vout_reg.v[tc_idx] <= fx_v[15:0];
+                    if (fx_u < -26'sd32768)     vout_reg.u[tc_idx] <= 16'h8000;
+                    else if (fx_u > 26'sd32767) vout_reg.u[tc_idx] <= 16'h7FFF;
+                    else                        vout_reg.u[tc_idx] <= fx_u[15:0];
+                    if (fx_v < -26'sd32768)     vout_reg.v[tc_idx] <= 16'h8000;
+                    else if (fx_v > 26'sd32767) vout_reg.v[tc_idx] <= 16'h7FFF;
+                    else                        vout_reg.v[tc_idx] <= fx_v[15:0];
                     if ({1'b0, tc_idx} + 4'd1 < active_texgens) begin
                         tc_idx <= tc_idx + 3'd1;
                         xst    <= X_TC_START;
@@ -1293,12 +1297,12 @@ module flipper_gx_xf
                     fx_y = fp32_to_fixed(sy_f,   4'd0);
                     fx_z = fp32_to_fixed(fp_res, 4'd0);
 
-                    if (fx_x < -26'sd2048)     clip_v_res.x <= -16'sd2048;
-                    else if (fx_x > 26'sd2047) clip_v_res.x <=  16'sd2047;
+                    if (fx_x < -26'sd8192)     clip_v_res.x <= -16'sd8192;
+                    else if (fx_x > 26'sd8191) clip_v_res.x <=  16'sd8191;
                     else                       clip_v_res.x <= fx_x[15:0];
 
-                    if (fx_y < -26'sd2048)     clip_v_res.y <= -16'sd2048;
-                    else if (fx_y > 26'sd2047) clip_v_res.y <=  16'sd2047;
+                    if (fx_y < -26'sd8192)     clip_v_res.y <= -16'sd8192;
+                    else if (fx_y > 26'sd8191) clip_v_res.y <=  16'sd8191;
                     else                       clip_v_res.y <= fx_y[15:0];
 
                     if (fx_z < 26'sd0)              clip_v_res.z <= 24'h00_0000;

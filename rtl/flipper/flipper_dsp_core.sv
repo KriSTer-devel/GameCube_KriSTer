@@ -499,6 +499,7 @@ module flipper_dsp_core (
         ST_IMEM2_WAIT,
         ST_ACC_WAIT,
         ST_ACC_CALC,
+        ST_ACC_WB,
         ST_ACC_PRED_WAIT,
         ST_ACC_WR_WAIT,
         ST_DMA_RUN
@@ -535,6 +536,9 @@ module flipper_dsp_core (
     logic [15:0] acc_raw_lat;
     logic signed [31:0] acc_c1_lat, acc_c2_lat;
     logic signed [31:0] acc_scale_lat;
+    logic signed [31:0] acc_p0_r, acc_p1_r, acc_p2_r;
+    logic [4:0]         acc_gshift_r;
+    logic               acc_is_adpcm_r;
 
     logic [31:0] insn_cnt;
     assign dbg_pc    = pc;
@@ -1365,18 +1369,22 @@ module flipper_dsp_core (
                                 // ANDCF $acD.m, #imm16: LZ = ((acD.m & imm16) == imm16)
                                 sr[SR_LZ] <= ((ac[op1[8]][31:16] & op2) == op2);
                             end else if (op1 == 16'h02CA || op1 == 16'h02CB) begin
-                                // LSRN (02CA) / ASRN (02CB): shift ac0 by signed 7-bit ac1.m[6:0]
+                                // LSRN (02CA) / ASRN (02CB): shift ac0 by signed 7-bit ac1.m[6:0] (handles -64!)
                                 v16 = ac[1][31:16];
-                                sh7 = (v16[5:0] == 6'd0) ? 7'sd0 : (v16[6] ? ($signed({1'b1, v16[5:0]})) : $signed({1'b0, v16[5:0]}));
+                                sh7 = $signed(v16[6:0]);
                                 if (op1 == 16'h02CA) begin
-                                    if (sh7 > 0)      acc_r = ac[0] >> sh7[5:0];
-                                    else if (sh7 < 0) acc_r = ac[0] << (-sh7);
-                                    else              acc_r = ac[0];
+                                    if (sh7 >= 7'sd40)       acc_r = 40'd0;
+                                    else if (sh7 > 7'sd0)    acc_r = ac[0] >> sh7[5:0];
+                                    else if (sh7 <= -7'sd40) acc_r = 40'd0;
+                                    else if (sh7 < 7'sd0)    acc_r = ac[0] << (-sh7);
+                                    else                     acc_r = ac[0];
                                 end else begin
                                     s_acc = $signed(ac[0]);
-                                    if (sh7 > 0)      acc_r = $unsigned(s_acc >>> sh7[5:0]);
-                                    else if (sh7 < 0) acc_r = $unsigned(s_acc <<< (-sh7));
-                                    else              acc_r = ac[0];
+                                    if (sh7 >= 7'sd40)       acc_r = {40{s_acc[39]}};
+                                    else if (sh7 > 7'sd0)    acc_r = $unsigned(s_acc >>> sh7[5:0]);
+                                    else if (sh7 <= -7'sd40) acc_r = 40'd0;
+                                    else if (sh7 < 7'sd0)    acc_r = $unsigned(s_acc <<< (-sh7));
+                                    else                     acc_r = ac[0];
                                 end
                                 ac[0] <= acc_r;
                                 sr    <= update_sr40(sr, acc_r, 1'b0, 1'b0);
@@ -1578,41 +1586,49 @@ module flipper_dsp_core (
                                             ac[d_idx][31:16] <= v16;
                                             sr <= update_sr16(sr, v16, 1'b0, 1'b0, 1'b0);
                                         end else if (op1[11:10] == 2'd1) begin
-                                            // LSRNRX $acD, $axS.h (positive = left, negative = right!)
+                                            // LSRNRX $acD, $axS.h (positive = left, negative = right, handles -64!)
                                             v16 = ax_h[s_idx];
-                                            sh7 = (v16[5:0] == 6'd0) ? 7'sd0 : (v16[6] ? $signed({1'b1, v16[5:0]}) : $signed({1'b0, v16[5:0]}));
-                                            if (sh7 > 0)      acc_r = ac[d_idx] << sh7[5:0];
-                                            else if (sh7 < 0) acc_r = ac[d_idx] >> (-sh7);
-                                            else              acc_r = ac[d_idx];
+                                            sh7 = $signed(v16[6:0]);
+                                            if (sh7 >= 7'sd40)       acc_r = 40'd0;
+                                            else if (sh7 > 7'sd0)    acc_r = ac[d_idx] << sh7[5:0];
+                                            else if (sh7 <= -7'sd40) acc_r = 40'd0;
+                                            else if (sh7 < 7'sd0)    acc_r = ac[d_idx] >> (-sh7);
+                                            else                     acc_r = ac[d_idx];
                                             ac[d_idx] <= acc_r;
                                             sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
                                         end else if (op1[11:10] == 2'd2) begin
-                                            // ASRNRX $acD, $axS.h (positive = left, negative = right!)
+                                            // ASRNRX $acD, $axS.h (positive = left, negative = right, handles -64!)
                                             v16 = ax_h[s_idx];
-                                            sh7 = (v16[5:0] == 6'd0) ? 7'sd0 : (v16[6] ? $signed({1'b1, v16[5:0]}) : $signed({1'b0, v16[5:0]}));
+                                            sh7 = $signed(v16[6:0]);
                                             s_acc = $signed(ac[d_idx]);
-                                            if (sh7 > 0)      acc_r = $unsigned(s_acc <<< sh7[5:0]);
-                                            else if (sh7 < 0) acc_r = $unsigned(s_acc >>> (-sh7));
-                                            else              acc_r = ac[d_idx];
+                                            if (sh7 >= 7'sd40)       acc_r = 40'd0;
+                                            else if (sh7 > 7'sd0)    acc_r = $unsigned(s_acc <<< sh7[5:0]);
+                                            else if (sh7 <= -7'sd40) acc_r = {40{s_acc[39]}};
+                                            else if (sh7 < 7'sd0)    acc_r = $unsigned(s_acc >>> (-sh7));
+                                            else                     acc_r = ac[d_idx];
                                             ac[d_idx] <= acc_r;
                                             sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
                                         end else if (op1[11:9] == 3'b110) begin
-                                            // LSRNR $acD (shift by ac[1-D].m)
+                                            // LSRNR $acD (shift by ac[1-D].m, handles -64!)
                                             v16 = ac[~d_idx][31:16];
-                                            sh7 = (v16[5:0] == 6'd0) ? 7'sd0 : (v16[6] ? $signed({1'b1, v16[5:0]}) : $signed({1'b0, v16[5:0]}));
-                                            if (sh7 > 0)      acc_r = ac[d_idx] << sh7[5:0];
-                                            else if (sh7 < 0) acc_r = ac[d_idx] >> (-sh7);
-                                            else              acc_r = ac[d_idx];
+                                            sh7 = $signed(v16[6:0]);
+                                            if (sh7 >= 7'sd40)       acc_r = 40'd0;
+                                            else if (sh7 > 7'sd0)    acc_r = ac[d_idx] << sh7[5:0];
+                                            else if (sh7 <= -7'sd40) acc_r = 40'd0;
+                                            else if (sh7 < 7'sd0)    acc_r = ac[d_idx] >> (-sh7);
+                                            else                     acc_r = ac[d_idx];
                                             ac[d_idx] <= acc_r;
                                             sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
                                         end else if (op1[11:9] == 3'b111) begin
-                                            // ASRNR $acD
+                                            // ASRNR $acD (handles -64!)
                                             v16 = ac[~d_idx][31:16];
-                                            sh7 = (v16[5:0] == 6'd0) ? 7'sd0 : (v16[6] ? $signed({1'b1, v16[5:0]}) : $signed({1'b0, v16[5:0]}));
+                                            sh7 = $signed(v16[6:0]);
                                             s_acc = $signed(ac[d_idx]);
-                                            if (sh7 > 0)      acc_r = $unsigned(s_acc <<< sh7[5:0]);
-                                            else if (sh7 < 0) acc_r = $unsigned(s_acc >>> (-sh7));
-                                            else              acc_r = ac[d_idx];
+                                            if (sh7 >= 7'sd40)       acc_r = 40'd0;
+                                            else if (sh7 > 7'sd0)    acc_r = $unsigned(s_acc <<< sh7[5:0]);
+                                            else if (sh7 <= -7'sd40) acc_r = {40{s_acc[39]}};
+                                            else if (sh7 < 7'sd0)    acc_r = $unsigned(s_acc >>> (-sh7));
+                                            else                     acc_r = ac[d_idx];
                                             ac[d_idx] <= acc_r;
                                             sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
                                         end else if (op1[11:9] == 3'b000) begin
@@ -2129,16 +2145,36 @@ module flipper_dsp_core (
                     end
 
                     ST_ACC_CALC: begin
+                        // Stage 2a: Register 3 parallel DSP48 products (breaks 25-level WNS=+0.001ns path!)
+                        c1 = acc_c1_lat;
+                        c2 = acc_c2_lat;
+                        acc_p1_r <= c1 * acc_yn1;
+                        acc_p2_r <= c2 * acc_yn2;
+                        if (acc_fmt[3:2] == 2'd0) begin
+                            s_nibble       = {{12{acc_raw_lat[3]}}, acc_raw_lat[3:0]};
+                            acc_p0_r      <= acc_scale_lat * s_nibble;
+                            acc_is_adpcm_r<= 1'b1;
+                            acc_gshift_r  <= 5'd11;
+                        end else begin
+                            case (acc_fmt[5:4])
+                                2'd0: acc_gshift_r <= 5'd11;
+                                2'd1: acc_gshift_r <= 5'd0;
+                                2'd2: acc_gshift_r <= 5'd16;
+                                default: acc_gshift_r <= 5'd0;
+                            endcase
+                            s_raw          = (acc_fmt[3:2] == 2'd1 || acc_fmt[3:2] == 2'd3) ? $signed(acc_in) : $signed(acc_raw_lat);
+                            acc_p0_r      <= acc_gain * s_raw;
+                            acc_is_adpcm_r<= 1'b0;
+                        end
+                        state <= ST_ACC_WB;
+                    end
+
+                    ST_ACC_WB: begin
                         begin
                             begin
-                                // Stage 2: 0xFFDD ACDAT Decoded Sample (4-bit GC-ADPCM or PCM!)
-                                c1 = acc_c1_lat;
-                                c2 = acc_c2_lat;
-                                if (acc_fmt[3:2] == 2'd0) begin
-                                    // Authentic Nintendo GC 4-bit ADPCM decode!
-                                    s_nibble = {{12{acc_raw_lat[3]}}, acc_raw_lat[3:0]};
-                                    scale_v  = acc_scale_lat;
-                                    adpcm32  = (scale_v * s_nibble) + ((32'sh0000_0400 + (c1 * acc_yn1) + (c2 * acc_yn2)) >>> 11);
+                                // Stage 2b: Sum registered products, saturate, update YN1/YN2 & write destination reg
+                                if (acc_is_adpcm_r) begin
+                                    adpcm32  = acc_p0_r + ((32'sh0000_0400 + acc_p1_r + acc_p2_r) >>> 11);
                                     if (adpcm32 > 32'sd32767)       sat16 = 16'sd32767;
                                     else if (adpcm32 < -32'sd32768) sat16 = -16'sd32768;
                                     else                            sat16 = adpcm32[15:0];
@@ -2148,21 +2184,33 @@ module flipper_dsp_core (
                                     step_sz = 4'd2;
 
                                     if ((acc_end[3:0] == 4'h0) && (ncurr == acc_end)) begin
-                                        acc_curr <= (acc_start + 32'd1) & 32'hBFFF_FFFF;
+                                        acc_curr          <= (acc_start + 32'd1) & 32'hBFFF_FFFF;
+                                        acc_reads_stopped <= 1'b1;
+                                        exc_acc_ovf_pend  <= 1'b1;
                                         if (acc_return_to_ext) begin
                                             if (!mem_rd_ext_slot) bl_val[0] <= sat16;
                                             else                  bl_val[1] <= sat16;
-                                            state <= (!mem_rd_ext_slot && ext_need_r2) ? ST_EXT_R1_WAIT : ST_EXEC;
+                                            if (!mem_rd_ext_slot && ext_need_r2) begin
+                                                mem_rd_addr <= ext_r2_addr; mem_rd_ext_slot <= 1'b1;
+                                                core_dram_addr <= ext_r2_addr[11:0]; core_drom_addr <= ext_r2_addr[10:0];
+                                                state <= ST_EXT_R1_WAIT;
+                                            end else state <= ST_EXEC;
                                         end else begin
                                             do_reg_write(mem_rd_dst, sat16, mem_rd_extend);
                                             state <= ST_FETCH_ADDR;
                                         end
                                     end else if ((acc_end[3:0] == 4'h1) && (ncurr == (acc_end - 32'd1))) begin
-                                        acc_curr <= acc_start & 32'hBFFF_FFFF;
+                                        acc_curr          <= acc_start & 32'hBFFF_FFFF;
+                                        acc_reads_stopped <= 1'b1;
+                                        exc_acc_ovf_pend  <= 1'b1;
                                         if (acc_return_to_ext) begin
                                             if (!mem_rd_ext_slot) bl_val[0] <= sat16;
                                             else                  bl_val[1] <= sat16;
-                                            state <= (!mem_rd_ext_slot && ext_need_r2) ? ST_EXT_R1_WAIT : ST_EXEC;
+                                            if (!mem_rd_ext_slot && ext_need_r2) begin
+                                                mem_rd_addr <= ext_r2_addr; mem_rd_ext_slot <= 1'b1;
+                                                core_dram_addr <= ext_r2_addr[11:0]; core_drom_addr <= ext_r2_addr[10:0];
+                                                state <= ST_EXT_R1_WAIT;
+                                            end else state <= ST_EXEC;
                                         end else begin
                                             do_reg_write(mem_rd_dst, sat16, mem_rd_extend);
                                             state <= ST_FETCH_ADDR;
@@ -2198,15 +2246,9 @@ module flipper_dsp_core (
                                         end
                                     end
                                 end else begin
-                                    // PCM8 / PCM16 / MMIOPCM decode
-                                    case (acc_fmt[5:4])
-                                        2'd0: gshift = 5'd11;
-                                        2'd1: gshift = 5'd0;
-                                        2'd2: gshift = 5'd16;
-                                        default: gshift = 5'd0;
-                                    endcase
-                                    s_raw   = (acc_fmt[3:2] == 2'd1 || acc_fmt[3:2] == 2'd3) ? $signed(acc_in) : $signed(acc_raw_lat);
-                                    adpcm32 = ((acc_gain * s_raw) >>> gshift) + ((c1 * acc_yn1) >>> gshift) + ((c2 * acc_yn2) >>> gshift);
+                                    // PCM8 / PCM16 / MMIOPCM decode (from registered products)
+                                    gshift  = acc_gshift_r;
+                                    adpcm32 = (acc_p0_r >>> gshift) + (acc_p1_r >>> gshift) + (acc_p2_r >>> gshift);
                                     sat16   = adpcm32[15:0];
                                     acc_yn2 <= acc_yn1;
                                     acc_yn1 <= sat16;
