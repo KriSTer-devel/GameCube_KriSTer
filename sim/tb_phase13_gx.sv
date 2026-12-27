@@ -28,7 +28,8 @@ module tb_phase13_gx
     // Status & Telemetry
     output logic        gx_idle,
     output logic [31:0] tex_dma_reads,
-    output logic [24:0] tex_dma_last_addr
+    output logic [24:0] tex_dma_last_addr,
+    output logic [31:0] cp_mem_reads
 );
 
     // Inter-module GX wires
@@ -111,13 +112,16 @@ module tb_phase13_gx
             efb_dma_ready     <= 1'b0;
             tex_dma_reads     <= 32'd0;
             tex_dma_last_addr <= 25'd0;
+            cp_mem_reads      <= 32'd0;
         end else begin
             if (mem_wr_en)
                 mem1[mem_wr_waddr] <= mem_wr_wdata;
 
             cp_mem_ready <= cp_mem_req && !cp_mem_ready;
-            if (cp_mem_req && !cp_mem_ready)
+            if (cp_mem_req && !cp_mem_ready) begin
                 cp_mem_rdata <= mem1[cp_mem_addr[19:2]];
+                cp_mem_reads <= cp_mem_reads + 32'd1;
+            end
 
             tex_dma_ready <= tex_dma_req && !tex_dma_ready;
             if (tex_dma_req && !tex_dma_ready) begin
