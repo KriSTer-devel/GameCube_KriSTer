@@ -219,8 +219,7 @@ module flipper_mi #(
     logic [15:0] mi_irq_cause;
     logic [15:0] mi_mem_cfg; // 0x28: 2 = 24 MB MEM1
 
-    assign mi_irq = |(mi_irq_mask[4:0] & mi_irq_cause[4:0]);
-
+    // Registered MI interrupt output (Wave 2 S8: breaks MI-side combinational irq -> u_pi -> u_gekko cone!)
     integer idx;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -229,22 +228,26 @@ module flipper_mi #(
             mi_irq_mask  <= 16'd0;
             mi_irq_cause <= 16'd0;
             mi_mem_cfg   <= 16'h0002;
-        end else if (mmio_req && mmio_we) begin
-            case (mmio_off[7:1])
-                7'h00: mi_prot[0]   <= mmio_wdata;
-                7'h01: mi_prot[1]   <= mmio_wdata;
-                7'h02: mi_prot[2]   <= mmio_wdata;
-                7'h03: mi_prot[3]   <= mmio_wdata;
-                7'h04: mi_prot[4]   <= mmio_wdata;
-                7'h05: mi_prot[5]   <= mmio_wdata;
-                7'h06: mi_prot[6]   <= mmio_wdata;
-                7'h07: mi_prot[7]   <= mmio_wdata;
-                7'h08: mi_prot_type <= mmio_wdata;
-                7'h0E: mi_irq_mask  <= mmio_wdata;
-                7'h0F: mi_irq_cause <= mi_irq_cause & ~mmio_wdata;
-                7'h14: mi_mem_cfg   <= mmio_wdata;
-                default: ;
-            endcase
+            mi_irq       <= 1'b0;
+        end else begin
+            mi_irq <= |(mi_irq_mask[4:0] & mi_irq_cause[4:0]);
+            if (mmio_req && mmio_we) begin
+                case (mmio_off[7:1])
+                    7'h00: mi_prot[0]   <= mmio_wdata;
+                    7'h01: mi_prot[1]   <= mmio_wdata;
+                    7'h02: mi_prot[2]   <= mmio_wdata;
+                    7'h03: mi_prot[3]   <= mmio_wdata;
+                    7'h04: mi_prot[4]   <= mmio_wdata;
+                    7'h05: mi_prot[5]   <= mmio_wdata;
+                    7'h06: mi_prot[6]   <= mmio_wdata;
+                    7'h07: mi_prot[7]   <= mmio_wdata;
+                    7'h08: mi_prot_type <= mmio_wdata;
+                    7'h0E: mi_irq_mask  <= mmio_wdata;
+                    7'h0F: mi_irq_cause <= mi_irq_cause & ~mmio_wdata;
+                    7'h14: mi_mem_cfg   <= mmio_wdata;
+                    default: ;
+                endcase
+            end
         end
     end
 

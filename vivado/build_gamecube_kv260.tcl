@@ -4,7 +4,11 @@ set repo_dir   [file normalize "$script_dir/.."]
 set build_dir  [expr {[info exists ::env(GC_BUILD_DIR)] ? $::env(GC_BUILD_DIR) : "$repo_dir/build_kv260"}]
 set proj_name "gamecube_kv260"
 set part_name "xck26-sfvc784-2LV-c"
-set jobs      4
+set jobs      [expr {[info exists ::env(GC_JOBS)] ? $::env(GC_JOBS) : 4}]
+set impl_strat [expr {[info exists ::env(GC_IMPL_STRATEGY)] ? $::env(GC_IMPL_STRATEGY) : "Performance_ExplorePostRoutePhysOpt"}]
+# Core clock defaults to safe 81 MHz (GC_CLK_DIV=10 in kv260_gamecube_bd_top.sv).
+# Use vivado/synth_s8_ooc.tcl to prove 135 MHz (GC_CLK_DIV=6) or 162 MHz (GC_CLK_DIV=5) OOC timing
+# before promoting full-chip builds (also update FREQ_HZ in kv260_gamecube_bd_wrapper.v and 28b rtc_div in flipper_exi_dma.sv).
 
 file mkdir $build_dir
 create_project -force $proj_name $build_dir -part $part_name
@@ -106,6 +110,9 @@ set dcp_src "$build_dir/$proj_name.runs/${proj_name}_bd_gc_0_0_synth_1/${proj_na
 set dcp_dst "$build_dir/$proj_name.gen/sources_1/bd/${proj_name}_bd/ip/${proj_name}_bd_gc_0_0/${proj_name}_bd_gc_0_0.dcp"
 if { [file exists $dcp_src] && ![file exists $dcp_dst] } { file copy -force $dcp_src $dcp_dst; add_files -norecurse $dcp_src }
 
+# Wave 2 S8: enable Performance_ExplorePostRoutePhysOpt + post-route phys_opt for 135/162 MHz timing closure
+set_property strategy $impl_strat [get_runs impl_1]
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
 set_property STEPS.WRITE_BITSTREAM.ARGS.BIN_FILE true [get_runs impl_1]
 launch_runs impl_1 -to_step write_bitstream -jobs $jobs
 wait_on_run impl_1
@@ -113,7 +120,9 @@ if { [get_property PROGRESS [get_runs impl_1]] != "100%" } { error "impl_1 faile
 
 open_run impl_1
 report_utilization -file $build_dir/utilization_summary.rpt
+report_utilization -hierarchical -hierarchical_depth 4 -file $build_dir/utilization_hier.rpt
 report_timing_summary -file $build_dir/timing_summary.rpt
+report_timing -delay_type max -max_paths 25 -nworst 1 -sort_by slack -file $build_dir/top_paths.rpt
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
 set whs [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -hold]]
-puts "GAMECUBE_KV260_BUILD_OK WNS=${wns} WHS=${whs}"
+puts "GAMECUBE_KV260_BUILD_OK STRATEGY=${impl_strat} WNS=${wns} WHS=${whs}"

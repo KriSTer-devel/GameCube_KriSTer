@@ -20,10 +20,13 @@ module gc_dp_linebuf_bram (
     output logic [63:0] rd_data
 );
     // 4 lines x 256 slots (160 used per 640px YUY2 line) x 64-bit = 1024 x 64b = exact 2 x RAMB36E2!
+    // Ungated output pipeline register (rd_pipe -> rd_data) enables Vivado RAMB36E2 DOB_REG=1!
     (* ram_style = "block" *) logic [63:0] mem [0:1023];
+    logic [63:0] rd_pipe;
     always_ff @(posedge clk) begin
         if (wr_en) mem[wr_addr] <= wr_data;
-        rd_data <= mem[rd_addr];
+        rd_pipe <= mem[rd_addr];
+        rd_data <= rd_pipe;
     end
 endmodule
 
@@ -176,8 +179,16 @@ module kv260_gc_dp_scaler #(
     wire de_raw = (hcnt < H_ACT) && (vcnt < V_ACT);
     wire in_box = de_raw && (hcnt >= 12'd240) && (hcnt < 12'd1680);
 
+    // Local replicated synchronous resets in clk_dp domain (breaks 5.45 ns rst_dp_reg routing path!)
+    (* MAX_FANOUT = 64, KEEP = "TRUE" *) logic rst_dp_pf;
+    (* MAX_FANOUT = 64, KEEP = "TRUE" *) logic rst_dp_pipe;
     always_ff @(posedge clk_dp) begin
-        if (rst_dp) begin
+        rst_dp_pf   <= rst_dp;
+        rst_dp_pipe <= rst_dp;
+    end
+
+    always_ff @(posedge clk_dp) begin
+        if (rst_dp_pf) begin
             hcnt   <= 12'd0;
             vcnt   <= 12'd0;
             src_x  <= 10'd0;
@@ -289,8 +300,9 @@ module kv260_gc_dp_scaler #(
     // 32-byte aligned bursts NEVER cross an AXI 4 KB page boundary!
     typedef enum logic [1:0] {
         PF_IDLE = 2'd0,
-        PF_AR   = 2'd1,
-        PF_R    = 2'd2
+        PF_ADDR = 2'd1,
+        PF_AR   = 2'd2,
+        PF_R    = 2'd3
     } pf_st_t;
 
     pf_st_t      pf_st;
@@ -310,10 +322,13 @@ module kv260_gc_dp_scaler #(
                            (pf_in_active && (pf_ahead < 10'd3)));
 
     // Compute source row index & base for 480p / 480i-weave / 240p-doubled
+    // Reset-free DSP48E2 PREG register eliminates combinational DPOP-3 on pf_row_sum!
     wire [9:0]  pf_row_idx  = (frm_weave || frm_dbl) ? {1'b0, pf_line_y[9:1]} : pf_line_y;
     wire [24:0] pf_row_base = (frm_weave && pf_line_y[0] && (frm_bfbl != 25'd0)) ? frm_bfbl : frm_tfbl;
-    (* use_dsp = "yes" *) wire [25:0] pf_row_mul = {16'd0, pf_row_idx} * {10'd0, frm_stride};
-    wire [25:0] pf_row_sum  = {1'b0, pf_row_base} + pf_row_mul;
+    (* use_dsp = "yes" *) logic [25:0] pf_row_sum_r;
+    always_ff @(posedge clk_dp) begin
+        pf_row_sum_r <= {1'b0, pf_row_base} + ({16'd0, pf_row_idx} * {10'd0, frm_stride});
+    end
 
     // STRICT HARDWARE DDR4 APERTURE CLAMP: guaranteed within 0x4000_0000..0x417F_FFE0 (24 MB MEM1)!
     wire [24:0] pf_off_clamped = (pf_cur_off < 25'h017F_FFE0) ? pf_cur_off : 25'd0;
@@ -334,7 +349,7 @@ module kv260_gc_dp_scaler #(
     wire [31:0] dp_crc_next = ({dp_crc_acc[30:0], 1'b0} ^ (dp_crc_acc[31] ? 32'h04C1_1DB7 : 32'd0)) ^ dp_crc_word;
 
     always_ff @(posedge clk_dp) begin
-        if (rst_dp) begin
+        if (rst_dp_pf) begin
             dp_crc_acc   <= 32'h811C_9DC5;
             dp_crc_frame <= 32'd0;
             dp_crc_tog   <= 1'b0;
@@ -348,7 +363,7 @@ module kv260_gc_dp_scaler #(
     end
 
     always_ff @(posedge clk_dp) begin
-        if (rst_dp) begin
+        if (rst_dp_pf) begin
             dp_xfb_req_sync  <= 3'd0;
             dp_xfb_ack_tog   <= 1'b0;
             dp_pend_en       <= 1'b0;
@@ -409,11 +424,19 @@ module kv260_gc_dp_scaler #(
                         pf_line_y <= 10'd0;
                         pf_beat   <= 8'd0;
                     end else if (pf_need_line) begin
-                        pf_beat          <= 8'd0;
-                        pf_line_base     <= (pf_row_sum < 26'h0180_0000) ? pf_row_sum[24:0] : 25'd0;
-                        pf_cur_off       <= (pf_row_sum < 26'h0180_0000) ? pf_row_sum[24:0] : 25'd0;
+                        pf_beat <= 8'd0;
+                        pf_st   <= PF_ADDR;
+                    end
+                end
+
+                PF_ADDR: begin
+                    if (dp_quiesce_sync[2]) begin
+                        pf_st <= PF_IDLE;
+                    end else begin
+                        pf_line_base     <= (pf_row_sum_r < 26'h0180_0000) ? pf_row_sum_r[24:0] : 25'd0;
+                        pf_cur_off       <= (pf_row_sum_r < 26'h0180_0000) ? pf_row_sum_r[24:0] : 25'd0;
                         m_axi_dp_araddr  <= {DDR_BASE_ADDR[31:26], 1'b0,
-                                             ((pf_row_sum < 26'h017F_FFE0) ? pf_row_sum[24:5] : 20'd0),
+                                             ((pf_row_sum_r < 26'h017F_FFE0) ? pf_row_sum_r[24:5] : 20'd0),
                                              5'b00000};
                         m_axi_dp_arvalid <= 1'b1;
                         pf_st            <= PF_AR;
@@ -469,7 +492,7 @@ module kv260_gc_dp_scaler #(
     logic        r0_hs, r0_vs, r0_de, r0_box, r0_en;
 
     always_ff @(posedge clk_dp) begin
-        if (rst_dp) begin
+        if (rst_dp_pipe) begin
             r0_lb_addr <= 10'd0;
             r0_subpx   <= 2'd0;
             r0_hs <= 1'b0; r0_vs <= 1'b0; r0_de <= 1'b0; r0_box <= 1'b0; r0_en <= 1'b0;
@@ -494,9 +517,10 @@ module kv260_gc_dp_scaler #(
         .rd_data (lb_rd_data)
     );
 
-    // Stage R1 (aligned with BRAM output) -> Stage R2 (registered Y/Cb/Cr)
-    logic [1:0]  r1_subpx;
+    // Stage R1 (BRAM array) -> Stage R1b (aligned with BRAM DOB_REG=1 output) -> Stage R2 (registered Y/Cb/Cr)
+    logic [1:0]  r1_subpx,  r1b_subpx;
     logic        r1_hs, r1_vs, r1_de, r1_box, r1_en;
+    logic        r1b_hs, r1b_vs, r1b_de, r1b_box, r1b_en;
 
     logic [7:0]  r2_y, r2_cb, r2_cr;
     logic        r2_hs, r2_vs, r2_de, r2_box;
@@ -504,60 +528,90 @@ module kv260_gc_dp_scaler #(
     // Byte-invariant MEM1 YUY2 layout inside 64-bit AXI word:
     //   Pair 0 (subpx[1]==0): byte0=Y0 [7:0],  byte1=Cb [15:8],  byte2=Y1 [23:16], byte3=Cr [31:24]
     //   Pair 1 (subpx[1]==1): byte4=Y0 [39:32], byte5=Cb [47:40], byte6=Y1 [55:48], byte7=Cr [63:56]
-    wire [31:0] yuy2_pair = r1_subpx[1] ? lb_rd_data[63:32] : lb_rd_data[31:0];
-    wire [7:0]  y_sel     = r1_subpx[0] ? yuy2_pair[23:16]  : yuy2_pair[7:0];
+    wire [31:0] yuy2_pair = r1b_subpx[1] ? lb_rd_data[63:32] : lb_rd_data[31:0];
+    wire [7:0]  y_sel     = r1b_subpx[0] ? yuy2_pair[23:16]  : yuy2_pair[7:0];
     wire [7:0]  cb_sel    = yuy2_pair[15:8];
     wire [7:0]  cr_sel    = yuy2_pair[31:24];
 
-    // Stage R3: BT.601 Studio-Range YCbCr -> RGB888 (identical to flipper_vi.sv, DSP48E2-friendly)
-    wire signed [10:0] c_val = $signed({3'b0, r2_y})  - 11'sd16;
-    wire signed [10:0] d_val = $signed({3'b0, r2_cb}) - 11'sd128;
-    wire signed [10:0] e_val = $signed({3'b0, r2_cr}) - 11'sd128;
+    // Stage R3: BT.601 Studio-Range YCbCr -> RGB888 (pipelined DSP48E2 PREG, breaks 14-level dp_mmcm path!)
+    wire signed [10:0] c_val  = $signed({3'b0, r2_y})  - 11'sd16;
+    wire signed [10:0] d_val  = $signed({3'b0, r2_cb}) - 11'sd128;
+    wire signed [10:0] e_val  = $signed({3'b0, r2_cr}) - 11'sd128;
+    wire signed [18:0] c_s19  = {{8{c_val[10]}}, c_val};
+    wire signed [18:0] d_s19  = {{8{d_val[10]}}, d_val};
+    wire signed [18:0] e_s19  = {{8{e_val[10]}}, e_val};
+    wire signed [18:0] y_term = (19'sd298 * c_s19) + 19'sd128;
 
-    (* use_dsp = "yes" *) wire signed [18:0] r_raw = (19'sd298 * c_val + 19'sd409 * e_val + 19'sd128) >>> 8;
-    (* use_dsp = "yes" *) wire signed [18:0] g_raw = (19'sd298 * c_val - 19'sd100 * d_val - 19'sd208 * e_val + 19'sd128) >>> 8;
-    (* use_dsp = "yes" *) wire signed [18:0] b_raw = (19'sd298 * c_val + 19'sd516 * d_val + 19'sd128) >>> 8;
+    (* use_dsp = "yes" *) logic signed [18:0] r3_r_sum, r3_g_sum, r3_b_sum;
+    logic r3_hs, r3_vs, r3_de, r3_box;
+    logic [7:0] out_r, out_g, out_b;
 
-    function automatic logic [7:0] clamp_rgb(input logic signed [18:0] v);
-        if (v < 19'sd0)        return 8'd0;
-        else if (v > 19'sd255) return 8'd255;
-        else                   return v[7:0];
+    function automatic logic [7:0] clamp_rgb11(input logic signed [10:0] v);
+        if (v[10])        return 8'd0;
+        else if (|v[9:8]) return 8'd255;
+        else              return v[7:0];
     endfunction
 
-    logic [7:0] out_r, out_g, out_b;
+    // Reset-free datapath registers (Y/Cb/Cr, DSP48E2 PREG sums, and clamped RGB outputs gated by reset-cleared r3_box)
     always_ff @(posedge clk_dp) begin
-        if (rst_dp) begin
-            r1_subpx <= 2'd0;
+        // R1b -> R2 (Y/Cb/Cr)
+        r2_y     <= r1b_en ? y_sel  : 8'd16;
+        r2_cb    <= r1b_en ? cb_sel : 8'd128;
+        r2_cr    <= r1b_en ? cr_sel : 8'd128;
+
+        // R2 -> R3 (full 19-bit sums registered directly into DSP48E2 PREG before >>> 8!)
+        r3_r_sum <= y_term + (19'sd409 * e_s19);
+        r3_g_sum <= y_term - (19'sd100 * d_s19) - (19'sd208 * e_s19);
+        r3_b_sum <= y_term + (19'sd516 * d_s19);
+
+        // R3 -> R4 (1-LUT clamp only, zero CARRY8s, zero rst_dp fanout onto out_r/g/b!)
+        out_r    <= r3_box ? clamp_rgb11(r3_r_sum[18:8]) : 8'd0;
+        out_g    <= r3_box ? clamp_rgb11(r3_g_sum[18:8]) : 8'd0;
+        out_b    <= r3_box ? clamp_rgb11(r3_b_sum[18:8]) : 8'd0;
+    end
+
+    always_ff @(posedge clk_dp) begin
+        if (rst_dp_pipe) begin
+            r1_subpx  <= 2'd0;
             r1_hs <= 1'b0; r1_vs <= 1'b0; r1_de <= 1'b0; r1_box <= 1'b0; r1_en <= 1'b0;
-            r2_y <= 8'd16; r2_cb <= 8'd128; r2_cr <= 8'd128;
+            r1b_subpx <= 2'd0;
+            r1b_hs <= 1'b0; r1b_vs <= 1'b0; r1b_de <= 1'b0; r1b_box <= 1'b0; r1b_en <= 1'b0;
             r2_hs <= 1'b0; r2_vs <= 1'b0; r2_de <= 1'b0; r2_box <= 1'b0;
+            r3_hs <= 1'b0; r3_vs <= 1'b0; r3_de <= 1'b0; r3_box <= 1'b0;
             dp_hsync <= 1'b0; dp_vsync <= 1'b0; dp_de <= 1'b0;
-            out_r <= 8'd0; out_g <= 8'd0; out_b <= 8'd0;
         end else begin
-            // R0 -> R1
-            r1_subpx <= r0_subpx;
-            r1_hs    <= r0_hs;
-            r1_vs    <= r0_vs;
-            r1_de    <= r0_de;
-            r1_box   <= r0_box;
-            r1_en    <= r0_en;
+            // R0 -> R1 (BRAM array stage)
+            r1_subpx  <= r0_subpx;
+            r1_hs     <= r0_hs;
+            r1_vs     <= r0_vs;
+            r1_de     <= r0_de;
+            r1_box    <= r0_box;
+            r1_en     <= r0_en;
 
-            // R1 -> R2
-            r2_y     <= r1_en ? y_sel  : 8'd16;
-            r2_cb    <= r1_en ? cb_sel : 8'd128;
-            r2_cr    <= r1_en ? cr_sel : 8'd128;
-            r2_hs    <= r1_hs;
-            r2_vs    <= r1_vs;
-            r2_de    <= r1_de;
-            r2_box   <= r1_box && r1_en;
+            // R1 -> R1b (BRAM DOB_REG=1 stage)
+            r1b_subpx <= r1_subpx;
+            r1b_hs    <= r1_hs;
+            r1b_vs    <= r1_vs;
+            r1b_de    <= r1_de;
+            r1b_box   <= r1_box;
+            r1b_en    <= r1_en;
 
-            // R2 -> R3
-            dp_hsync <= r2_hs;
-            dp_vsync <= r2_vs;
-            dp_de    <= r2_de;
-            out_r    <= r2_box ? clamp_rgb(r_raw) : 8'd0;
-            out_g    <= r2_box ? clamp_rgb(g_raw) : 8'd0;
-            out_b    <= r2_box ? clamp_rgb(b_raw) : 8'd0;
+            // R1b -> R2
+            r2_hs     <= r1b_hs;
+            r2_vs     <= r1b_vs;
+            r2_de     <= r1b_de;
+            r2_box    <= r1b_box && r1b_en;
+
+            // R2 -> R3 (aligned with DSP48E2 r3_*_sum)
+            r3_hs     <= r2_hs;
+            r3_vs     <= r2_vs;
+            r3_de     <= r2_de;
+            r3_box    <= r2_box;
+
+            // R3 -> R4 (aligned with clamped out_r/g/b)
+            dp_hsync  <= r3_hs;
+            dp_vsync  <= r3_vs;
+            dp_de     <= r3_de;
         end
     end
 
