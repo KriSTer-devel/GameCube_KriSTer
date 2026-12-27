@@ -225,6 +225,8 @@ module flipper_exi_dma #(
             sram[2]  <= 8'h7B; sram[3]  <= 8'hFC; // Checksum 2 = 0x7BFC
             sram[16] <= 8'h84;                    // Flags: Progressive=1 (0x80), Stereo=1 (0x04), NTSC (0x00)
             sram[17] <= 8'h00;                    // Language: English (0)
+            sram[58] <= 8'hFF;                    // sramEx.flashIDCheckSum[0] = ~sum(flashID[0][0..11]) = 0xFF
+            sram[59] <= 8'hFF;                    // sramEx.flashIDCheckSum[1] = ~sum(flashID[1][0..11]) = 0xFF
         end else begin
             uart_valid <= 1'b0;
             csr[0][12] <= 1'b1; // Slot A Memory Card always present (EXT=1)

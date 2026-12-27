@@ -571,7 +571,7 @@ module kv260_gamecube_bd_top (
                 case (s_axi_araddr[7:2])
                     6'h00: s_axi_rdata <= GC_MAGIC;
                     6'h01: s_axi_rdata <= {31'd0, gc_run_en};
-                    6'h02: s_axi_rdata <= {stat_vi_frames, 10'd0, gc_core_rst_n, gc_axi_idle, gc_run_en, locked_dp, axi_err_sticky, di_host_read_req};
+                    6'h02: s_axi_rdata <= {stat_vi_frames, 10'd0, gc_core_rst_n, (gc_axi_idle & dp_axi_idle_gc_sync[2]), gc_run_en, locked_dp, axi_err_sticky, di_host_read_req};
                     6'h03: s_axi_rdata <= dbg_pc;
                     6'h04: s_axi_rdata <= gc_insns_cnt;
                     6'h05: s_axi_rdata <= dbg_r3;
@@ -627,6 +627,12 @@ module kv260_gamecube_bd_top (
 
     gc_rst_st_t  gc_rst_st;
     logic        gc_core_rst_n;
+    logic        dp_axi_idle;
+    (* ASYNC_REG = "TRUE" *) logic [2:0] dp_axi_idle_gc_sync;
+    always_ff @(posedge clk_gc or negedge rst_gc_n) begin
+        if (!rst_gc_n) dp_axi_idle_gc_sync <= 3'b111;
+        else           dp_axi_idle_gc_sync <= {dp_axi_idle_gc_sync[1:0], dp_axi_idle};
+    end
     logic        gc_axi_quiesce;
     logic        gc_axi_idle;
     logic [31:0] dbg_gx_stat, dbg_cp_rptr, dbg_cp_wptr, dbg_pe_stat;
@@ -912,6 +918,8 @@ module kv260_gamecube_bd_top (
         .stat_vi_frames (stat_vi_frames),
         .stat_vi_w      (stat_vi_w),
         .stat_vi_h      (stat_vi_h),
-        .stat_vi_crc    (stat_vi_crc)
+        .stat_vi_crc    (stat_vi_crc),
+        .dp_quiesce     (~gc_run_en),
+        .dp_axi_idle    (dp_axi_idle)
     );
 endmodule

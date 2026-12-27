@@ -866,11 +866,16 @@ static void init_formatted_memcard_2mb(uint8_t *ddr_mc) {
     }
     memset(tmp, 0xFF, 0xA000);
 
-    /* Block 0 (0x0000..0x01FF): Header */
+    /* Block 0 (0x0000..0x01FF): Header (Dolphin SDK VerifyID-compliant serial = LCG(formatTime) + flashID[0]) */
     memset(tmp, 0x00, 0x0200);
-    const uint8_t serial[12] = {0x47,0x43,0x4B,0x52,0x49,0x53,0x54,0x45,0x52,0x32,0x35,0x31};
-    memcpy(tmp + 0x00, serial, 12);
-    tmp[0x10] = 0x30; tmp[0x11] = 0xE0; /* formatTime (~2026) */
+    uint64_t format_time = 0x0000000030E00000ULL;
+    for (int i = 0; i < 8; i++) tmp[0x0C + i] = (uint8_t)(format_time >> (56 - i * 8));
+    uint64_t rnd = format_time;
+    for (int i = 0; i < 12; i++) {
+        rnd = (((rnd * 0x0000000041C64E6DULL) + 0x0000000000003039ULL) >> 16);
+        tmp[0x00 + i] = (uint8_t)(rnd & 0xFFU); /* sramEx.flashID[0][i] == 0x00 */
+        rnd = (((rnd * 0x0000000041C64E6DULL) + 0x0000000000003039ULL) >> 16) & 0x7FFFULL;
+    }
     tmp[0x22] = 0x00; tmp[0x23] = 0x10; /* sizeMb = 16 (251 blocks) */
     tmp[0x24] = 0x00; tmp[0x25] = 0x00; /* encoding = 0 (NTSC-U Windows-1252) */
     uint16_t hc1, hc2;
@@ -1223,6 +1228,11 @@ int main(int argc, char **argv) {
     /* Clean shutdown: hold PL core in reset, restore PS AFIFM widths, flush Slot A MemCard, and restore Linux fb0 */
     mmio[REG_CTRL] = 0;
     __sync_synchronize();
+    for (int q = 0; q < 200; q++) {
+        uint32_t qst = mmio[REG_STAT];
+        if ((qst & (1U << 4)) && !(qst & (1U << 5))) break; /* gc_axi_idle (MI+DP) && !gc_core_rst_n */
+        usleep(1000);
+    }
     usleep(2000);
     restore_ps_axi_widths(mem_fd);
     if (mcard_path) {

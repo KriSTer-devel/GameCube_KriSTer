@@ -94,7 +94,10 @@ module kv260_gc_dp_scaler #(
     output logic [15:0] stat_vi_frames,
     output logic [15:0] stat_vi_w,
     output logic [15:0] stat_vi_h,
-    output logic [31:0] stat_vi_crc
+    output logic [31:0] stat_vi_crc,
+    // Phase 17: AXI4 HP1 quiesce handshake for clean soft-reset without re-flash
+    input  logic        dp_quiesce,
+    output logic        dp_axi_idle
 );
     wire _unused_hs    = vi_hsync;
     wire _unused_vx    = |vi_x;
@@ -225,6 +228,7 @@ module kv260_gc_dp_scaler #(
     // =========================================================================
     // Synchronize enable bit + latch quasi-static XFB descriptor once per DP frame (during VBlank)
     (* ASYNC_REG = "TRUE" *) logic [2:0] xfb_en_sync;
+    (* ASYNC_REG = "TRUE" *) logic [2:0] dp_quiesce_sync;
     logic        frm_en;
     logic [24:0] frm_tfbl;
     logic [24:0] frm_bfbl;
@@ -252,7 +256,7 @@ module kv260_gc_dp_scaler #(
     wire pf_in_prebuf   = (vcnt >= (V_TOT - 12'd2));                 // Lines 1123..1124 -> fetch src 0, 1
     wire pf_in_active   = (vcnt < V_ACT);
     wire [9:0] pf_ahead = pf_in_prebuf ? pf_line_y : (pf_line_y - src_y);
-    wire pf_need_line   = frm_en && (pf_line_y < 10'd480) &&
+    wire pf_need_line   = !dp_quiesce_sync[2] && frm_en && (pf_line_y < 10'd480) &&
                           ((pf_in_prebuf && (pf_line_y < 10'd2)) ||
                            (pf_in_active && (pf_ahead < 10'd3)));
 
@@ -267,6 +271,7 @@ module kv260_gc_dp_scaler #(
     wire [31:0] pf_axi_addr    = {DDR_BASE_ADDR[31:26], 1'b0, pf_off_clamped[24:5], 5'b00000};
     wire [24:0] pf_next_off    = pf_cur_off + 25'd32;
 
+    assign dp_axi_idle      = (pf_st == PF_IDLE) && !m_axi_dp_arvalid;
     assign m_axi_dp_arid    = 4'd0;
     assign m_axi_dp_arlen   = 8'd3;    // 4 beats x 8 bytes = 32 bytes (never crosses 4 KB!)
     assign m_axi_dp_arsize  = 3'd3;    // 8 bytes/beat (64-bit)
@@ -296,6 +301,7 @@ module kv260_gc_dp_scaler #(
     always_ff @(posedge clk_dp) begin
         if (rst_dp) begin
             xfb_en_sync      <= 3'd0;
+            dp_quiesce_sync  <= 3'b111;
             frm_en           <= 1'b0;
             frm_tfbl         <= 25'd0;
             frm_bfbl         <= 25'd0;
@@ -311,7 +317,8 @@ module kv260_gc_dp_scaler #(
             m_axi_dp_arvalid <= 1'b0;
             m_axi_dp_rready  <= 1'b0;
         end else begin
-            xfb_en_sync <= {xfb_en_sync[1:0], vi_xfb_en};
+            xfb_en_sync     <= {xfb_en_sync[1:0], vi_xfb_en};
+            dp_quiesce_sync <= {dp_quiesce_sync[1:0], dp_quiesce};
 
             // Latch frame XFB descriptor at VSync start (safe, zero tearing!)
             if (pf_frame_reset) begin
@@ -358,7 +365,11 @@ module kv260_gc_dp_scaler #(
                     if (m_axi_dp_rvalid) begin
                         if (m_axi_dp_rlast) begin
                             m_axi_dp_rready <= 1'b0;
-                            if (pf_beat >= 8'd159) begin
+                            if (dp_quiesce_sync[2]) begin
+                                pf_beat   <= 8'd0;
+                                pf_line_y <= 10'd480;
+                                pf_st     <= PF_IDLE;
+                            end else if (pf_beat >= 8'd159) begin
                                 pf_beat   <= 8'd0;
                                 pf_line_y <= pf_line_y + 10'd1;
                                 pf_st     <= PF_IDLE;
