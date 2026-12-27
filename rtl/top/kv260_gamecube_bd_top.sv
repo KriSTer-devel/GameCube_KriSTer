@@ -12,7 +12,21 @@
 //   - Strict hardware DDR4 aperture clamp inside 0x4000_0000..0x43FF_FFFF (64 MB reserved PL DDR4)
 `timescale 1ns / 1ps
 
-module kv260_gamecube_bd_top (
+module kv260_gamecube_bd_top #(
+    // Wave 2 S8: Parameterized synchronous clocking on u_mmcm_gc (VCO = 810.000 MHz = 100 / 5 * 40.500):
+    //   GC_CLK_DIV = 10 ->  81.000 MHz (safe timing-proven default; VI=/3 exact, AI=1687.5/2531.25 exact, TB=/2=40.5 MHz exact)
+    //   GC_CLK_DIV =  6 -> 135.000 MHz (conservative -2LV target; VI=/5 exact, AI=2812.5 exact 48k / 4218.25 32k,
+    //                                   TB=/3=45 MHz integer or override via GC_TB_DIV_OVERRIDE; exact 40.5 MHz needs 10/3 frac in gekko_cpu)
+    //   GC_CLK_DIV =  5 -> 162.000 MHz (full native Flipper target; VI=/6 exact, AI=3375 exact 48k / 5063 32k, TB=/4=40.5 MHz exact!)
+    // Architectural note on CLKOUT2 CPU+GX vs 81 MHz I/O split:
+    //   gamecube_top exposes a single clock input (clk) and all MMIO/IRQ/DMA/snoop signals cross synchronously.
+    //   A true CLKOUT2 split requires a dual-clock gamecube_top plus 2:1 phase-enable bridges (162:81) or full async CDC
+    //   (135:81 is 5:3 non-integer with 2.469 ns closest edge). Keeping one synchronous clk_gc on CLKOUT0 guarantees zero
+    //   broken CDCs and preserves kv260_gamecube.xdc clock-group constraints.
+    //   Note: >=135 MHz full-chip builds also require widening rtc_div in flipper_exi_dma.sv from 27b to 28b.
+    parameter int GC_CLK_DIV         = 10,
+    parameter int GC_TB_DIV_OVERRIDE = 0
+) (
     input  wire        pl_clk0,     // 100 MHz PS clock
     input  wire        pl_clk1,     // 100 MHz PS clock
     input  wire        pl_resetn,   // Active-low PS reset
@@ -195,8 +209,25 @@ module kv260_gamecube_bd_top (
 );
 
     // =========================================================================
-    // 1. Clocks & Reset Synchronizers
+    // 1. Parameterized Synchronous Clocks & Reset Synchronizers (VCO = 810 MHz)
     // =========================================================================
+    localparam real GC_CLKOUT0_DIV_F = (GC_CLK_DIV == 5) ? 5.000  :
+                                       (GC_CLK_DIV == 6) ? 6.000  : 10.000;
+    localparam int  GC_CLK_MHZ       = (GC_CLK_DIV == 5) ? 162    :
+                                       (GC_CLK_DIV == 6) ? 135    : 81;
+    localparam int  GC_VI_PIX_DIV    = (GC_CLK_DIV == 5) ? 6      :
+                                       (GC_CLK_DIV == 6) ? 5      : 3;
+    localparam int  GC_AI_DIV_48KHZ  = (GC_CLK_DIV == 5) ? 3375   :
+                                       (GC_CLK_DIV == 6) ? 2812   : 1687;
+    localparam int  GC_AI_DIV_32KHZ  = (GC_CLK_DIV == 5) ? 5063   :
+                                       (GC_CLK_DIV == 6) ? 4218   : 2531;
+    localparam bit  GC_AI_FRAC_EN    = (GC_CLK_DIV == 5) ? 1'b0   : 1'b1;
+    localparam int  GC_TB_CLK_DIV    = (GC_TB_DIV_OVERRIDE > 0) ? GC_TB_DIV_OVERRIDE :
+                                       (GC_CLK_DIV == 5) ? 4      :
+                                       (GC_CLK_DIV == 6) ? 3      : 2;
+    localparam int  GC_RTC_CLK_DIV   = (GC_CLK_DIV == 5) ? 162_000_000 :
+                                       (GC_CLK_DIV == 6) ? 135_000_000 : 81_000_000;
+
     wire clk_gc, clk_dp, clk_aud;
     wire locked_gc, locked_dp;
 
@@ -211,14 +242,14 @@ module kv260_gamecube_bd_top (
     wire dp_fb, dp_fb_buf, dp_mmcm;
 
     // MMCM 0: (100 MHz / 5) * 40.500 = 810.000 MHz VCO
-    //   CLKOUT0 = 810 / 7.500 = 108.000000 MHz EXACT (4 x 27 MHz VI + exact 48/32 kHz AI!)
-    //   CLKOUT1 = 810 / 33    = 24.545455 MHz (DP Live Audio)
+    //   CLKOUT0 = 810 / GC_CLK_DIV = 81.000 MHz (/10 default), 135.000 MHz (/6), or 162.000 MHz (/5)
+    //   CLKOUT1 = 810 / 33         = 24.545455 MHz (DP Live Audio, ~48 kHz x 512)
     MMCME4_ADV #(
         .BANDWIDTH            ("OPTIMIZED"),
-        .CLKFBOUT_MULT_F      (40.500),  // (100 / 5) * 40.5 = 810.000 MHz VCO
+        .CLKFBOUT_MULT_F      (40.500),           // (100 / 5) * 40.5 = 810.000 MHz VCO
         .CLKIN1_PERIOD        (10.000),
-        .CLKOUT0_DIVIDE_F     (10.000),  // 810 / 10.0 = 81.000 MHz exact (3 x 27 MHz VI, WNS > +1.0 ns!)
-        .CLKOUT1_DIVIDE       (33),      // 810 / 33 = 24.545 MHz (~48 kHz x 512)
+        .CLKOUT0_DIVIDE_F     (GC_CLKOUT0_DIV_F), // 10.0=81 MHz (default), 6.0=135 MHz, 5.0=162 MHz
+        .CLKOUT1_DIVIDE       (33),               // 810 / 33 = 24.545 MHz (~48 kHz x 512)
         .COMPENSATION         ("AUTO"),
         .DIVCLK_DIVIDE        (5),
         .IS_RST_INVERTED      (1'b1)
@@ -390,26 +421,29 @@ module kv260_gamecube_bd_top (
     wire [15:0] aud_abs_r = audio_r[15] ? (-audio_r) : audio_r;
     wire [15:0] aud_abs_m = (aud_abs_l > aud_abs_r) ? aud_abs_l : aud_abs_r;
 
-    // 2048-frame Stereo S16_LE PCM BRAM FIFO (2 RAMB36E2, reset-free block RAM!) for ALSA DPDMA (/dev/snd/pcmC0D0p)
+    // 2048-frame Stereo S16_LE PCM BRAM FIFO (2 RAMB36E2, reset-free block RAM with DOB_REG=1!) for ALSA DPDMA
     (* ram_style = "block" *) reg [31:0] aud_fifo_mem [0:2047];
-    reg  [31:0] aud_fifo_bram_q;
+    reg  [31:0] aud_fifo_bram_q0;
+    reg  [31:0] aud_fifo_bram_q1;
     reg  [10:0] aud_fifo_wr_ptr;
     reg  [10:0] aud_fifo_rd_ptr;
     reg  [11:0] aud_fifo_cnt;
     reg  [7:0]  aud_fifo_ovf;
-    reg         aud_fifo_byp;
-    reg  [31:0] aud_fifo_byp_d;
+    reg         aud_fifo_byp1, aud_fifo_byp2;
+    reg  [31:0] aud_fifo_byp1_d, aud_fifo_byp2_d;
     wire [31:0] aud_pcm_word = {audio_r, audio_l};
     wire        aud_fifo_pop = s_axi_arvalid && s_axi_arready && (s_axi_araddr[7:2] == 6'h17) && (aud_fifo_cnt != 12'd0);
     wire        aud_fifo_push = audio_valid && gc_run_en;
     wire        aud_fifo_can_push = (aud_fifo_cnt < 12'd2048) || aud_fifo_pop;
     wire [10:0] aud_rd_addr_next = aud_fifo_pop ? (aud_fifo_rd_ptr + 11'd1) : aud_fifo_rd_ptr;
-    wire [31:0] aud_fifo_head = aud_fifo_byp ? aud_fifo_byp_d : aud_fifo_bram_q;
+    wire [31:0] aud_fifo_head = aud_fifo_byp1 ? aud_fifo_byp1_d :
+                                aud_fifo_byp2 ? aud_fifo_byp2_d : aud_fifo_bram_q1;
 
     always @(posedge clk_gc) begin
         if (aud_fifo_push && aud_fifo_can_push)
             aud_fifo_mem[aud_fifo_wr_ptr] <= aud_pcm_word;
-        aud_fifo_bram_q <= aud_fifo_mem[aud_rd_addr_next];
+        aud_fifo_bram_q0 <= aud_fifo_mem[aud_rd_addr_next];
+        aud_fifo_bram_q1 <= aud_fifo_bram_q0;
     end
 
     // Strict hardware DDR4 aperture clamp inside 0x4000_0000..0x43FF_FFFF (64 MB reserved PL DDR4!)
@@ -462,8 +496,10 @@ module kv260_gamecube_bd_top (
             aud_fifo_rd_ptr    <= 11'd0;
             aud_fifo_cnt       <= 12'd0;
             aud_fifo_ovf       <= 8'd0;
-            aud_fifo_byp       <= 1'b0;
-            aud_fifo_byp_d     <= 32'd0;
+            aud_fifo_byp1      <= 1'b0;
+            aud_fifo_byp1_d    <= 32'd0;
+            aud_fifo_byp2      <= 1'b0;
+            aud_fifo_byp2_d    <= 32'd0;
             uart_wr_ptr        <= 6'd0;
             uart_rd_ptr        <= 6'd0;
         end else begin
@@ -482,8 +518,10 @@ module kv260_gamecube_bd_top (
                 aud_fifo_rd_ptr <= 11'd0;
                 aud_fifo_cnt    <= 12'd0;
                 aud_fifo_ovf    <= 8'd0;
-                aud_fifo_byp    <= 1'b0;
-                aud_fifo_byp_d  <= 32'd0;
+                aud_fifo_byp1   <= 1'b0;
+                aud_fifo_byp1_d <= 32'd0;
+                aud_fifo_byp2   <= 1'b0;
+                aud_fifo_byp2_d <= 32'd0;
             end else begin
                 if (aud_fifo_push) begin
                     if (aud_fifo_can_push)
@@ -500,10 +538,13 @@ module kv260_gamecube_bd_top (
                 endcase
                 if ((aud_fifo_cnt == 12'd0 && aud_fifo_push) ||
                     (aud_fifo_cnt == 12'd1 && aud_fifo_pop && aud_fifo_push)) begin
-                    aud_fifo_byp   <= 1'b1;
-                    aud_fifo_byp_d <= aud_pcm_word;
+                    aud_fifo_byp1   <= 1'b1;
+                    aud_fifo_byp1_d <= aud_pcm_word;
+                    aud_fifo_byp2   <= 1'b0;
                 end else begin
-                    aud_fifo_byp   <= 1'b0;
+                    aud_fifo_byp1   <= 1'b0;
+                    aud_fifo_byp2   <= aud_fifo_byp1 && !aud_fifo_pop;
+                    aud_fifo_byp2_d <= aud_fifo_byp1_d;
                 end
             end
             if ((m_axi_mem_bvalid && m_axi_mem_bresp != 2'b00) ||
@@ -596,6 +637,7 @@ module kv260_gamecube_bd_top (
                             s_axi_rdata <= 32'd0;
                         end
                     end
+                    6'h13: s_axi_rdata <= {16'(GC_CLK_MHZ), 8'(GC_TB_CLK_DIV), 8'(GC_VI_PIX_DIV)}; // 0x4C REG_CLK_INFO
                     6'h14: s_axi_rdata <= {stat_vi_w, stat_vi_h};
                     6'h15: s_axi_rdata <= stat_vi_crc;
                     6'h16: begin // 0x58 REG_DBG_AUDIO (read clears peak!)
@@ -688,13 +730,13 @@ module kv260_gamecube_bd_top (
         .RESET_PC       (32'h8000_3100),
         .DDR_BASE_ADDR  (32'h4000_0000),
         .ARAM_BASE_ADDR (32'h4200_0000),
-        .VI_PIX_DIV     (3),           // 81 MHz / 3 = 27.000 MHz exact 480p pixel clock!
-        .AI_DIV_48KHZ   (1687),        // 81 MHz / 1687.5 = 48.000000 kHz exact!
-        .AI_DIV_32KHZ   (2531),        // 81 MHz / 2531.25 = 32.000000 kHz exact!
-        .AI_FRAC_EN     (1'b1),        // Exact fractional dividers at 81 MHz
-        .TB_CLK_DIV     (2),           // 81 MHz / 2 = 40.500 MHz exact GameCube Timebase!
-        .RTC_CLK_DIV    (81_000_000),  // Exact 1.000000 Hz at 81.000 MHz
-        .ENABLE_VI_DMA  (1'b0)         // HP1 DP scaler reads XFB directly; eliminates 91.4% HP2 lock!
+        .VI_PIX_DIV     (GC_VI_PIX_DIV),    // Exact 27.000 MHz 480p pixel clock (81/3, 135/5, 162/6)
+        .AI_DIV_48KHZ   (GC_AI_DIV_48KHZ),  // Exact 48.000 kHz audio tick (81/1687.5, 135/2812.5, 162/3375)
+        .AI_DIV_32KHZ   (GC_AI_DIV_32KHZ),  // 32.000 kHz audio tick (exact @ 81, +118ppm @ 135, -99ppm @ 162)
+        .AI_FRAC_EN     (GC_AI_FRAC_EN),
+        .TB_CLK_DIV     (GC_TB_CLK_DIV),    // Preserves 40.5 MHz Timebase (81/2, 162/4; overrideable via GC_TB_DIV_OVERRIDE)
+        .RTC_CLK_DIV    (GC_RTC_CLK_DIV),   // Exact 1.000000 Hz RTC (note: >=135 MHz needs 28b rtc_div in flipper_exi_dma)
+        .ENABLE_VI_DMA  (1'b0)              // HP1 DP scaler reads XFB directly; eliminates 91.4% HP2 lock!
     ) u_gamecube (
         .clk                    (clk_gc),
         .rst_n                  (rst_gc_n & gc_core_rst_n),

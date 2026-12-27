@@ -227,54 +227,55 @@ module flipper_gx_tev (
         end
     endfunction
 
-    function automatic logic signed [11:0] tev_stage_calc(
-        input logic [7:0]         a,
-        input logic [7:0]         b,
-        input logic [7:0]         c,
+    // Stage 1 helper: pure DSP48E2 blend multiply-add (registered into PREG in TEV_MUL!)
+    function automatic logic signed [18:0] tev_blend_raw(
+        input logic [7:0] a,
+        input logic [7:0] b,
+        input logic [7:0] c
+    );
+        logic [8:0]         c256;
+        logic signed [9:0]  ba_diff;
+        (* use_dsp = "yes" *) logic signed [18:0] blend_mul;
+        begin
+            c256          = {1'b0, c} + {8'd0, c[7]};
+            ba_diff       = $signed({2'b00, b}) - $signed({2'b00, a});
+            blend_mul     = $signed({1'b0, c256}) * ba_diff;
+            tev_blend_raw = $signed({3'b000, a, 8'd0}) + blend_mul + 19'sd128;
+        end
+    endfunction
+
+    // Stage 2 helper: post-DSP add/sub, bias, scale, clamp (breaks 21-level 11.234 ns path!)
+    function automatic logic signed [11:0] tev_stage_finish(
+        input logic [7:0]         bterm,
         input logic signed [11:0] d,
         input logic               op_sub,
         input logic [1:0]         bias_m,
         input logic [1:0]         scale_m,
         input logic               do_clamp
     );
-        logic [8:0]         c256;
-        logic signed [9:0]  ba_diff;
-        (* use_dsp = "yes" *) logic signed [18:0] blend_mul;
-        logic signed [18:0] blend_raw;
         logic signed [13:0] term, sum_v, scaled, bias_v;
-        logic               cmp_pass;
         begin
-            if (bias_m == 2'd3) begin
-                cmp_pass = op_sub ? (a == b) : (a > b);
-                sum_v    = $signed({{2{d[11]}}, d}) + (cmp_pass ? $signed({6'd0, c}) : 14'sd0);
-                scaled   = sum_v;
-            end else begin
-                c256      = {1'b0, c} + {8'd0, c[7]};
-                ba_diff   = $signed({2'b00, b}) - $signed({2'b00, a});
-                blend_mul = $signed({1'b0, c256}) * ba_diff;
-                blend_raw = $signed({3'b000, a, 8'd0}) + blend_mul + 19'sd128;
-                term      = $signed({6'd0, blend_raw[15:8]});
-                case (bias_m)
-                    2'd1:    bias_v =  14'sd128;
-                    2'd2:    bias_v = -14'sd128;
-                    default: bias_v =  14'sd0;
-                endcase
-                sum_v = $signed({{2{d[11]}}, d}) + (op_sub ? -term : term) + bias_v;
-                case (scale_m)
-                    2'd1:    scaled = sum_v <<< 1;
-                    2'd2:    scaled = sum_v <<< 2;
-                    2'd3:    scaled = sum_v >>> 1;
-                    default: scaled = sum_v;
-                endcase
-            end
+            term = $signed({6'd0, bterm});
+            case (bias_m)
+                2'd1:    bias_v =  14'sd128;
+                2'd2:    bias_v = -14'sd128;
+                default: bias_v =  14'sd0;
+            endcase
+            sum_v = $signed({{2{d[11]}}, d}) + (op_sub ? -term : term) + bias_v;
+            case (scale_m)
+                2'd1:    scaled = sum_v <<< 1;
+                2'd2:    scaled = sum_v <<< 2;
+                2'd3:    scaled = sum_v >>> 1;
+                default: scaled = sum_v;
+            endcase
             if (do_clamp) begin
-                if (scaled < 14'sd0)        tev_stage_calc = 12'sd0;
-                else if (scaled > 14'sd255) tev_stage_calc = 12'sd255;
-                else                        tev_stage_calc = scaled[11:0];
+                if (scaled < 14'sd0)        tev_stage_finish = 12'sd0;
+                else if (scaled > 14'sd255) tev_stage_finish = 12'sd255;
+                else                        tev_stage_finish = scaled[11:0];
             end else begin
-                if (scaled < -14'sd1024)    tev_stage_calc = -12'sd1024;
-                else if (scaled > 14'sd1023) tev_stage_calc = 12'sd1023;
-                else                        tev_stage_calc = scaled[11:0];
+                if (scaled < -14'sd1024)    tev_stage_finish = -12'sd1024;
+                else if (scaled > 14'sd1023) tev_stage_finish = 12'sd1023;
+                else                        tev_stage_finish = scaled[11:0];
             end
         end
     endfunction
@@ -299,9 +300,11 @@ module flipper_gx_tev (
         TEV_IDLE,
         TEV_CHECK_TEX,
         TEV_WAIT_IND,
+        TEV_IND_MUL,
         TEV_IND_CALC,
         TEV_WAIT_TEX,
         TEV_LOAD_IN,
+        TEV_MUL,
         TEV_EXEC,
         TEV_FOG_WAIT,
         TEV_FINAL
@@ -326,16 +329,17 @@ module flipper_gx_tev (
     logic signed [23:0] ind_du_prev, ind_dv_prev;
     logic [7:0]         ind_bump_a;
 
-    // Parallel 2-Cycle CLZ + 256-entry Piecewise-Linear Reciprocal LUT + DSP48E2 Fog Engine
+    // Parallel Pipelined CLZ + 256-entry Piecewise-Linear Reciprocal LUT + DSP48E2 Fog Engine
     // Runs concurrently with TEV stages (0 exposed fog cycles on textured/multi-stage pixels!)
-    // Max error <= 1 LSB out of 255 across the entire 24-bit Z / A / B / C range!
-    logic [1:0]         fog_pipe_st;   // 0=idle, 1=S1(LUT+DSP), 2=S2(Shift-C+Curve), 3=done
+    // Split into 4 short stages (S1: LUT interp -> S2: DSP48E2 PREG -> S3: shift/clamp -> S4: curve)
+    // for >162 MHz timing closure; max error <= 1 LSB out of 255 across the entire 24-bit Z / A / B / C range!
+    logic [2:0]         fog_pipe_st;   // 0=idle, 1=S1(ortho_ze / persp_rcp16), 2=S2(persp_dsp), 3=S3(persp_ze), 4=S4(curve), 5=done
     logic               fog_is_ortho;
     logic [1:0]         fog_special;   // 0=normal, 1=denom<=0(ze=255), 2=a_exp==0
     logic [4:0]         fog_lz;
-    logic [7:0]         fog_d_idx;
     logic [7:0]         fog_d_frac;
-    logic [23:0]        fog_lut_q;     // Registered {y0[15:0], dy[7:0]}
+    logic [23:0]        fog_lut_q;     // Registered {y0[15:0], dy[7:0]} (reset-free for DSP/LUT timing)
+    logic [15:0]        fog_rcp16_r;   // Registered interpolated 16-bit reciprocal (reset-free DSP input!)
     logic signed [15:0] fog_c_q8;
     logic [7:0]         fog_ze_r;
     logic [7:0]         fog_factor_q8;
@@ -429,16 +433,29 @@ module flipper_gx_tev (
         endcase
     endfunction
 
-    // Reset-free DSP48E2 fog multiplier pipeline (allows MREG/PREG packing, destroys 11.841 ns #4 timing path!)
+    // Combinational Fog Stage-0 pre-decode (feeds reset-free fog_lut_q / fog_d_frac registers)
+    wire [23:0]        fog_z_shifted_c = pix_z >> bp_fog_p2[4:0];
+    wire signed [25:0] fog_denom_s_c   = $signed({2'b00, bp_fog_p1}) - $signed({2'b00, fog_z_shifted_c});
+    wire [4:0]         fog_lz_c        = clz24(fog_denom_s_c[23:0]);
+    wire [23:0]        fog_d_norm_c    = fog_denom_s_c[23:0] << fog_lz_c;
+
+    // Reset-free DSP48E2 fog multiplier pipeline (packs AREG/BREG + PREG cleanly for >162 MHz!)
     always_ff @(posedge clk) begin
-        if (tst == TEV_IDLE && pix_valid && bp_fog_p3[23:21] != 3'd0 && bp_fog_p3[20]) begin
-            fog_ortho_prod <= {1'b1, bp_fog_p0[10:0]} * pix_z;
+        if (tst == TEV_IDLE && pix_valid && bp_fog_p3[23:21] != 3'd0) begin
+            if (bp_fog_p3[20]) begin
+                fog_ortho_prod <= {1'b1, bp_fog_p0[10:0]} * pix_z;
+            end else if ((fog_denom_s_c > 26'sd0) && (bp_fog_p0[18:11] != 8'd0)) begin
+                fog_d_frac <= fog_d_norm_c[14:7];
+                fog_lut_q  <= rcp256_lut(fog_d_norm_c[22:15]);
+            end
         end
-        if (fog_pipe_st == 2'd1 && !fog_is_ortho) begin
-            logic [15:0] dy_f, rcp16;
-            dy_f  = {8'd0, fog_lut_q[7:0]} * {8'd0, fog_d_frac};
-            rcp16 = fog_lut_q[23:8] - {8'd0, dy_f[15:8]};
-            fog_persp_prod <= {1'b1, bp_fog_p0[10:0]} * rcp16;
+        if (fog_pipe_st == 3'd1 && !fog_is_ortho) begin
+            logic [15:0] dy_f;
+            dy_f        = {8'd0, fog_lut_q[7:0]} * {8'd0, fog_d_frac};
+            fog_rcp16_r <= fog_lut_q[23:8] - {8'd0, dy_f[15:8]};
+        end
+        if (fog_pipe_st == 3'd2 && !fog_is_ortho) begin
+            fog_persp_prod <= {1'b1, bp_fog_p0[10:0]} * fog_rcp16_r;
         end
     end
 
@@ -645,32 +662,81 @@ module flipper_gx_tev (
         end
     endfunction
 
-    wire signed [11:0] next_r = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_r_r, cc_rgb_r[23:16], cmp_res_r, cenv_r[19])
-                                                       : tev_stage_calc(ca_rgb_r[23:16], cb_rgb_r[23:16], cc_rgb_r[23:16], cd_r_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
-    wire signed [11:0] next_g = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_g_r, cc_rgb_r[15:8],  cmp_res_g, cenv_r[19])
-                                                       : tev_stage_calc(ca_rgb_r[15:8],  cb_rgb_r[15:8],  cc_rgb_r[15:8],  cd_g_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
-    wire signed [11:0] next_b = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_b_r, cc_rgb_r[7:0],   cmp_res_b, cenv_r[19])
-                                                       : tev_stage_calc(ca_rgb_r[7:0],   cb_rgb_r[7:0],   cc_rgb_r[7:0],   cd_b_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
-    wire signed [11:0] next_a = (aenv_r[17:16] == 2'd3) ? tev_cmp_clamp(ad_s_r, ac_r,            cmp_a_res, aenv_r[19])
-                                                       : tev_stage_calc(aa_r, ab_r, ac_r, ad_s_r, aenv_r[18], aenv_r[17:16], aenv_r[21:20], aenv_r[19]);
+    // Reset-free TEV combiner input registers (no negedge rst_n on DSP48E2 inputs!)
+    wire tev_ind_active     = (num_ind_stages != 3'd0) && ({1'b0, ind_bt} < num_ind_stages) &&
+                              (ind_mid != 4'd0 || cur_ind_cmd[8:7] != 2'd0);
+    wire tev_need_tex_fetch = stg_tex_en && (
+        tev_ind_active ||
+        ((num_ind_stages != 3'd0) && cur_ind_cmd[20]) ||
+        (!tex_valid_cur || (tex_map_cur != stg_tex_map) || (tex_coord_cur != stg_tex_tc) || tex_was_ind)
+    );
+    wire tev_load_inputs = (tst == TEV_LOAD_IN) || ((tst == TEV_CHECK_TEX) && !tev_need_tex_fetch);
 
-    // INDTEX 2x3 Matrix Multiply (DSP48E2)
-    logic [1:0] ind_m;
-    (* use_dsp = "yes" *) logic signed [21:0] ind_p_sa, ind_p_tc, ind_p_ue;
-    (* use_dsp = "yes" *) logic signed [21:0] ind_p_sb, ind_p_td, ind_p_uf;
+    always_ff @(posedge clk) begin
+        if (tev_load_inputs) begin
+            ca_rgb_r <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
+            cd_r_r   <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
+            aa_r     <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
+            ad_s_r   <= ad_s;
+            cenv_r   <= cenv;   aenv_r   <= aenv;
+        end
+    end
+
+    // Reset-free DSP48E2 blend product registers (full 19-bit sum -> packs DSP48E2 PREG cleanly!)
+    (* use_dsp = "yes" *) logic signed [18:0] bterm_r_raw, bterm_g_raw, bterm_b_raw, bterm_a_raw;
+    always_ff @(posedge clk) begin
+        if (tst == TEV_MUL) begin
+            bterm_r_raw <= tev_blend_raw(ca_rgb_r[23:16], cb_rgb_r[23:16], cc_rgb_r[23:16]);
+            bterm_g_raw <= tev_blend_raw(ca_rgb_r[15:8],  cb_rgb_r[15:8],  cc_rgb_r[15:8]);
+            bterm_b_raw <= tev_blend_raw(ca_rgb_r[7:0],   cb_rgb_r[7:0],   cc_rgb_r[7:0]);
+            bterm_a_raw <= tev_blend_raw(aa_r, ab_r, ac_r);
+        end
+    end
+
+    // Compare mode (bias==3) bypasses bterm_*_raw and uses tev_cmp_clamp with cmp_res_r/g/b & cmp_a_res
+    wire signed [11:0] next_r = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_r_r, cc_rgb_r[23:16], cmp_res_r, cenv_r[19])
+                                                       : tev_stage_finish(bterm_r_raw[15:8], cd_r_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+    wire signed [11:0] next_g = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_g_r, cc_rgb_r[15:8],  cmp_res_g, cenv_r[19])
+                                                       : tev_stage_finish(bterm_g_raw[15:8], cd_g_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+    wire signed [11:0] next_b = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_b_r, cc_rgb_r[7:0],   cmp_res_b, cenv_r[19])
+                                                       : tev_stage_finish(bterm_b_raw[15:8], cd_b_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+    wire signed [11:0] next_a = (aenv_r[17:16] == 2'd3) ? tev_cmp_clamp(ad_s_r, ac_r,            cmp_a_res, aenv_r[19])
+                                                       : tev_stage_finish(bterm_a_raw[15:8], ad_s_r, aenv_r[18], aenv_r[17:16], aenv_r[21:20], aenv_r[19]);
+
+    // INDTEX 2x3 Matrix Multiply (reset-free DSP48E2 PREG pipeline -> eliminates 6x DPOP-3 combinational DSPs!)
+    wire [1:0] ind_m = (ind_mid[1:0] == 2'd0) ? 2'd0 : (ind_mid[1:0] - 2'd1);
+    (* use_dsp = "yes" *) logic signed [21:0] ind_p_sa_r, ind_p_tc_r, ind_p_ue_r;
+    (* use_dsp = "yes" *) logic signed [21:0] ind_p_sb_r, ind_p_td_r, ind_p_uf_r;
+
+    always_ff @(posedge clk) begin
+        if (tst == TEV_WAIT_IND && tex_resp_valid) begin
+            logic [7:0] r_s, r_t, r_u;
+            case (cur_ind_cmd[3:2])
+                2'd1:    begin r_s = {3'd0, tex_resp_a[4:0]}; r_t = {3'd0, tex_resp_b[4:0]}; r_u = {3'd0, tex_resp_g[4:0]}; end
+                2'd2:    begin r_s = {4'd0, tex_resp_a[3:0]}; r_t = {4'd0, tex_resp_b[3:0]}; r_u = {4'd0, tex_resp_g[3:0]}; end
+                2'd3:    begin r_s = {5'd0, tex_resp_a[2:0]}; r_t = {5'd0, tex_resp_b[2:0]}; r_u = {5'd0, tex_resp_g[2:0]}; end
+                default: begin r_s = tex_resp_a;              r_t = tex_resp_b;              r_u = tex_resp_g;              end
+            endcase
+            ind_s_val <= cur_ind_cmd[4] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, r_s}) - 9'sd128) : ($signed({1'b0, r_s}) + 9'sd1)) : $signed({1'b0, r_s});
+            ind_t_val <= cur_ind_cmd[5] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, r_t}) - 9'sd128) : ($signed({1'b0, r_t}) + 9'sd1)) : $signed({1'b0, r_t});
+            ind_u_val <= cur_ind_cmd[6] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, r_u}) - 9'sd128) : ($signed({1'b0, r_u}) + 9'sd1)) : $signed({1'b0, r_u});
+        end
+        if (tst == TEV_IND_MUL) begin
+            ind_p_sa_r <= ind_ma[ind_m] * ind_s_val;
+            ind_p_tc_r <= ind_mc[ind_m] * ind_t_val;
+            ind_p_ue_r <= ind_me[ind_m] * ind_u_val;
+            ind_p_sb_r <= ind_mb[ind_m] * ind_s_val;
+            ind_p_td_r <= ind_md[ind_m] * ind_t_val;
+            ind_p_uf_r <= ind_mf[ind_m] * ind_u_val;
+        end
+    end
+
     logic signed [23:0] ind_sum_s, ind_sum_t;
     logic signed [23:0] ind_du_c, ind_dv_c;
     logic signed [6:0]  ind_sexp;
     always_comb begin
-        ind_m     = (ind_mid[1:0] == 2'd0) ? 2'd0 : (ind_mid[1:0] - 2'd1);
-        ind_p_sa  = ind_ma[ind_m] * ind_s_val;
-        ind_p_tc  = ind_mc[ind_m] * ind_t_val;
-        ind_p_ue  = ind_me[ind_m] * ind_u_val;
-        ind_p_sb  = ind_mb[ind_m] * ind_s_val;
-        ind_p_td  = ind_md[ind_m] * ind_t_val;
-        ind_p_uf  = ind_mf[ind_m] * ind_u_val;
-        ind_sum_s = {{2{ind_p_sa[21]}}, ind_p_sa} + {{2{ind_p_tc[21]}}, ind_p_tc} + {{2{ind_p_ue[21]}}, ind_p_ue};
-        ind_sum_t = {{2{ind_p_sb[21]}}, ind_p_sb} + {{2{ind_p_td[21]}}, ind_p_td} + {{2{ind_p_uf[21]}}, ind_p_uf};
+        ind_sum_s = {{2{ind_p_sa_r[21]}}, ind_p_sa_r} + {{2{ind_p_tc_r[21]}}, ind_p_tc_r} + {{2{ind_p_ue_r[21]}}, ind_p_ue_r};
+        ind_sum_t = {{2{ind_p_sb_r[21]}}, ind_p_sb_r} + {{2{ind_p_td_r[21]}}, ind_p_td_r} + {{2{ind_p_uf_r[21]}}, ind_p_uf_r};
         ind_sexp  = $signed({1'b0, ind_scale[ind_m]}) - 7'sd17;
         if (ind_mid[3:2] == 2'd0 && ind_mid[1:0] != 2'd0) begin
             // Static 2x3 matrix (mid 1..3), output in Q20.4 texels
@@ -735,14 +801,9 @@ module flipper_gx_tev (
     logic       ac0, ac1, apass;
     logic [2:0] iref_map, iref_tc;
     logic [3:0] iref_ss, iref_ts;
-    logic [7:0] raw_s, raw_t, raw_u;
     logic signed [23:0] cur_du, cur_dv;
-    logic [23:0] z_shifted, d_norm_c;
-    logic [4:0]  lz_c;
-    logic signed [25:0] fog_denom_s;
     logic signed [9:0] f_sh;
     logic signed [15:0] az_q8, ze_s;
-    logic [7:0]  ze_clamped;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -765,16 +826,10 @@ module flipper_gx_tev (
             tex_map_cur   <= 3'd0;
             tex_coord_cur <= 3'd0;
             tex_was_ind   <= 1'b0;
-            ind_s_val <= 9'sd0; ind_t_val <= 9'sd0; ind_u_val <= 9'sd0;
             ind_du_prev <= 24'sd0; ind_dv_prev <= 24'sd0; ind_bump_a <= 8'd0;
-            fog_pipe_st <= 2'd0; fog_is_ortho <= 1'b0; fog_special <= 2'd0;
-            fog_lz <= 5'd0; fog_d_idx <= 8'd0; fog_d_frac <= 8'd0;
-            fog_lut_q <= 24'd0; fog_c_q8 <= 16'sd0; fog_ze_r <= 8'd0;
+            fog_pipe_st <= 3'd0; fog_is_ortho <= 1'b0; fog_special <= 2'd0;
+            fog_lz <= 5'd0; fog_c_q8 <= 16'sd0; fog_ze_r <= 8'd0;
             fog_factor_q8 <= 8'd0;
-            ca_rgb_r <= 24'd0; cb_rgb_r <= 24'd0; cc_rgb_r <= 24'd0;
-            cd_r_r <= 12'sd0; cd_g_r <= 12'sd0; cd_b_r <= 12'sd0; ad_s_r <= 12'sd0;
-            aa_r <= 8'd0; ab_r <= 8'd0; ac_r <= 8'd0;
-            cenv_r <= 24'd0; aenv_r <= 24'd0;
             for (idx2 = 0; idx2 < 4; idx2 = idx2 + 1) begin
                 cr[idx2] <= 0; cg[idx2] <= 0; cb[idx2] <= 0; ca[idx2] <= 0;
             end
@@ -782,8 +837,8 @@ module flipper_gx_tev (
             out_valid     <= 1'b0;
             tex_req_valid <= 1'b0;
 
-            // ---- Concurrent 2-Cycle LUT + DSP48E2 GX Fog Pipeline (runs in parallel with TEV!) ----
-            if (fog_pipe_st == 2'd1) begin
+            // ---- Concurrent Pipelined LUT + DSP48E2 GX Fog Engine (runs in parallel with TEV!) ----
+            if (fog_pipe_st == 3'd1) begin
                 if (fog_is_ortho) begin
                     if (fog_special == 2'd2) begin
                         az_q8 = 16'sd0;
@@ -795,22 +850,20 @@ module flipper_gx_tev (
                             az_q8 = ((-f_sh) > 10'sd16) ? 16'sd0 : $signed(16'(fog_ortho_prod[35:20] >> (-f_sh)));
                         if (bp_fog_p0[19]) az_q8 = -az_q8;
                     end
-                    ze_s      = az_q8 - fog_c_q8;
-                    fog_ze_r <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
-                    fog_pipe_st <= 2'd2;
+                    ze_s        = az_q8 - fog_c_q8;
+                    fog_ze_r   <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
+                    fog_pipe_st <= 3'd4;
                 end else begin
-                    // Perspective S1: DSP48E2 multiply fog_persp_prod = a_m * rcp16 completes in sync block above
-                    fog_pipe_st <= 2'd2;
+                    // Perspective S1: reset-free fog_rcp16_r completes in sync block above
+                    fog_pipe_st <= 3'd2;
                 end
-            end else if (fog_pipe_st == 2'd2) begin
-                if (fog_is_ortho) begin
-                    fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], fog_ze_r);
-                end else if (fog_special == 2'd1) begin
-                    fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], 8'd255);
-                end else if (fog_special == 2'd2) begin
-                    ze_s          = -fog_c_q8;
-                    ze_clamped    = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
-                    fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], ze_clamped);
+            end else if (fog_pipe_st == 3'd2) begin
+                // Perspective S2: reset-free DSP48E2 PREG fog_persp_prod completes in sync block above
+                fog_pipe_st <= 3'd3;
+            end else if (fog_pipe_st == 3'd3) begin
+                // Perspective S3: shift + subtract C + clamp to 8-bit fog_ze_r
+                if (fog_special == 2'd2) begin
+                    ze_s = -fog_c_q8;
                 end else begin
                     f_sh = $signed({2'b00, bp_fog_p0[18:11]}) + $signed({5'b00000, fog_lz}) - 10'sd145;
                     if (f_sh >= 10'sd0) begin
@@ -827,11 +880,14 @@ module flipper_gx_tev (
                             az_q8 = $signed(16'(fog_persp_prod >> (-f_sh)));
                     end
                     if (bp_fog_p0[19]) az_q8 = -az_q8;
-                    ze_s          = az_q8 - fog_c_q8;
-                    ze_clamped    = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
-                    fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], ze_clamped);
+                    ze_s = az_q8 - fog_c_q8;
                 end
-                fog_pipe_st <= 2'd3;
+                fog_ze_r    <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
+                fog_pipe_st <= 3'd4;
+            end else if (fog_pipe_st == 3'd4) begin
+                // S4 (shared ortho & perspective): apply fog curve LUT
+                fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], fog_ze_r);
+                fog_pipe_st   <= 3'd5;
             end
 
             case (tst)
@@ -861,29 +917,23 @@ module flipper_gx_tev (
                             fog_is_ortho <= bp_fog_p3[20];
                             if (bp_fog_p3[20]) begin
                                 fog_special <= (bp_fog_p0[18:11] == 8'd0) ? 2'd2 : 2'd0;
-                                fog_pipe_st <= 2'd1;
+                                fog_pipe_st <= 3'd1;
                             end else begin
-                                z_shifted   = pix_z >> bp_fog_p2[4:0];
-                                fog_denom_s = $signed({2'b00, bp_fog_p1}) - $signed({2'b00, z_shifted});
-                                if (fog_denom_s <= 26'sd0) begin
+                                if (fog_denom_s_c <= 26'sd0) begin
                                     fog_special <= 2'd1;
-                                    fog_pipe_st <= 2'd2;
+                                    fog_ze_r    <= 8'd255;
+                                    fog_pipe_st <= 3'd4;
                                 end else if (bp_fog_p0[18:11] == 8'd0) begin
                                     fog_special <= 2'd2;
-                                    fog_pipe_st <= 2'd2;
+                                    fog_pipe_st <= 3'd3;
                                 end else begin
-                                    lz_c        = clz24(fog_denom_s[23:0]);
-                                    d_norm_c    = fog_denom_s[23:0] << lz_c;
-                                    fog_lz      <= lz_c;
-                                    fog_d_idx   <= d_norm_c[22:15];
-                                    fog_d_frac  <= d_norm_c[14:7];
-                                    fog_lut_q   <= rcp256_lut(d_norm_c[22:15]);
+                                    fog_lz      <= fog_lz_c;
                                     fog_special <= 2'd0;
-                                    fog_pipe_st <= 2'd1;
+                                    fog_pipe_st <= 3'd1;
                                 end
                             end
                         end else begin
-                            fog_pipe_st <= 2'd3;
+                            fog_pipe_st <= 3'd5;
                         end
                         stg <= 4'd0;
                         tst <= TEV_CHECK_TEX;
@@ -893,8 +943,7 @@ module flipper_gx_tev (
                 // Collapsed Check-Tex + Load-In: skips TEV_LOAD_IN whenever no texture fetch is required!
                 TEV_CHECK_TEX: begin
                     if (stg_tex_en) begin
-                        if ((num_ind_stages != 3'd0) && ({1'b0, ind_bt} < num_ind_stages) &&
-                            (ind_mid != 4'd0 || cur_ind_cmd[8:7] != 2'd0)) begin
+                        if (tev_ind_active) begin
                             case (ind_bt)
                                 2'd0: begin iref_map = ras1_iref[2:0];   iref_tc = ras1_iref[5:3];   iref_ss = ras1_ss0[3:0];   iref_ts = ras1_ss0[7:4];   end
                                 2'd1: begin iref_map = ras1_iref[8:6];   iref_tc = ras1_iref[11:9];  iref_ss = ras1_ss0[11:8];  iref_ts = ras1_ss0[15:12]; end
@@ -928,44 +977,31 @@ module flipper_gx_tev (
                             tex_was_ind   <= 1'b0;
                             tst           <= TEV_WAIT_TEX;
                         end else begin
-                            // Cached texel hit: latch combiner inputs right now -> straight to TEV_EXEC!
-                            ca_rgb_r <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
-                            cd_r_r   <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
-                            aa_r     <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
-                            ad_s_r   <= ad_s;
-                            cenv_r   <= cenv;   aenv_r   <= aenv;
-                            tst      <= TEV_EXEC;
+                            // Cached texel hit: reset-free block latches combiner inputs -> straight to TEV_MUL!
+                            tst <= TEV_MUL;
                         end
                     end else begin
-                        // Untextured stage: latch combiner inputs right now -> straight to TEV_EXEC!
-                        ca_rgb_r <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
-                        cd_r_r   <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
-                        aa_r     <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
-                        ad_s_r   <= ad_s;
-                        cenv_r   <= cenv;   aenv_r   <= aenv;
-                        tst      <= TEV_EXEC;
+                        // Untextured stage: reset-free block latches combiner inputs -> straight to TEV_MUL!
+                        tst <= TEV_MUL;
                     end
                 end
 
                 TEV_WAIT_IND: begin
                     if (tex_resp_valid) begin
-                        case (cur_ind_cmd[3:2])
-                            2'd1: begin raw_s = {3'd0, tex_resp_a[4:0]}; raw_t = {3'd0, tex_resp_b[4:0]}; raw_u = {3'd0, tex_resp_g[4:0]}; end
-                            2'd2: begin raw_s = {4'd0, tex_resp_a[3:0]}; raw_t = {4'd0, tex_resp_b[3:0]}; raw_u = {4'd0, tex_resp_g[3:0]}; end
-                            2'd3: begin raw_s = {5'd0, tex_resp_a[2:0]}; raw_t = {5'd0, tex_resp_b[2:0]}; raw_u = {5'd0, tex_resp_g[2:0]}; end
-                            default: begin raw_s = tex_resp_a; raw_t = tex_resp_b; raw_u = tex_resp_g; end
-                        endcase
-                        ind_s_val <= cur_ind_cmd[4] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, raw_s}) - 9'sd128) : ($signed({1'b0, raw_s}) + 9'sd1)) : $signed({1'b0, raw_s});
-                        ind_t_val <= cur_ind_cmd[5] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, raw_t}) - 9'sd128) : ($signed({1'b0, raw_t}) + 9'sd1)) : $signed({1'b0, raw_t});
-                        ind_u_val <= cur_ind_cmd[6] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, raw_u}) - 9'sd128) : ($signed({1'b0, raw_u}) + 9'sd1)) : $signed({1'b0, raw_u});
+                        // Reset-free block latches ind_s/t/u_val on this edge!
                         case (cur_ind_cmd[8:7])
                             2'd1: ind_bump_a <= tex_resp_a;
                             2'd2: ind_bump_a <= tex_resp_b;
                             2'd3: ind_bump_a <= tex_resp_g;
                             default: ind_bump_a <= 8'd0;
                         endcase
-                        tst <= TEV_IND_CALC;
+                        tst <= TEV_IND_MUL;
                     end
+                end
+
+                TEV_IND_MUL: begin
+                    // Reset-free DSP48E2 PREG block latches all 6 INDTEX matrix products on this edge!
+                    tst <= TEV_IND_CALC;
                 end
 
                 TEV_IND_CALC: begin
@@ -996,12 +1032,13 @@ module flipper_gx_tev (
                 end
 
                 TEV_LOAD_IN: begin
-                    ca_rgb_r <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
-                    cd_r_r   <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
-                    aa_r     <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
-                    ad_s_r   <= ad_s;
-                    cenv_r   <= cenv;   aenv_r   <= aenv;
-                    tst      <= TEV_EXEC;
+                    // Reset-free block latches combiner inputs on this edge!
+                    tst <= TEV_MUL;
+                end
+
+                TEV_MUL: begin
+                    // Reset-free DSP48E2 PREG block latches bterm_*_raw on this edge!
+                    tst <= TEV_EXEC;
                 end
 
                 TEV_EXEC: begin
@@ -1011,8 +1048,8 @@ module flipper_gx_tev (
                     ca[aenv_r[23:22]] <= next_a;
 
                     if (stg == num_stages_m1) begin
-                        // Fog runs concurrently: if already done (all textured/multi-stage pixels!), go straight to TEV_FINAL!
-                        if (fog_pipe_st == 2'd3)
+                        // Fog runs concurrently: fog_pipe_st==4 completes fog_factor_q8 on this edge, ==5 already done!
+                        if (fog_pipe_st >= 3'd4)
                             tst <= TEV_FINAL;
                         else
                             tst <= TEV_FOG_WAIT;
@@ -1023,12 +1060,12 @@ module flipper_gx_tev (
                 end
 
                 TEV_FOG_WAIT: begin
-                    if (fog_pipe_st == 2'd3)
+                    if (fog_pipe_st >= 3'd4)
                         tst <= TEV_FINAL;
                 end
 
                 TEV_FINAL: begin
-                    fog_pipe_st <= 2'd0;
+                    fog_pipe_st <= 3'd0;
                     fin_r = clamp8_s12(cr[0]);
                     fin_g = clamp8_s12(cg[0]);
                     fin_b = clamp8_s12(cb[0]);
