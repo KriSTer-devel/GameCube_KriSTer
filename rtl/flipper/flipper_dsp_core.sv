@@ -967,11 +967,11 @@ module flipper_dsp_core (
                 case (state)
                     ST_FETCH_ADDR: begin
                         // Check pending exceptions (Exact Dolphin priority: 7 External -> 5 ACCOV -> 4 -> 3!)
-                        // Dolphin DSPCore.cpp: EXP_INT requires BOTH sr[SR_INT] (bit 9) and sr[SR_EXT] (bit 11)!
-                        if (!if_skip_next && !skip_loop_zero && dsp_pi_int && sr[SR_INT] && sr[SR_EXT]) begin
+                        // Vector 7 (ExternalInterrupt) is gated ONLY by sr[SR_EXT] (bit 11), NOT sr[SR_INT]!
+                        // Verified against Wind Waker ww_jaudio.bin (0058:1203 clears SR[9], 002C/06D5:1305 sets SR[11]).
+                        if (!if_skip_next && !skip_loop_zero && dsp_pi_int && sr[SR_EXT]) begin
                             st_mem[0][st_sp[0]] <= pc; st_sp[0] <= st_sp[0] + 4'd1;
                             st_mem[1][st_sp[1]] <= sr; st_sp[1] <= st_sp[1] + 4'd1;
-                            sr[SR_INT]     <= 1'b0;
                             sr[SR_EXT]     <= 1'b0;
                             dsp_pi_int_ack <= 1'b1;
                             pc             <= 16'h000E;
