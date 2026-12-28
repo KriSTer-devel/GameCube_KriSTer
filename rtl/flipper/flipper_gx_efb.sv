@@ -112,6 +112,23 @@ module efb_rcp_rom (
     end
 endmodule
 
+// GX-C1: 512x32 SDP BRAM Row Slot (1 x RAMB18E2; 2 slots = 1.0 x RAMB36E2 total)
+module efb_copy_rowbuf_slot (
+    input  logic        clk,
+    input  logic        we,
+    input  logic [8:0]  waddr,
+    input  logic [31:0] wdata,
+    input  logic        re,
+    input  logic [8:0]  raddr,
+    output logic [31:0] rdata
+);
+    (* ram_style = "block" *) logic [31:0] mem [0:511];
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+        if (re) rdata <= mem[raddr];
+    end
+endmodule
+
 module flipper_gx_efb
     import gc_types_pkg::*;
 (
@@ -251,6 +268,7 @@ module flipper_gx_efb
     // Wave 3: Exact shift-add y_div3/row_sub (0 DSPs) -> dedicated input register stage -> URAM cascade_height=4
     // -------------------------------------------------------------------------
     logic        uram_en;
+    logic        uram_wr_all4;
     logic        uram_wr_color;
     logic        uram_wr_z;
     logic [9:0]  uram_x;
@@ -323,8 +341,8 @@ module flipper_gx_efb
             end
         end else begin
             for (int bi = 0; bi < 4; bi = bi + 1) begin
-                b_we_lo_r[bi] <= (uram_en && (bank_sel == bi[1:0])) ? we_lo : 9'd0;
-                b_we_hi_r[bi] <= (uram_en && (bank_sel == bi[1:0])) ? we_hi : 9'd0;
+                b_we_lo_r[bi] <= (uram_en && (uram_wr_all4 || (bank_sel == bi[1:0]))) ? we_lo : 9'd0;
+                b_we_hi_r[bi] <= (uram_en && (uram_wr_all4 || (bank_sel == bi[1:0]))) ? we_hi : 9'd0;
             end
         end
     end
@@ -351,25 +369,33 @@ module flipper_gx_efb
         sub_d1   <= uram_sub_r;   sub_d2   <= sub_d1;
     end
 
-    wire [143:0] rd_word144 = {bank_rd_hi[bank_d2], bank_rd_lo[bank_d2]};
-    logic [47:0] rd_pix48;
+    // GX-C1: 4-Bank Simultaneous Unpack (uses existing bank_rd_lo/hi[0:3] — 0 extra URAMs!)
+    logic [47:0] rd4_pix48 [0:3];
+    logic [23:0] rd4_col24 [0:3], rd4_z24 [0:3], rd4_rgb24 [0:3];
+    logic [7:0]  rd4_a8    [0:3];
     always_comb begin
-        case (sub_d2)
-            2'd0:    rd_pix48 = rd_word144[47:0];
-            2'd1:    rd_pix48 = rd_word144[95:48];
-            default: rd_pix48 = rd_word144[143:96];
-        endcase
+        for (int bi = 0; bi < 4; bi++) begin
+            logic [143:0] w144;
+            w144 = {bank_rd_hi[bi], bank_rd_lo[bi]};
+            case (sub_d2)
+                2'd0:    rd4_pix48[bi] = w144[47:0];
+                2'd1:    rd4_pix48[bi] = w144[95:48];
+                default: rd4_pix48[bi] = w144[143:96];
+            endcase
+            rd4_col24[bi] = rd4_pix48[bi][23:0];
+            rd4_z24[bi]   = rd4_pix48[bi][47:24];
+            rd4_rgb24[bi] = is_rgba6 ? {
+                rd4_col24[bi][23:18], rd4_col24[bi][23:22],
+                rd4_col24[bi][17:12], rd4_col24[bi][17:16],
+                rd4_col24[bi][11:6],  rd4_col24[bi][11:10]
+            } : rd4_col24[bi];
+            rd4_a8[bi]    = is_rgba6 ? {rd4_col24[bi][5:0], rd4_col24[bi][5:4]} : 8'hFF;
+        end
     end
-    wire [23:0] rd_color24 = rd_pix48[23:0];
-    wire [23:0] rd_z24     = rd_pix48[47:24];
-
-    // Authentic DOL-001 EFB unpack: RGBA6_Z24 expands 6b->8b; RGB8_Z24 returns 8'hFF alpha!
-    wire [23:0] rd_rgb24 = is_rgba6 ? {
-        rd_color24[23:18], rd_color24[23:22],
-        rd_color24[17:12], rd_color24[17:16],
-        rd_color24[11:6],  rd_color24[11:10]
-    } : rd_color24;
-    wire [7:0]  rd_alpha8 = is_rgba6 ? {rd_color24[5:0], rd_color24[5:4]} : 8'hFF;
+    wire [23:0] rd_color24 = rd4_col24[bank_d2];
+    wire [23:0] rd_z24     = rd4_z24[bank_d2];
+    wire [23:0] rd_rgb24   = rd4_rgb24[bank_d2];
+    wire [7:0]  rd_alpha8  = rd4_a8[bank_d2];
 
     function automatic logic [23:0] pack_efb_col(
         input logic        rgba6,
@@ -434,6 +460,8 @@ module flipper_gx_efb
     logic [7:0]  rd_alpha_r;
     logic [23:0] rd_ycc_r, rd_rgb_r2, rd_color_r2, rd_z_r2;
     logic [7:0]  rd_alpha_r2;
+    // GX-C1: 2-wide YCbCr pipeline (2 pixels/cycle for burst & Y-scaled EFB->XFB copy)
+    logic [23:0] rd_rgb_e_r, rd_rgb_o_r, rd_ycc_e_r, rd_ycc_o_r;
 
     always_ff @(posedge clk) begin
         rd_rgb_r    <= rd_rgb24;
@@ -445,6 +473,10 @@ module flipper_gx_efb
         rd_color_r2 <= rd_color_r;
         rd_z_r2     <= rd_z_r;
         rd_alpha_r2 <= rd_alpha_r;
+        rd_rgb_e_r  <= bank_d2[1] ? rd4_rgb24[2] : rd4_rgb24[0];
+        rd_rgb_o_r  <= bank_d2[1] ? rd4_rgb24[3] : rd4_rgb24[1];
+        rd_ycc_e_r  <= rgb_to_ycbcr(rd_rgb_e_r);
+        rd_ycc_o_r  <= rgb_to_ycbcr(rd_rgb_o_r);
     end
 
     function automatic logic z_compare(input logic [2:0] fn, input logic [23:0] z_new, input logic [23:0] z_old);
@@ -610,6 +642,9 @@ module flipper_gx_efb
         ST_TRI_DRAIN,
         ST_COPY_BURST,
         ST_COPY_BURST_WAIT,
+        ST_COPY_YS_PREP,
+        ST_COPY_YS_LOAD,
+        ST_COPY_YS_EMIT,
         ST_COPY_FLUSH,
         ST_COPY_RD0,
         ST_COPY_RD1,
@@ -761,6 +796,29 @@ module flipper_gx_efb
     logic [1:0]  copy_wcnt;
     logic [2:0]  t_word;
     logic        c_flush_to_clear;
+    // GX-C1: 2-Row YUYV Linebuffer & Pipelined DSP48E2 Y-Scale Copy State
+    logic        ys_slot_valid [0:1];
+    logic [9:0]  ys_slot_row   [0:1];
+    logic [9:0]  ys_ld_row, ys_ld_x, ys_cleared_next, ys_clr_start_y;
+    logic [8:0]  ys_ld_cap_x, ys_em_rd_x;
+    logic        ys_em_s1_v, ys_em_s2_v;
+    logic [2:0]  ys_em_word;
+    logic        rb0_we, rb1_we;
+    logic [8:0]  rb_waddr;
+    logic [31:0] rb_wdata, rb0_rdata, rb1_rdata;
+    (* use_dsp = "yes" *) logic signed [18:0] ys_lp0_r, ys_lp1_r, ys_lp2_r, ys_lp3_r;
+
+    wire ys_em_stall = (st == ST_COPY_YS_EMIT) && ys_em_s2_v && (ys_em_word == 3'd7) && dma_req && !dma_ready;
+    wire rb_re       = (st == ST_COPY_YS_EMIT) && !ys_em_stall;
+
+    efb_copy_rowbuf_slot u_copy_rb0 (
+        .clk(clk), .we(rb0_we), .waddr(rb_waddr), .wdata(rb_wdata),
+        .re(rb_re), .raddr(ys_em_rd_x), .rdata(rb0_rdata)
+    );
+    efb_copy_rowbuf_slot u_copy_rb1 (
+        .clk(clk), .we(rb1_we), .waddr(rb_waddr), .wdata(rb_wdata),
+        .re(rb_re), .raddr(ys_em_rd_x), .rdata(rb1_rdata)
+    );
     logic        cpu_is_z_lat;
 
     // -------------------------------------------------------------------------
@@ -849,8 +907,17 @@ module flipper_gx_efb
     wire [9:0]  raw_oh_c       = bp_copy_half ? (eff_h_c >> 1) : eff_h_c;
     wire [8:0]  ys_v_c         = (bp_copy_ys_en && bp_copy_yscale != 9'd0) ? bp_copy_yscale : 9'd256;
     wire        xfb_burst_ok_c = (ys_v_c == 9'd256) && (copy_dst_addr[4:0] == 5'd0) &&
+                                 (copy_src_x[1:0] == 2'd0) &&
                                  (eff_w_c >= 10'd16) &&
                                  !(copy_clear && is_rgba6 && (bp_color_update ^ bp_alpha_update));
+    wire        ys_burst_ok_c  = (ys_v_c != 9'd256) && (copy_dst_addr[4:0] == 5'd0) &&
+                                 ((copy_stride == 16'd0) || (copy_stride[4:0] == 5'd0)) &&
+                                 (copy_src_x[1:0] == 2'd0) &&
+                                 (eff_w_c >= 10'd16) && (eff_w_c[3:0] == 4'd0) &&
+                                 !(copy_clear && is_rgba6 && (bp_color_update ^ bp_alpha_update));
+    wire        clear4_ok_c    = !(is_rgba6 && (bp_color_update ^ bp_alpha_update)) &&
+                                 ((c_x0[1:0] + c_cx[1:0]) == 2'd0) &&
+                                 ({1'b0, c_cx} + 11'd4 <= {1'b0, c_w});
     wire [9:0]  cx_p_c         = cpu_efb_addr[11:2];
     wire [9:0]  cy_p_c         = cpu_efb_addr[21:12];
     wire        is_z_p_c       = cpu_efb_addr[22];
@@ -875,7 +942,7 @@ module flipper_gx_efb
             st                 <= ST_IDLE;
             be_st              <= BE_IDLE;
             row_hit            <= 1'b0;
-            uram_en            <= 1'b0; uram_wr_color <= 1'b0; uram_wr_z <= 1'b0;
+            uram_en            <= 1'b0; uram_wr_all4 <= 1'b0; uram_wr_color <= 1'b0; uram_wr_z <= 1'b0;
             uram_x             <= 10'd0; uram_y <= 10'd0;
             tev_pix_valid      <= 1'b0;
             dma_req            <= 1'b0; dma_we <= 1'b0; dma_burst <= 1'b0;
@@ -899,17 +966,28 @@ module flipper_gx_efb
             copy_wcnt          <= 2'd0;
             t_word             <= 3'd0;
             c_flush_to_clear   <= 1'b0;
+            ys_slot_valid[0]   <= 1'b0;
+            ys_slot_valid[1]   <= 1'b0;
+            ys_em_s1_v         <= 1'b0;
+            ys_em_s2_v         <= 1'b0;
+            ys_em_word         <= 3'd0;
+            rb0_we             <= 1'b0;
+            rb1_we             <= 1'b0;
             cpu_is_z_lat       <= 1'b0;
         end else begin
             uram_en       <= 1'b0;
+            uram_wr_all4  <= 1'b0;
             uram_wr_color <= 1'b0;
+            rb0_we        <= 1'b0;
+            rb1_we        <= 1'b0;
             uram_wr_z     <= 1'b0;
             tev_pix_valid <= 1'b0;
             cpu_efb_ready <= 1'b0;
 
             // Retire completed pipelined DMA bursts asynchronously while next chunk reads URAM
             if (dma_req && dma_ready &&
-                (st == ST_COPY_BURST || st == ST_COPY_FLUSH || st == ST_TCOPY_TILE || st == ST_COPY_RD0)) begin
+                (st == ST_COPY_BURST || st == ST_COPY_YS_PREP || st == ST_COPY_YS_LOAD ||
+                 st == ST_COPY_YS_EMIT || st == ST_COPY_FLUSH || st == ST_TCOPY_TILE || st == ST_COPY_RD0)) begin
                 dma_req   <= 1'b0;
                 dma_burst <= 1'b0;
             end
@@ -931,7 +1009,12 @@ module flipper_gx_efb
                         copy_wcnt        <= 2'd0;
                         t_word           <= 3'd0;
                         c_flush_to_clear <= 1'b0;
-                        if (copy_to_xfb)                 st <= xfb_burst_ok_c ? ST_COPY_BURST : ST_COPY_RD0;
+                        ys_slot_valid[0] <= 1'b0;
+                        ys_slot_valid[1] <= 1'b0;
+                        ys_em_s1_v       <= 1'b0;
+                        ys_em_s2_v       <= 1'b0;
+                        ys_em_word       <= 3'd0;
+                        if (copy_to_xfb)                 st <= xfb_burst_ok_c ? ST_COPY_BURST : (ys_burst_ok_c ? ST_COPY_YS_PREP : ST_COPY_RD0);
                         else if (copy_dst_addr != 25'd0) st <= ST_TCOPY_TILE;
                         else if (copy_clear)             st <= ST_CLEAR_ONLY;
                         else                             st <= ST_IDLE;
@@ -1114,13 +1197,15 @@ module flipper_gx_efb
                         st <= ST_IDLE;
                 end
 
+                // GX-C1: 2 pixels/cycle 1:1 Burst EFB->XFB + 4-bank READ_FIRST inline clear
                 ST_COPY_BURST: begin
-                    b_rd_sr <= {b_rd_sr[4:0], (b_iss < 6'd16)};
-                    if (b_iss < 6'd16) begin
+                    b_rd_sr <= {b_rd_sr[4:0], (b_iss < 6'd8)};
+                    if (b_iss < 6'd8) begin
                         uram_en <= 1'b1;
-                        uram_x  <= c_x0 + c_cx + {4'd0, b_iss};
+                        uram_x  <= c_x0 + c_cx + {3'd0, b_iss[2:0], 1'b0};
                         uram_y  <= c_y0 + c_yacc[17:8];
-                        if (c_clear) begin
+                        if (c_clear && b_iss[0]) begin
+                            uram_wr_all4  <= 1'b1;
                             uram_wr_color <= is_rgba6 ? (bp_color_update || bp_alpha_update) : bp_color_update;
                             uram_wr_z     <= bp_z_update;
                         end
@@ -1128,9 +1213,7 @@ module flipper_gx_efb
                     end
 
                     if (b_rd_sr[5]) begin
-                        if (!b_cap[0]) begin
-                            b_cap <= b_cap + 4'd1;
-                        end else if (b_cap == 4'd15) begin
+                        if (b_cap == 4'd7) begin
                             if (!dma_req || dma_ready) begin
                                 dma_req   <= 1'b1;
                                 dma_we    <= 1'b1;
@@ -1188,6 +1271,77 @@ module flipper_gx_efb
                             nxt_addr = c_cur_addr + 25'd32;
                             st       <= (nxt_addr[4:0] == 5'd0 && ({1'b0, nxt_cx} + 11'd16 <= {1'b0, c_w}))
                                         ? ST_COPY_BURST : ST_COPY_RD0;
+                        end
+                    end
+                end
+
+                // GX-C1: 2-Row YUYV Linebuffer Burst Y-Scaled EFB->XFB Copy
+                ST_COPY_YS_PREP: begin
+                    logic [9:0] top_y, bot_y;
+                    logic       need_bot;
+                    top_y    = c_yacc[17:8];
+                    bot_y    = top_y + 10'd1;
+                    need_bot = (c_yacc[7:0] != 8'd0) && ({1'b0, top_y} + 11'd1 < {1'b0, c_h});
+                    if (!(ys_slot_valid[top_y[0]] && (ys_slot_row[top_y[0]] == top_y))) begin
+                        b_rd_sr <= 6'd0;
+                        st      <= ST_COPY_YS_LOAD;
+                    end else if (need_bot && !(ys_slot_valid[bot_y[0]] && (ys_slot_row[bot_y[0]] == bot_y))) begin
+                        b_rd_sr <= 6'd0;
+                        st      <= ST_COPY_YS_LOAD;
+                    end else begin
+                        ys_em_s1_v <= 1'b0;
+                        ys_em_s2_v <= 1'b0;
+                        ys_em_word <= 3'd0;
+                        st         <= ST_COPY_YS_EMIT;
+                    end
+                end
+
+                ST_COPY_YS_LOAD: begin
+                    b_rd_sr <= {b_rd_sr[4:0], (ys_ld_x < c_w)};
+                    if (ys_ld_x < c_w) begin
+                        uram_en <= 1'b1;
+                        uram_x  <= c_x0 + ys_ld_x;
+                        uram_y  <= c_y0 + ys_ld_row;
+                        if (c_clear && (c_ys_step <= 9'd256) && ys_ld_x[1]) begin
+                            uram_wr_all4  <= 1'b1;
+                            uram_wr_color <= is_rgba6 ? (bp_color_update || bp_alpha_update) : bp_color_update;
+                            uram_wr_z     <= bp_z_update;
+                        end
+                    end
+                    if (b_rd_sr[5]) begin
+                        rb0_we <= !ys_ld_row[0];
+                        rb1_we <=  ys_ld_row[0];
+                        if ({1'b0, ys_ld_cap_x, 1'b0} + 11'd2 >= {1'b0, c_w}) begin
+                            ys_slot_valid[ys_ld_row[0]] <= 1'b1;
+                            b_rd_sr                     <= 6'd0;
+                            st                          <= ST_COPY_YS_PREP;
+                        end
+                    end
+                end
+
+                ST_COPY_YS_EMIT: begin
+                    if (!ys_em_stall) begin
+                        ys_em_s1_v <= ({1'b0, ys_em_rd_x, 1'b0} < {1'b0, c_w});
+                        ys_em_s2_v <= ys_em_s1_v;
+                        if (ys_em_s2_v) begin
+                            if (ys_em_word == 3'd7) begin
+                                dma_req    <= 1'b1;
+                                dma_we     <= 1'b1;
+                                dma_burst  <= 1'b1;
+                                ys_em_word <= 3'd0;
+                                if ({1'b0, c_cx} + 11'd16 >= {1'b0, c_w}) begin
+                                    ys_em_s1_v <= 1'b0;
+                                    ys_em_s2_v <= 1'b0;
+                                    if ({1'b0, c_yacc} + {10'd0, c_ys_step} > {1'b0, c_yacc_max}) begin
+                                        c_flush_to_clear <= c_clear && ((c_ys_step > 9'd256) || (ys_cleared_next < c_h));
+                                        st               <= ST_COPY_FLUSH;
+                                    end else begin
+                                        st <= ST_COPY_YS_PREP;
+                                    end
+                                end
+                            end else begin
+                                ys_em_word <= ys_em_word + 3'd1;
+                            end
                         end
                     end
                 end
@@ -1381,6 +1535,7 @@ module flipper_gx_efb
                     end
                 end
 
+                // GX-C1: 4-Wide Bank-Parallel EFB Clear (4.0x faster for aligned widths!)
                 ST_CLEAR_ONLY: begin
                     uram_en <= 1'b1;
                     uram_x  <= c_x0 + c_cx;
@@ -1388,9 +1543,10 @@ module flipper_gx_efb
                     if (is_rgba6 && (bp_color_update ^ bp_alpha_update)) begin
                         st <= ST_CLEAR_W1;
                     end else begin
+                        uram_wr_all4  <= clear4_ok_c;
                         uram_wr_color <= is_rgba6 ? (bp_color_update || bp_alpha_update) : bp_color_update;
                         uram_wr_z     <= bp_z_update;
-                        if (({1'b0, c_cx} + 11'd1 >= {1'b0, c_w}) &&
+                        if (({1'b0, c_cx} + (clear4_ok_c ? 11'd4 : 11'd1) >= {1'b0, c_w}) &&
                             ({1'b0, c_cy} + 11'd1 >= {1'b0, c_h}))
                             st <= ST_IDLE;
                     end
@@ -1470,9 +1626,11 @@ module flipper_gx_efb
                     c_tex_fmt  <= bp_copy_fmt;
                     c_out_w    <= (raw_ow_c == 10'd0) ? 10'd1 : raw_ow_c;
                     c_out_h    <= (raw_oh_c == 10'd0) ? 10'd1 : raw_oh_c;
-                    c_tx       <= 10'd0;
-                    c_ty       <= 10'd0;
-                    c_pack_w   <= 32'd0;
+                    c_tx            <= 10'd0;
+                    c_ty            <= 10'd0;
+                    c_pack_w        <= 32'd0;
+                    ys_cleared_next <= 10'd0;
+                    ys_clr_start_y  <= 10'd0;
                 end else if (cpu_efb_req) begin
                     if (cx_p_c < 10'd640 && cy_p_c < 10'd528) begin
                         if (cpu_efb_we) begin
@@ -1903,9 +2061,9 @@ module flipper_gx_efb
                 end
             end
 
-            // Fast Pipelined 32B Burst EFB -> XFB YUY2 (uses shared registered rd_ycc_r -> only 3 LUTs + 1 CARRY8!)
+            // GX-C1: 2 pixels/cycle 32B Burst EFB -> XFB YUY2 (uses 2-wide rd_ycc_e_r/rd_ycc_o_r!)
             ST_COPY_BURST: begin
-                if (b_iss < 6'd16 && c_clear) begin
+                if (b_iss < 6'd8 && c_clear) begin
                     uram_wcolor <= is_rgba6 ?
                         {c_clr_rgb[23:18], c_clr_rgb[15:10], c_clr_rgb[7:2], c_clr_a[7:2]} :
                         c_clr_rgb;
@@ -1913,40 +2071,36 @@ module flipper_gx_efb
                 end
 
                 if (b_rd_sr[5]) begin
-                    if (!b_cap[0]) begin
-                        yuv0 <= rd_ycc_r;
-                    end else begin
-                        logic [9:0]  cb3_t, cr3_t;
-                        logic [31:0] yuyv_w;
-                        cb3_t = {2'd0, (c_cx == 10'd0 && b_cap == 4'd1) ? yuv0[15:8] : prev_cb} +
-                                {1'b0, yuv0[15:8], 1'b0} + {2'd0, rd_ycc_r[15:8]};
-                        cr3_t = {2'd0, (c_cx == 10'd0 && b_cap == 4'd1) ? yuv0[7:0]  : prev_cr} +
-                                {1'b0, yuv0[7:0],  1'b0} + {2'd0, rd_ycc_r[7:0]};
-                        yuyv_w = {yuv0[23:16], cb3_t[9:2], rd_ycc_r[23:16], cr3_t[9:2]};
-                        prev_cb <= rd_ycc_r[15:8];
-                        prev_cr <= rd_ycc_r[7:0];
-                        c_burst_words[b_cap[3:1]] <= yuyv_w;
+                    logic [9:0]  cb3_t, cr3_t;
+                    logic [31:0] yuyv_w;
+                    cb3_t = {2'd0, (c_cx == 10'd0 && b_cap == 4'd0) ? rd_ycc_e_r[15:8] : prev_cb} +
+                            {1'b0, rd_ycc_e_r[15:8], 1'b0} + {2'd0, rd_ycc_o_r[15:8]};
+                    cr3_t = {2'd0, (c_cx == 10'd0 && b_cap == 4'd0) ? rd_ycc_e_r[7:0]  : prev_cr} +
+                            {1'b0, rd_ycc_e_r[7:0],  1'b0} + {2'd0, rd_ycc_o_r[7:0]};
+                    yuyv_w = {rd_ycc_e_r[23:16], cb3_t[9:2], rd_ycc_o_r[23:16], cr3_t[9:2]};
+                    prev_cb <= rd_ycc_o_r[15:8];
+                    prev_cr <= rd_ycc_o_r[7:0];
+                    c_burst_words[b_cap[2:0]] <= yuyv_w;
 
-                        if ((b_cap == 4'd15) && (!dma_req || dma_ready)) begin
-                            dma_addr     <= c_cur_addr;
-                            dma_wdata    <= c_burst_words[0];
-                            dma_wdata256 <= {
-                                c_burst_words[0], c_burst_words[1], c_burst_words[2], c_burst_words[3],
-                                c_burst_words[4], c_burst_words[5], c_burst_words[6], yuyv_w
-                            };
-                            if ({1'b0, c_cx} + 11'd16 >= {1'b0, c_w}) begin
-                                if ({1'b0, c_yacc} + {10'd0, c_ys_step} <= {1'b0, c_yacc_max}) begin
-                                    logic [24:0] nxt_row;
-                                    nxt_row     = c_row_addr + {9'd0, c_stride};
-                                    c_yacc     <= c_yacc + {9'd0, c_ys_step};
-                                    c_cx       <= 10'd0;
-                                    c_row_addr <= nxt_row;
-                                    c_cur_addr <= nxt_row;
-                                end
-                            end else begin
-                                c_cx       <= c_cx + 10'd16;
-                                c_cur_addr <= c_cur_addr + 25'd32;
+                    if ((b_cap == 4'd7) && (!dma_req || dma_ready)) begin
+                        dma_addr     <= c_cur_addr;
+                        dma_wdata    <= c_burst_words[0];
+                        dma_wdata256 <= {
+                            c_burst_words[0], c_burst_words[1], c_burst_words[2], c_burst_words[3],
+                            c_burst_words[4], c_burst_words[5], c_burst_words[6], yuyv_w
+                        };
+                        if ({1'b0, c_cx} + 11'd16 >= {1'b0, c_w}) begin
+                            if ({1'b0, c_yacc} + {10'd0, c_ys_step} <= {1'b0, c_yacc_max}) begin
+                                logic [24:0] nxt_row;
+                                nxt_row     = c_row_addr + {9'd0, c_stride};
+                                c_yacc     <= c_yacc + {9'd0, c_ys_step};
+                                c_cx       <= 10'd0;
+                                c_row_addr <= nxt_row;
+                                c_cur_addr <= nxt_row;
                             end
+                        end else begin
+                            c_cx       <= c_cx + 10'd16;
+                            c_cur_addr <= c_cur_addr + 25'd32;
                         end
                     end
                 end
@@ -1976,10 +2130,122 @@ module flipper_gx_efb
                 end
             end
 
+            // GX-C1: 2-Row YUYV Linebuffer Burst Y-Scaled EFB->XFB Datapath
+            ST_COPY_YS_PREP: begin
+                logic [9:0] top_y, bot_y;
+                logic       need_bot;
+                top_y    = c_yacc[17:8];
+                bot_y    = top_y + 10'd1;
+                need_bot = (c_yacc[7:0] != 8'd0) && ({1'b0, top_y} + 11'd1 < {1'b0, c_h});
+                if (!(ys_slot_valid[top_y[0]] && (ys_slot_row[top_y[0]] == top_y))) begin
+                    ys_ld_row   <= top_y;
+                    ys_ld_x     <= 10'd0;
+                    ys_ld_cap_x <= 9'd0;
+                end else if (need_bot && !(ys_slot_valid[bot_y[0]] && (ys_slot_row[bot_y[0]] == bot_y))) begin
+                    ys_ld_row   <= bot_y;
+                    ys_ld_x     <= 10'd0;
+                    ys_ld_cap_x <= 9'd0;
+                end else begin
+                    ys_em_rd_x <= 9'd0;
+                    c_cx       <= 10'd0;
+                end
+            end
+
+            ST_COPY_YS_LOAD: begin
+                if (ys_ld_x < c_w) begin
+                    if (c_clear && (c_ys_step <= 9'd256)) begin
+                        uram_wcolor <= is_rgba6 ?
+                            {c_clr_rgb[23:18], c_clr_rgb[15:10], c_clr_rgb[7:2], c_clr_a[7:2]} :
+                            c_clr_rgb;
+                        uram_wz     <= c_clr_z;
+                    end
+                    ys_ld_x <= ys_ld_x + 10'd2;
+                end
+                if (b_rd_sr[5]) begin
+                    logic [9:0]  cb3_t, cr3_t;
+                    logic [31:0] yuyv_w;
+                    cb3_t = {2'd0, (ys_ld_cap_x == 9'd0) ? rd_ycc_e_r[15:8] : prev_cb} +
+                            {1'b0, rd_ycc_e_r[15:8], 1'b0} + {2'd0, rd_ycc_o_r[15:8]};
+                    cr3_t = {2'd0, (ys_ld_cap_x == 9'd0) ? rd_ycc_e_r[7:0]  : prev_cr} +
+                            {1'b0, rd_ycc_e_r[7:0],  1'b0} + {2'd0, rd_ycc_o_r[7:0]};
+                    yuyv_w   = {rd_ycc_e_r[23:16], cb3_t[9:2], rd_ycc_o_r[23:16], cr3_t[9:2]};
+                    prev_cb  <= rd_ycc_o_r[15:8];
+                    prev_cr  <= rd_ycc_o_r[7:0];
+                    rb_waddr <= ys_ld_cap_x;
+                    rb_wdata <= yuyv_w;
+                    ys_ld_cap_x <= ys_ld_cap_x + 9'd1;
+                    if ({1'b0, ys_ld_cap_x, 1'b0} + 11'd2 >= {1'b0, c_w}) begin
+                        ys_slot_row[ys_ld_row[0]] <= ys_ld_row;
+                        if (c_clear && (c_ys_step <= 9'd256) && (ys_ld_row >= ys_cleared_next))
+                            ys_cleared_next <= ys_ld_row + 10'd1;
+                    end
+                end
+            end
+
+            ST_COPY_YS_EMIT: begin
+                if (!ys_em_stall) begin
+                    if ({1'b0, ys_em_rd_x, 1'b0} < {1'b0, c_w})
+                        ys_em_rd_x <= ys_em_rd_x + 9'd1;
+
+                    if (ys_em_s1_v) begin
+                        logic [31:0] tw, bw;
+                        logic        do_lerp;
+                        tw      = c_yacc[8] ? rb1_rdata : rb0_rdata;
+                        bw      = c_yacc[8] ? rb0_rdata : rb1_rdata;
+                        do_lerp = (c_yacc[7:0] != 8'd0) && ({1'b0, c_yacc[17:8]} + 11'd1 < {1'b0, c_h});
+                        if (do_lerp) begin
+                            ys_lp0_r <= $signed({3'b000, tw[31:24], 8'h80}) +
+                                        ($signed({2'b00, bw[31:24]}) - $signed({2'b00, tw[31:24]})) * $signed({2'b00, c_yacc[7:0]});
+                            ys_lp1_r <= $signed({3'b000, tw[23:16], 8'h80}) +
+                                        ($signed({2'b00, bw[23:16]}) - $signed({2'b00, tw[23:16]})) * $signed({2'b00, c_yacc[7:0]});
+                            ys_lp2_r <= $signed({3'b000, tw[15:8],  8'h80}) +
+                                        ($signed({2'b00, bw[15:8]})  - $signed({2'b00, tw[15:8]}))  * $signed({2'b00, c_yacc[7:0]});
+                            ys_lp3_r <= $signed({3'b000, tw[7:0],   8'h80}) +
+                                        ($signed({2'b00, bw[7:0]})   - $signed({2'b00, tw[7:0]}))   * $signed({2'b00, c_yacc[7:0]});
+                        end else begin
+                            ys_lp0_r <= {3'b000, tw[31:24], 8'h00};
+                            ys_lp1_r <= {3'b000, tw[23:16], 8'h00};
+                            ys_lp2_r <= {3'b000, tw[15:8],  8'h00};
+                            ys_lp3_r <= {3'b000, tw[7:0],   8'h00};
+                        end
+                    end
+
+                    if (ys_em_s2_v) begin
+                        logic [31:0] yuyv_out;
+                        yuyv_out = {ys_lp0_r[15:8], ys_lp1_r[15:8], ys_lp2_r[15:8], ys_lp3_r[15:8]};
+                        if (ys_em_word == 3'd7) begin
+                            dma_addr     <= c_cur_addr;
+                            dma_wdata    <= c_burst_words[0];
+                            dma_wdata256 <= {
+                                c_burst_words[0], c_burst_words[1], c_burst_words[2], c_burst_words[3],
+                                c_burst_words[4], c_burst_words[5], c_burst_words[6], yuyv_out
+                            };
+                            if ({1'b0, c_cx} + 11'd16 >= {1'b0, c_w}) begin
+                                if ({1'b0, c_yacc} + {10'd0, c_ys_step} <= {1'b0, c_yacc_max}) begin
+                                    logic [24:0] nxt_row;
+                                    nxt_row     = c_row_addr + {9'd0, c_stride};
+                                    c_yacc     <= c_yacc + {9'd0, c_ys_step};
+                                    c_cx       <= 10'd0;
+                                    c_row_addr <= nxt_row;
+                                    c_cur_addr <= nxt_row;
+                                end else if (c_clear && ((c_ys_step > 9'd256) || (ys_cleared_next < c_h))) begin
+                                    ys_clr_start_y <= (c_ys_step > 9'd256) ? 10'd0 : ys_cleared_next;
+                                end
+                            end else begin
+                                c_cx       <= c_cx + 10'd16;
+                                c_cur_addr <= c_cur_addr + 25'd32;
+                            end
+                        end else begin
+                            c_burst_words[ys_em_word] <= yuyv_out;
+                        end
+                    end
+                end
+            end
+
             ST_COPY_FLUSH: begin
                 if ((!dma_req || dma_ready) && c_flush_to_clear) begin
                     c_cx <= 10'd0;
-                    c_cy <= 10'd0;
+                    c_cy <= ys_clr_start_y;
                 end
             end
 
@@ -2173,16 +2439,18 @@ module flipper_gx_efb
 
             ST_CLEAR_ONLY: begin
                 if (!(is_rgba6 && (bp_color_update ^ bp_alpha_update))) begin
+                    logic [10:0] clr_step;
+                    clr_step = clear4_ok_c ? 11'd4 : 11'd1;
                     uram_wcolor <= is_rgba6 ?
                         {c_clr_rgb[23:18], c_clr_rgb[15:10], c_clr_rgb[7:2], c_clr_a[7:2]} :
                         c_clr_rgb;
                     uram_wz     <= c_clr_z;
-                    if ({1'b0, c_cx} + 11'd1 >= {1'b0, c_w}) begin
+                    if ({1'b0, c_cx} + clr_step >= {1'b0, c_w}) begin
                         if ({1'b0, c_cy} + 11'd1 < {1'b0, c_h}) begin
                             c_cy <= c_cy + 10'd1; c_cx <= 10'd0;
                         end
                     end else begin
-                        c_cx <= c_cx + 10'd1;
+                        c_cx <= c_cx + clr_step[9:0];
                     end
                 end
             end
