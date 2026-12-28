@@ -32,6 +32,109 @@ module gc_dsp_bram_4kx16 (
     end
 endmodule
 
+module gc_dsp_irom_4kx16 (
+    input  logic        clk,
+    input  logic        we,
+    input  logic [11:0] addr,
+    input  logic [15:0] wdata,
+    output logic [15:0] rdata
+);
+    (* ram_style = "block" *) logic [15:0] mem [0:4095];
+    initial begin
+        for (int ii = 0; ii < 4096; ii = ii + 1) mem[ii] = 16'h0000;
+        // Clean-Room Built-In IROM Fallback (0x8071FEED + 0x80F3 ucode loader)
+        mem[12'h000] = 16'h0092; // LRI $cr, 0x00FF
+        mem[12'h001] = 16'h00FF;
+        mem[12'h002] = 16'h1205; // SBCLR #5 (mask ext IRQ)
+        mem[12'h003] = 16'h8100; // CLR $ac0
+        mem[12'h004] = 16'h16FC; // SI @0xFFFC, 0x8071
+        mem[12'h005] = 16'h8071;
+        mem[12'h006] = 16'h16FD; // SI @0xFFFD, 0xFEED
+        mem[12'h007] = 16'hFEED;
+        mem[12'h008] = 16'h02BF; // CALL 0x8078 (wait CPU mail)
+        mem[12'h009] = 16'h8078;
+        mem[12'h00A] = 16'h00DF; // LR $ac1.m, @0xFFFF
+        mem[12'h00B] = 16'hFFFF;
+        mem[12'h00C] = 16'h0380; // CMPI $ac1.m, 0xA001
+        mem[12'h00D] = 16'hA001;
+        mem[12'h00E] = 16'h0294; // JNZ 0x8018
+        mem[12'h00F] = 16'h8018;
+        mem[12'h010] = 16'h02BF; // CALL 0x8078
+        mem[12'h011] = 16'h8078;
+        mem[12'h012] = 16'h00C4; // LR $ix0, @0xFFFE
+        mem[12'h013] = 16'hFFFE;
+        mem[12'h014] = 16'h00C5; // LR $ix1, @0xFFFF
+        mem[12'h015] = 16'hFFFF;
+        mem[12'h016] = 16'h029F; // JMP 0x8008
+        mem[12'h017] = 16'h8008;
+        mem[12'h018] = 16'h0380; // CMPI $ac1.m, 0xC002
+        mem[12'h019] = 16'hC002;
+        mem[12'h01A] = 16'h0294; // JNZ 0x8022
+        mem[12'h01B] = 16'h8022;
+        mem[12'h01C] = 16'h02BF; // CALL 0x8078
+        mem[12'h01D] = 16'h8078;
+        mem[12'h01E] = 16'h00C6; // LR $ix2, @0xFFFF
+        mem[12'h01F] = 16'hFFFF;
+        mem[12'h020] = 16'h029F; // JMP 0x8008
+        mem[12'h021] = 16'h8008;
+        mem[12'h022] = 16'h0380; // CMPI $ac1.m, 0xA002
+        mem[12'h023] = 16'hA002;
+        mem[12'h024] = 16'h0294; // JNZ 0x802C
+        mem[12'h025] = 16'h802C;
+        mem[12'h026] = 16'h02BF; // CALL 0x8078
+        mem[12'h027] = 16'h8078;
+        mem[12'h028] = 16'h00C7; // LR $ix3, @0xFFFF
+        mem[12'h029] = 16'hFFFF;
+        mem[12'h02A] = 16'h029F; // JMP 0x8008
+        mem[12'h02B] = 16'h8008;
+        mem[12'h02C] = 16'h0380; // CMPI $ac1.m, 0xB002
+        mem[12'h02D] = 16'hB002;
+        mem[12'h02E] = 16'h0294; // JNZ 0x8036
+        mem[12'h02F] = 16'h8036;
+        mem[12'h030] = 16'h02BF; // CALL 0x8078
+        mem[12'h031] = 16'h8078;
+        mem[12'h032] = 16'h00D8; // LR $ax0.l, @0xFFFF
+        mem[12'h033] = 16'hFFFF;
+        mem[12'h034] = 16'h029F; // JMP 0x8008
+        mem[12'h035] = 16'h8008;
+        mem[12'h036] = 16'h0380; // CMPI $ac1.m, 0xD001
+        mem[12'h037] = 16'hD001;
+        mem[12'h038] = 16'h0294; // JNZ 0x8008
+        mem[12'h039] = 16'h8008;
+        mem[12'h03A] = 16'h02BF; // CALL 0x8078
+        mem[12'h03B] = 16'h8078;
+        mem[12'h03C] = 16'h00C0; // LR $ar0, @0xFFFF (entry PC)
+        mem[12'h03D] = 16'hFFFF;
+        mem[12'h03E] = 16'h16C9; // SI @0xFFC9, 0x0002 (MEM1->IRAM)
+        mem[12'h03F] = 16'h0002;
+        mem[12'h040] = 16'h00E4; // SR @0xFFCE, $ix0
+        mem[12'h041] = 16'hFFCE;
+        mem[12'h042] = 16'h00E5; // SR @0xFFCF, $ix1
+        mem[12'h043] = 16'hFFCF;
+        mem[12'h044] = 16'h00E6; // SR @0xFFCD, $ix2
+        mem[12'h045] = 16'hFFCD;
+        mem[12'h046] = 16'h00E7; // SR @0xFFCB, $ix3
+        mem[12'h047] = 16'hFFCB;
+        mem[12'h048] = 16'h26C9; // LRS $ac0.m, @0xFFC9
+        mem[12'h049] = 16'h02A0; // ANDF $ac0.m, 0x0004 (LZ=1 when busy==0)
+        mem[12'h04A] = 16'h0004;
+        mem[12'h04B] = 16'h029C; // JLNZ 0x8048
+        mem[12'h04C] = 16'h8048;
+        mem[12'h04D] = 16'h170F; // JMPR $ar0
+        // 0x8078: wait_cpu_mail (until CMBH[15] == 1)
+        mem[12'h078] = 16'h26FE; // LRS $ac0.m, @0xFFFE
+        mem[12'h079] = 16'h02A0; // ANDF $ac0.m, 0x8000 (LZ=1 when bit15==0)
+        mem[12'h07A] = 16'h8000;
+        mem[12'h07B] = 16'h029D; // JLZ 0x8078 (loop while bit15==0)
+        mem[12'h07C] = 16'h8078;
+        mem[12'h07D] = 16'h02DF; // RET
+    end
+    always_ff @(posedge clk) begin
+        if (we) mem[addr] <= wdata;
+        rdata <= mem[addr];
+    end
+endmodule
+
 module gc_dsp_bram_2kx16 (
     input  logic        clk,
     input  logic        we,
@@ -102,18 +205,9 @@ module flipper_dsp_core (
     logic [15:0] iram_rdata, irom_rdata, dram_rdata, drom_rdata;
 
     gc_dsp_bram_4kx16 u_iram (.clk(clk), .we(iram_we), .addr(iram_addr), .wdata(iram_wdata), .rdata(iram_rdata));
-    gc_dsp_bram_4kx16 u_irom (.clk(clk), .we(irom_we), .addr(irom_addr), .wdata(irom_wdata), .rdata(irom_rdata));
+    gc_dsp_irom_4kx16 u_irom (.clk(clk), .we(irom_we), .addr(irom_addr), .wdata(irom_wdata), .rdata(irom_rdata));
     gc_dsp_bram_4kx16 u_dram (.clk(clk), .we(dram_we), .addr(dram_addr), .wdata(dram_wdata), .rdata(dram_rdata));
     gc_dsp_bram_2kx16 u_drom (.clk(clk), .we(drom_we), .addr(drom_addr), .wdata(drom_wdata), .rdata(drom_rdata));
-
-    // Sticky custom-IROM flag (survives rst_n so host preload while gc_run_en=0 persists!)
-    /* verilator lint_off PROCASSINIT */
-    logic irom_custom_loaded = 1'b0;
-    /* verilator lint_on PROCASSINIT */
-    always_ff @(posedge clk) begin
-        if (rom_load_we && !rom_load_is_drom)
-            irom_custom_loaded <= 1'b1;
-    end
 
     // =========================================================================
     // 2. Architectural Register File
@@ -181,99 +275,7 @@ module flipper_dsp_core (
     logic [2:0]  dma_phase;
     logic [15:0] dma_hi_word;
 
-    // =========================================================================
-    // 4. Clean-Room Built-In IROM Fallback (0x8071FEED + 0x80F3 ucode loader)
-    // =========================================================================
-    function automatic logic [15:0] builtin_irom(input logic [11:0] a);
-        case (a)
-            12'h000: return 16'h0092; // LRI $cr, 0x00FF
-            12'h001: return 16'h00FF;
-            12'h002: return 16'h1205; // SBCLR #5 (mask ext IRQ)
-            12'h003: return 16'h8100; // CLR $ac0
-            12'h004: return 16'h16FC; // SI @0xFFFC, 0x8071
-            12'h005: return 16'h8071;
-            12'h006: return 16'h16FD; // SI @0xFFFD, 0xFEED
-            12'h007: return 16'hFEED;
-            12'h008: return 16'h02BF; // CALL 0x8078 (wait CPU mail)
-            12'h009: return 16'h8078;
-            12'h00A: return 16'h00DF; // LR $ac1.m, @0xFFFF
-            12'h00B: return 16'hFFFF;
-            12'h00C: return 16'h0380; // CMPI $ac1.m, 0xA001
-            12'h00D: return 16'hA001;
-            12'h00E: return 16'h0294; // JNZ 0x8018
-            12'h00F: return 16'h8018;
-            12'h010: return 16'h02BF; // CALL 0x8078
-            12'h011: return 16'h8078;
-            12'h012: return 16'h00C4; // LR $ix0, @0xFFFE
-            12'h013: return 16'hFFFE;
-            12'h014: return 16'h00C5; // LR $ix1, @0xFFFF
-            12'h015: return 16'hFFFF;
-            12'h016: return 16'h029F; // JMP 0x8008
-            12'h017: return 16'h8008;
-            12'h018: return 16'h0380; // CMPI $ac1.m, 0xC002
-            12'h019: return 16'hC002;
-            12'h01A: return 16'h0294; // JNZ 0x8022
-            12'h01B: return 16'h8022;
-            12'h01C: return 16'h02BF; // CALL 0x8078
-            12'h01D: return 16'h8078;
-            12'h01E: return 16'h00C6; // LR $ix2, @0xFFFF
-            12'h01F: return 16'hFFFF;
-            12'h020: return 16'h029F; // JMP 0x8008
-            12'h021: return 16'h8008;
-            12'h022: return 16'h0380; // CMPI $ac1.m, 0xA002
-            12'h023: return 16'hA002;
-            12'h024: return 16'h0294; // JNZ 0x802C
-            12'h025: return 16'h802C;
-            12'h026: return 16'h02BF; // CALL 0x8078
-            12'h027: return 16'h8078;
-            12'h028: return 16'h00C7; // LR $ix3, @0xFFFF
-            12'h029: return 16'hFFFF;
-            12'h02A: return 16'h029F; // JMP 0x8008
-            12'h02B: return 16'h8008;
-            12'h02C: return 16'h0380; // CMPI $ac1.m, 0xB002
-            12'h02D: return 16'hB002;
-            12'h02E: return 16'h0294; // JNZ 0x8036
-            12'h02F: return 16'h8036;
-            12'h030: return 16'h02BF; // CALL 0x8078
-            12'h031: return 16'h8078;
-            12'h032: return 16'h00D8; // LR $ax0.l, @0xFFFF
-            12'h033: return 16'hFFFF;
-            12'h034: return 16'h029F; // JMP 0x8008
-            12'h035: return 16'h8008;
-            12'h036: return 16'h0380; // CMPI $ac1.m, 0xD001
-            12'h037: return 16'hD001;
-            12'h038: return 16'h0294; // JNZ 0x8008
-            12'h039: return 16'h8008;
-            12'h03A: return 16'h02BF; // CALL 0x8078
-            12'h03B: return 16'h8078;
-            12'h03C: return 16'h00C0; // LR $ar0, @0xFFFF (entry PC)
-            12'h03D: return 16'hFFFF;
-            12'h03E: return 16'h16C9; // SI @0xFFC9, 0x0002 (MEM1->IRAM)
-            12'h03F: return 16'h0002;
-            12'h040: return 16'h00E4; // SR @0xFFCE, $ix0
-            12'h041: return 16'hFFCE;
-            12'h042: return 16'h00E5; // SR @0xFFCF, $ix1
-            12'h043: return 16'hFFCF;
-            12'h044: return 16'h00E6; // SR @0xFFCD, $ix2
-            12'h045: return 16'hFFCD;
-            12'h046: return 16'h00E7; // SR @0xFFCB, $ix3
-            12'h047: return 16'hFFCB;
-            12'h048: return 16'h26C9; // LRS $ac0.m, @0xFFC9
-            12'h049: return 16'h02A0; // ANDF $ac0.m, 0x0004 (LZ=1 when busy==0)
-            12'h04A: return 16'h0004;
-            12'h04B: return 16'h029C; // JLNZ 0x8048
-            12'h04C: return 16'h8048;
-            12'h04D: return 16'h170F; // JMPR $ar0
-            // 0x8078: wait_cpu_mail (until CMBH[15] == 1)
-            12'h078: return 16'h26FE; // LRS $ac0.m, @0xFFFE
-            12'h079: return 16'h02A0; // ANDF $ac0.m, 0x8000 (LZ=1 when bit15==0)
-            12'h07A: return 16'h8000;
-            12'h07B: return 16'h029D; // JLZ 0x8078 (loop while bit15==0)
-            12'h07C: return 16'h8078;
-            12'h07D: return 16'h02DF; // RET
-            default:  return 16'h0000;
-        endcase
-    endfunction
+    // (Built-in IROM fallback is pre-initialized directly in u_irom BRAM)
 
     // =========================================================================
     // 5. Helper Functions (Exact Dolphin GC-DSP Semantics)
@@ -552,10 +554,7 @@ module flipper_dsp_core (
     logic [15:0] fetch_word;
     logic [15:0] fetch_pc_lat;
     always_comb begin
-        if (fetch_pc_lat[15])
-            fetch_word = irom_custom_loaded ? irom_rdata : builtin_irom(fetch_pc_lat[11:0]);
-        else
-            fetch_word = iram_rdata;
+        fetch_word = fetch_pc_lat[15] ? irom_rdata : iram_rdata;
     end
 
     // Combinational HW MMIO read mux (0xFF00..0xFFFF)
