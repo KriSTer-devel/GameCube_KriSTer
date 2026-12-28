@@ -30,8 +30,8 @@ module l2_uram_bank #(
                     mem[addr][b*8 +: 8] <= wdata[b*8 +: 8];
             end
             mem_pipe <= mem[addr];
+            rdata    <= mem_pipe;
         end
-        rdata <= mem_pipe;
     end
 endmodule
 
@@ -124,6 +124,7 @@ module gekko_l2_cache #(
         L2_BURST_B1,
         L2_BURST_B2,
         L2_BURST_B3,
+        L2_BURST_DONE,
         L2_MI_WAIT
     } l2_st_t;
 
@@ -151,7 +152,10 @@ module gekko_l2_cache #(
     assign       wr_posted_busy = !pw_empty || pw_mi_active || mi_wr_outstanding;
 
     // 8-Entry CPU 32-Byte Invalidation FIFO (dcbi / dcbf -> zero drops!)
-    logic [19:0] inv32_fifo [0:7]; // PA[24:5]
+    (* ram_style = "distributed" *) logic [12:0] inv32_fifo [0:7]; // PA[17:5]
+    initial begin
+        for (int ii = 0; ii < 8; ii = ii + 1) inv32_fifo[ii] = 13'd0;
+    end
     logic [2:0]  inv32_wptr, inv32_rptr;
     logic [3:0]  inv32_cnt;
     logic        inv32_ovf_sweep;
@@ -159,7 +163,10 @@ module gekko_l2_cache #(
     wire         inv32_full  = (inv32_cnt == 4'd8);
 
     // 32-Entry Full-Tag Snoop FIFO (PA[24:3], 22 bits -> tag-checked L2 snoops + overflow guard!)
-    logic [21:0] snoop_fifo [0:31];
+    (* ram_style = "distributed" *) logic [21:0] snoop_fifo [0:31];
+    initial begin
+        for (int ii = 0; ii < 32; ii = ii + 1) snoop_fifo[ii] = 22'd0;
+    end
     logic [4:0]  snoop_wptr, snoop_rptr;
     logic [5:0]  snoop_cnt;
     logic        snoop_ovf_sweep;
@@ -254,12 +261,17 @@ module gekko_l2_cache #(
 
     wire b0_en = u_en && !u_idx[14];
     wire b1_en = u_en &&  u_idx[14];
+    logic b0_en_d1, b1_en_d1;
+    always_ff @(posedge clk) begin
+        b0_en_d1 <= b0_en;
+        b1_en_d1 <= b1_en;
+    end
 
     l2_uram_bank #(.DEPTH(16384)) u_bank0 (
-        .clk(clk), .en(b0_en), .we(b0_en ? u_we : 9'd0), .addr(u_idx[13:0]), .wdata(u_wdata), .rdata(b0_rdata)
+        .clk(clk), .en(b0_en || b0_en_d1), .we(b0_en ? u_we : 9'd0), .addr(u_idx[13:0]), .wdata(u_wdata), .rdata(b0_rdata)
     );
     l2_uram_bank #(.DEPTH(16384)) u_bank1 (
-        .clk(clk), .en(b1_en), .we(b1_en ? u_we : 9'd0), .addr(u_idx[13:0]), .wdata(u_wdata), .rdata(b1_rdata)
+        .clk(clk), .en(b1_en || b1_en_d1), .we(b1_en ? u_we : 9'd0), .addr(u_idx[13:0]), .wdata(u_wdata), .rdata(b1_rdata)
     );
 
     always_ff @(posedge clk) begin
@@ -411,38 +423,50 @@ module gekko_l2_cache #(
     end
 
     // L2 -> L1 I$/D$ 4x64-bit Burst Stream (BOTH L2 hit and DDR4 ARLEN=3 miss!)
+    // Registered at the L2 output boundary to cut the u_l2_cache -> u_gekko timing path!
     wire burst_snoop_coll_32b = req_snoop_hit_r || di_inval_req ||
                                 (snoop_inval_en && (snoop_inval_addr[24:5] == req_addr_r[24:5])) ||
                                 (cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]));
     wire burst_l2_beat_ok = !burst_snoop_coll_32b &&
                             u_rdata[71] && (u_rdata[70:64] == req_addr_r[24:18]);
 
+    logic        ic_burst_valid_nxt;
+    logic [1:0]  ic_burst_idx_nxt;
+    logic [63:0] ic_burst_data64_nxt;
     always_comb begin
-        ic_burst_valid  = 1'b0;
-        ic_burst_idx    = 2'd0;
-        ic_burst_data64 = 64'd0;
+        ic_burst_valid_nxt  = 1'b0;
+        ic_burst_idx_nxt    = 2'd0;
+        ic_burst_data64_nxt = 64'd0;
         if (st == L2_MI_WAIT && req_fill_r && mi_burst_valid && !mi_fill_cancel_now) begin
-            ic_burst_valid  = 1'b1;
-            ic_burst_idx    = mi_burst_idx;
-            ic_burst_data64 = mi_rdata64;
+            ic_burst_valid_nxt  = 1'b1;
+            ic_burst_idx_nxt    = mi_burst_idx;
+            ic_burst_data64_nxt = mi_rdata64;
         end else if (burst_l2_beat_ok) begin
             case (st)
-                L2_RD_CHK:   begin ic_burst_valid = 1'b1; ic_burst_idx = 2'd0; ic_burst_data64 = u_rdata[63:0]; end
-                L2_BURST_B1: begin ic_burst_valid = 1'b1; ic_burst_idx = 2'd1; ic_burst_data64 = u_rdata[63:0]; end
-                L2_BURST_B2: begin ic_burst_valid = 1'b1; ic_burst_idx = 2'd2; ic_burst_data64 = u_rdata[63:0]; end
-                L2_BURST_B3: begin ic_burst_valid = 1'b1; ic_burst_idx = 2'd3; ic_burst_data64 = u_rdata[63:0]; end
+                L2_RD_CHK:   begin ic_burst_valid_nxt = 1'b1; ic_burst_idx_nxt = 2'd0; ic_burst_data64_nxt = u_rdata[63:0]; end
+                L2_BURST_B1: begin ic_burst_valid_nxt = 1'b1; ic_burst_idx_nxt = 2'd1; ic_burst_data64_nxt = u_rdata[63:0]; end
+                L2_BURST_B2: begin ic_burst_valid_nxt = 1'b1; ic_burst_idx_nxt = 2'd2; ic_burst_data64_nxt = u_rdata[63:0]; end
+                L2_BURST_B3: begin ic_burst_valid_nxt = 1'b1; ic_burst_idx_nxt = 2'd3; ic_burst_data64_nxt = u_rdata[63:0]; end
                 default: ;
             endcase
         end
     end
 
-    // Reset-free LUTRAM write for 16-entry Posted Write FIFO
+    // Reset-free LUTRAM writes for Posted Write FIFO, Snoop FIFO, and CPU Inval FIFO
     always_ff @(posedge clk) begin
         if (fp2_cached_st) begin
             pw_addr[pw_wptr]  <= cpu_addr;
             pw_wdata[pw_wptr] <= cpu_wdata;
             pw_size[pw_wptr]  <= cpu_size;
         end
+        if (snoop_inval_en && !snoop_full) begin
+            snoop_fifo[snoop_wptr] <= snoop_inval_addr[24:3];
+        end
+        if (cpu_inval_en && !inv32_full) begin
+            inv32_fifo[inv32_wptr] <= cpu_inval_addr[17:5];
+        end
+        ic_burst_idx    <= ic_burst_idx_nxt;
+        ic_burst_data64 <= ic_burst_data64_nxt;
     end
 
     // =========================================================================
@@ -478,7 +502,7 @@ module gekko_l2_cache #(
             pw_rptr          <= 4'd0;
             pw_cnt           <= 5'd0;
             pw_mi_active     <= 1'b0;
-            for (si = 0; si < 8; si = si + 1) inv32_fifo[si] <= 20'd0;
+            ic_burst_valid   <= 1'b0;
             inv32_wptr       <= 3'd0;
             inv32_rptr       <= 3'd0;
             inv32_cnt        <= 4'd0;
@@ -487,7 +511,6 @@ module gekko_l2_cache #(
             snoop_rptr       <= 5'd0;
             snoop_cnt        <= 6'd0;
             snoop_ovf_sweep  <= 1'b0;
-            for (si = 0; si < 32; si = si + 1) snoop_fifo[si] <= 22'd0;
             snoop_chk_pend   <= 1'b0;
             snoop_chk_pa     <= 22'd0;
             l2_upd_pend      <= 1'b0;
@@ -517,6 +540,7 @@ module gekko_l2_cache #(
             u_we             <= 9'd0;
             snoop_chk_pend   <= 1'b0;
             l2_upd_pend      <= 1'b0;
+            ic_burst_valid   <= ic_burst_valid_nxt;
 
             if (rst_bump_pend) begin
                 rst_bump_pend <= 1'b0;
@@ -594,8 +618,7 @@ module gekko_l2_cache #(
             // -----------------------------------------------------------------
             if (snoop_inval_en) begin
                 if (!snoop_full) begin
-                    snoop_fifo[snoop_wptr] <= snoop_inval_addr[24:3];
-                    snoop_wptr             <= snoop_wptr + 5'd1;
+                    snoop_wptr <= snoop_wptr + 5'd1;
                 end else begin
                     snoop_ovf_sweep <= 1'b1;
                 end
@@ -614,9 +637,8 @@ module gekko_l2_cache #(
             // -----------------------------------------------------------------
             if (cpu_inval_en) begin
                 if (!inv32_full) begin
-                    inv32_fifo[inv32_wptr] <= cpu_inval_addr[24:5];
-                    inv32_wptr             <= inv32_wptr + 3'd1;
-                    inv32_push              = 1'b1;
+                    inv32_wptr <= inv32_wptr + 3'd1;
+                    inv32_push  = 1'b1;
                 end else begin
                     inv32_ovf_sweep <= 1'b1;
                 end
@@ -824,8 +846,7 @@ module gekko_l2_cache #(
                         cpu_rdata <= (req_addr_r[4:3] == 2'd3)
                                      ? unpack_be(req_addr_r[2:0], req_size_r, u_rdata[63:0])
                                      : burst_ret_word;
-                        cpu_ready <= 1'b1;
-                        st        <= L2_IDLE;
+                        st        <= L2_BURST_DONE;
                     end else begin
                         req_fill_r  <= 1'b1;
                         fill_v_mask <= 4'd0;
@@ -836,6 +857,11 @@ module gekko_l2_cache #(
                         mi_addr     <= req_addr_r;
                         st          <= L2_MI_WAIT;
                     end
+                end
+
+                L2_BURST_DONE: begin
+                    cpu_ready <= 1'b1;
+                    st        <= L2_IDLE;
                 end
 
                 L2_MI_WAIT: begin
@@ -851,8 +877,12 @@ module gekko_l2_cache #(
                         mi_req    <= 1'b0;
                         mi_burst  <= 1'b0;
                         cpu_rdata <= mi_rdata;
-                        cpu_ready <= 1'b1;
-                        st        <= L2_IDLE;
+                        if (req_fill_r) begin
+                            st        <= L2_BURST_DONE;
+                        end else begin
+                            cpu_ready <= 1'b1;
+                            st        <= L2_IDLE;
+                        end
                     end
                 end
 
