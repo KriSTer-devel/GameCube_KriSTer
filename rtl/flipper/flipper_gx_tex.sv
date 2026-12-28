@@ -621,6 +621,10 @@ module flipper_gx_tex (
 
     wire [31:0] dec_tap_a = decode_tap_from_tile(active_tile, c_fmt, tap_bx[dec_idx_a], tap_by[dec_idx_a]);
     wire [31:0] dec_tap_b = decode_tap_from_tile(active_tile, c_fmt, tap_bx[dec_idx_b], tap_by[dec_idx_b]);
+    // 4-way parallel non-TLUT decode on 4-tap intra-tile bilinear hits (-1 cycle/hit!)
+    wire        dec_4tap_now = (cur_tile_mask == 4'b1111) && (c_fmt != 4'h8) && (c_fmt != 4'h9);
+    wire [31:0] dec_tap_2 = decode_tap_from_tile(active_tile, c_fmt, tap_bx[2], tap_by[2]);
+    wire [31:0] dec_tap_3 = decode_tap_from_tile(active_tile, c_fmt, tap_bx[3], tap_by[3]);
 
     wire [31:0] tlut_rgba_a = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata0);
     wire [31:0] tlut_rgba_b = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata1);
@@ -669,9 +673,17 @@ module flipper_gx_tex (
             end else if (c_fmt == 4'h6 && !rgba8_pass2) begin
                 if (dec_en_a) begin tap_a[dec_idx_a] <= dec_tap_a[15:8]; tap_r[dec_idx_a] <= dec_tap_a[7:0]; end
                 if (dec_en_b) begin tap_a[dec_idx_b] <= dec_tap_b[15:8]; tap_r[dec_idx_b] <= dec_tap_b[7:0]; end
+                if (dec_4tap_now) begin
+                    tap_a[2] <= dec_tap_2[15:8]; tap_r[2] <= dec_tap_2[7:0];
+                    tap_a[3] <= dec_tap_3[15:8]; tap_r[3] <= dec_tap_3[7:0];
+                end
             end else if (c_fmt == 4'h6) begin
                 if (dec_en_a) begin tap_g[dec_idx_a] <= dec_tap_a[15:8]; tap_b[dec_idx_a] <= dec_tap_a[7:0]; end
                 if (dec_en_b) begin tap_g[dec_idx_b] <= dec_tap_b[15:8]; tap_b[dec_idx_b] <= dec_tap_b[7:0]; end
+                if (dec_4tap_now) begin
+                    tap_g[2] <= dec_tap_2[15:8]; tap_b[2] <= dec_tap_2[7:0];
+                    tap_g[3] <= dec_tap_3[15:8]; tap_b[3] <= dec_tap_3[7:0];
+                end
             end else begin
                 if (dec_en_a) begin
                     tap_r[dec_idx_a] <= dec_tap_a[31:24]; tap_g[dec_idx_a] <= dec_tap_a[23:16];
@@ -680,6 +692,12 @@ module flipper_gx_tex (
                 if (dec_en_b) begin
                     tap_r[dec_idx_b] <= dec_tap_b[31:24]; tap_g[dec_idx_b] <= dec_tap_b[23:16];
                     tap_b[dec_idx_b] <= dec_tap_b[15:8];  tap_a[dec_idx_b] <= dec_tap_b[7:0];
+                end
+                if (dec_4tap_now) begin
+                    tap_r[2] <= dec_tap_2[31:24]; tap_g[2] <= dec_tap_2[23:16];
+                    tap_b[2] <= dec_tap_2[15:8];  tap_a[2] <= dec_tap_2[7:0];
+                    tap_r[3] <= dec_tap_3[31:24]; tap_g[3] <= dec_tap_3[23:16];
+                    tap_b[3] <= dec_tap_3[15:8];  tap_a[3] <= dec_tap_3[7:0];
                 end
             end
         end
@@ -1129,7 +1147,7 @@ module flipper_gx_tex (
                 // Decode up to 2 taps/cycle directly from registered active_tile_r / fill_buf (TEX-2)!
                 TS_DECODE, TS_FILL_DECODE: begin
                     if (1'b1) begin
-                        if ((cur_tile_mask == 4'b1111) && !dec_hi) begin
+                        if ((cur_tile_mask == 4'b1111) && !dec_hi && !dec_4tap_now) begin
                             // 4-tap intra-tile hit: beat 0 decoded taps {0,1} in reset-free block; beat 1 decodes {2,3}!
                             dec_hi <= 1'b1;
                         end else begin

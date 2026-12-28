@@ -1580,7 +1580,7 @@ module flipper_gx_cp
                         if (strm_valid) begin
                             accum32 <= {accum32[23:0], strm_byte};
                             if (bcnt == 4'd3) begin
-                                cur_xf_words <= {12'd0, accum32[11:8]} + 16'd1;
+                                cur_xf_words <= accum32[23:8] + 16'd1;
                                 cur_xf_addr  <= {accum32[7:0], strm_byte};
                                 bcnt         <= 4'd0;
                                 accum32      <= 32'd0;

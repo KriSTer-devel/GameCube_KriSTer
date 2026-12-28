@@ -607,8 +607,7 @@ module flipper_gx_efb
         ST_TRI_TC_LOOP,
         ST_TRI_TC_SUM,
         ST_TRI_ZREAD_W2,
-        ST_TRI_TEV_WAIT,
-        ST_TRI_BLEND_WR,
+        ST_TRI_DRAIN,
         ST_COPY_BURST,
         ST_COPY_BURST_WAIT,
         ST_COPY_FLUSH,
@@ -639,9 +638,14 @@ module flipper_gx_efb
     } efb_st_t;
 
     (* MAX_FANOUT = 128 *) efb_st_t st;
-    assign efb_busy   = (st != ST_IDLE);
+    // Decoupled Backend Pixel Pipeline (runs TEV/TEX + BLEND_WR in parallel with next-pixel Raster/Interp!)
+    localparam logic [1:0] BE_IDLE = 2'd0, BE_TEV_WAIT = 2'd1, BE_BLEND_WR = 2'd2;
+    logic [1:0] be_st;
+    logic       row_hit;
+    wire        be_wants_uram = (be_st == BE_BLEND_WR);
+    assign efb_busy   = (st != ST_IDLE) || (be_st != BE_IDLE);
     assign dbg_efb_st = st[4:0];
-    assign tri_ready  = (st == ST_IDLE) && !copy_start && !cpu_efb_req;
+    assign tri_ready  = (st == ST_IDLE) && (be_st == BE_IDLE) && !copy_start && !cpu_efb_req;
 
     // -------------------------------------------------------------------------
     // Datapath Registers (Reset-free so Vivado packs DSP48E2 AREG/BREG/MREG/PREG with 0 DPIR-2!)
@@ -728,6 +732,9 @@ module flipper_gx_efb
     logic [7:0]         dst_a_lat;
     logic [3:0]         pix_rd_sr; // Tracks 4-cycle URAM capture for non-Early-Z path!
     logic [7:0]         tev_r_lat, tev_g_lat, tev_b_lat, tev_a_lat;
+    logic [9:0]         be_px, be_py;
+    logic [23:0]        be_pix_z, be_dst_rgb, be_dst_raw_c24, be_dst_z;
+    logic [7:0]         be_dst_a;
 
     // Copy / Clear working registers
     logic [9:0]  c_x0, c_y0, c_w, c_h, c_cx, c_cy;
@@ -828,13 +835,13 @@ module flipper_gx_efb
     logic [23:0] late_z_val_c;
     always_comb begin
         case (bp_ztex_op)
-            2'd1:    late_z_val_c = pix_z_new + tev_out_ztex;
+            2'd1:    late_z_val_c = be_pix_z + tev_out_ztex;
             2'd2:    late_z_val_c = tev_out_ztex;
-            default: late_z_val_c = pix_z_new;
+            default: late_z_val_c = be_pix_z;
         endcase
     end
     wire early_z_en_c  = bp_zcomp_before_tex && (bp_ztex_op == 2'd0);
-    wire late_z_pass_c = early_z_en_c || !bp_z_enable || z_compare(bp_z_func, late_z_val_c, dst_z_lat);
+    wire late_z_pass_c = early_z_en_c || !bp_z_enable || z_compare(bp_z_func, late_z_val_c, be_dst_z);
 
     wire [9:0]  eff_w_c        = (copy_w == 10'd0 || copy_w > 10'd640) ? 10'd640 : copy_w;
     wire [9:0]  eff_h_c        = (copy_h == 10'd0 || copy_h > 10'd528) ? 10'd480 : copy_h;
@@ -866,6 +873,8 @@ module flipper_gx_efb
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st                 <= ST_IDLE;
+            be_st              <= BE_IDLE;
+            row_hit            <= 1'b0;
             uram_en            <= 1'b0; uram_wr_color <= 1'b0; uram_wr_z <= 1'b0;
             uram_x             <= 10'd0; uram_y <= 10'd0;
             tev_pix_valid      <= 1'b0;
@@ -978,6 +987,7 @@ module flipper_gx_efb
                     ez_v               <= 4'd0;
                     scan_row_end       <= 1'b0;
                     row_done_after_pix <= 1'b0;
+                    row_hit            <= 1'b0;
                     prev_pix_valid     <= 1'b0;
                     st                 <= ST_TRI_STEP;
                 end
@@ -991,38 +1001,48 @@ module flipper_gx_efb
                             st                 <= ST_TRI_INTERP;
                         end else begin
                             ez_v[3:1] <= ez_v[2:0];
-                            if (!scan_row_end) begin
+                            if (!scan_row_end && !be_wants_uram) begin
                                 if (inside_tri_c) begin
                                     uram_en <= 1'b1;
                                     uram_x  <= px;
                                     uram_y  <= py;
                                     ez_v[0] <= 1'b1;
+                                    row_hit <= 1'b1;
+                                    if (px >= max_x)
+                                        scan_row_end <= 1'b1;
                                 end else begin
                                     ez_v[0] <= 1'b0;
+                                    if (row_hit || (px >= max_x))
+                                        scan_row_end <= 1'b1;
                                 end
-                                if (px >= max_x)
-                                    scan_row_end <= 1'b1;
-                            end else begin
+                            end else if (scan_row_end) begin
                                 ez_v[0] <= 1'b0;
                                 if (ez_v[2:0] == 3'b000) begin
                                     scan_row_end <= 1'b0;
+                                    row_hit      <= 1'b0;
                                     if (py >= max_y)
-                                        st <= ST_IDLE;
+                                        st <= ST_TRI_DRAIN;
                                     else
                                         prev_pix_valid <= 1'b0;
                                 end
+                            end else begin
+                                ez_v[0] <= 1'b0;
                             end
                         end
                     end else begin
                         if (inside_tri_c) begin
-                            uram_en      <= 1'b1;
-                            uram_x       <= px;
-                            uram_y       <= py;
-                            pix_rd_sr[0] <= 1'b1;
-                            st           <= ST_TRI_INTERP;
+                            if (!be_wants_uram) begin
+                                uram_en      <= 1'b1;
+                                uram_x       <= px;
+                                uram_y       <= py;
+                                pix_rd_sr[0] <= 1'b1;
+                                row_hit      <= 1'b1;
+                                st           <= ST_TRI_INTERP;
+                            end
                         end else begin
-                            if (px >= max_x) begin
-                                if (py >= max_y) st <= ST_IDLE;
+                            if (row_hit || (px >= max_x)) begin
+                                row_hit <= 1'b0;
+                                if (py >= max_y) st <= ST_TRI_DRAIN;
                                 else             prev_pix_valid <= 1'b0;
                             end
                         end
@@ -1060,29 +1080,15 @@ module flipper_gx_efb
                 ST_TRI_TC_SUM: st <= ST_TRI_ZREAD_W2;
 
                 ST_TRI_ZREAD_W2: begin
-                    prev_pix_valid <= 1'b1;
-                    tev_pix_valid  <= 1'b1;
-                    st             <= ST_TRI_TEV_WAIT;
-                end
-
-                ST_TRI_TEV_WAIT: begin
-                    if (tev_out_valid) begin
-                        if (tev_out_alpha_pass && late_z_pass_c) begin
-                            st <= ST_TRI_BLEND_WR;
-                        end else begin
-                            if (early_z_active) begin
-                                if (row_done_after_pix) begin
-                                    row_done_after_pix <= 1'b0;
-                                    if (py >= max_y) st <= ST_IDLE;
-                                    else begin
-                                        prev_pix_valid <= 1'b0;
-                                        st             <= ST_TRI_STEP;
-                                    end
-                                end else begin
-                                    st <= ST_TRI_STEP;
-                                end
-                            end else if (px >= max_x) begin
-                                if (py >= max_y) st <= ST_IDLE;
+                    if (be_st == BE_IDLE) begin
+                        prev_pix_valid <= 1'b1;
+                        tev_pix_valid  <= 1'b1;
+                        be_st          <= BE_TEV_WAIT;
+                        if (early_z_active) begin
+                            if (row_done_after_pix) begin
+                                row_done_after_pix <= 1'b0;
+                                row_hit            <= 1'b0;
+                                if (py >= max_y) st <= ST_TRI_DRAIN;
                                 else begin
                                     prev_pix_valid <= 1'b0;
                                     st             <= ST_TRI_STEP;
@@ -1090,21 +1096,9 @@ module flipper_gx_efb
                             end else begin
                                 st <= ST_TRI_STEP;
                             end
-                        end
-                    end
-                end
-
-                ST_TRI_BLEND_WR: begin
-                    uram_en       <= 1'b1;
-                    uram_x        <= cur_px;
-                    uram_y        <= py;
-                    uram_wr_color <= is_rgba6 ? (bp_color_update || bp_alpha_update) : bp_color_update;
-                    uram_wr_z     <= bp_z_update && bp_z_enable;
-
-                    if (early_z_active) begin
-                        if (row_done_after_pix) begin
-                            row_done_after_pix <= 1'b0;
-                            if (py >= max_y) st <= ST_IDLE;
+                        end else if (px >= max_x) begin
+                            row_hit <= 1'b0;
+                            if (py >= max_y) st <= ST_TRI_DRAIN;
                             else begin
                                 prev_pix_valid <= 1'b0;
                                 st             <= ST_TRI_STEP;
@@ -1112,15 +1106,12 @@ module flipper_gx_efb
                         end else begin
                             st <= ST_TRI_STEP;
                         end
-                    end else if (px >= max_x) begin
-                        if (py >= max_y) st <= ST_IDLE;
-                        else begin
-                            prev_pix_valid <= 1'b0;
-                            st             <= ST_TRI_STEP;
-                        end
-                    end else begin
-                        st <= ST_TRI_STEP;
                     end
+                end
+
+                ST_TRI_DRAIN: begin
+                    if (be_st == BE_IDLE)
+                        st <= ST_IDLE;
                 end
 
                 ST_COPY_BURST: begin
@@ -1422,6 +1413,27 @@ module flipper_gx_efb
 
                 default: st <= ST_IDLE;
             endcase
+
+            // Concurrent Backend Pixel FSM (runs TEV/TEX + URAM write while Frontend precomputes next pixel!)
+            case (be_st)
+                BE_TEV_WAIT: begin
+                    if (tev_out_valid) begin
+                        if (tev_out_alpha_pass && late_z_pass_c)
+                            be_st <= BE_BLEND_WR;
+                        else
+                            be_st <= BE_IDLE;
+                    end
+                end
+                BE_BLEND_WR: begin
+                    uram_en       <= 1'b1;
+                    uram_x        <= be_px;
+                    uram_y        <= be_py;
+                    uram_wr_color <= is_rgba6 ? (bp_color_update || bp_alpha_update) : bp_color_update;
+                    uram_wr_z     <= bp_z_update && bp_z_enable;
+                    be_st         <= BE_IDLE;
+                end
+                default: ;
+            endcase
         end
     end
 
@@ -1688,7 +1700,7 @@ module flipper_gx_efb
                         ez_zfull[3] <= ez_zfull[2]; ez_zfull[2] <= ez_zfull[1]; ez_zfull[1] <= ez_zfull[0];
                         ez_z24[3]   <= ez_z24[2];   ez_z24[2]   <= ez_z24[1];   ez_z24[1]   <= ez_z24[0];
 
-                        if (!scan_row_end) begin
+                        if (!scan_row_end && !be_wants_uram) begin
                             if (inside_tri_c) begin
                                 ez_x[0]     <= px;
                                 ez_e0[0]    <= e0_cur;
@@ -1697,14 +1709,14 @@ module flipper_gx_efb
                                 ez_zfull[0] <= z_cur;
                                 ez_z24[0]   <= clamp_z24(z_cur);
                             end
-                            if (px < max_x) begin
+                            if (px < max_x && (inside_tri_c || !row_hit)) begin
                                 px     <= px + 10'd1;
                                 e0_cur <= e0_cur + de0_dx;
                                 e1_cur <= e1_cur + de1_dx;
                                 e2_cur <= e2_cur + de2_dx;
                                 z_cur  <= z_cur  + dz_dx;
                             end
-                        end else if ((ez_v[2:0] == 3'b000) && (py < max_y)) begin
+                        end else if (scan_row_end && (ez_v[2:0] == 3'b000) && (py < max_y)) begin
                             py     <= py + 10'd1;
                             px     <= min_x;
                             e0_row <= e0_row + de0_dy; e1_row <= e1_row + de1_dy; e2_row <= e2_row + de2_dy; z_row <= z_row + dz_dy;
@@ -1713,11 +1725,13 @@ module flipper_gx_efb
                     end
                 end else begin
                     if (inside_tri_c) begin
-                        cur_px    <= px;
-                        cur_e0    <= e0_cur;
-                        cur_e1    <= e1_cur;
-                        pix_z_new <= clamp_z24(z_cur);
-                    end else if (px >= max_x) begin
+                        if (!be_wants_uram) begin
+                            cur_px    <= px;
+                            cur_e0    <= e0_cur;
+                            cur_e1    <= e1_cur;
+                            pix_z_new <= clamp_z24(z_cur);
+                        end
+                    end else if (row_hit || (px >= max_x)) begin
                         if (py < max_y) begin
                             py     <= py + 10'd1;
                             px     <= min_x;
@@ -1830,100 +1844,62 @@ module flipper_gx_efb
             end
 
             ST_TRI_ZREAD_W2: begin
-                for (int lk = 0; lk < 8; lk = lk + 1) begin
-                    if (prev_pix_valid && (cur_px == prev_pix_x + 10'd1)) begin
-                        logic signed [23:0] du_s, dv_s;
-                        logic [23:0] du_a, dv_a, dm;
-                        logic [3:0]  lod_v;
-                        du_s  = $signed(pix_u_q4[lk]) - $signed(prev_u_q4[lk]);
-                        dv_s  = $signed(pix_v_q4[lk]) - $signed(prev_v_q4[lk]);
-                        du_a  = du_s[23] ? (~du_s + 24'd1) : du_s;
-                        dv_a  = dv_s[23] ? (~dv_s + 24'd1) : dv_s;
-                        dm    = (du_a > dv_a) ? du_a : dv_a;
-                        lod_v = dmax_to_lod(dm);
-                        tri_lod[lk]     <= lod_v;
-                        tev_pix_lod[lk] <= lod_v;
-                    end else begin
-                        tev_pix_lod[lk] <= tri_lod[lk];
-                    end
-                end
-                prev_pix_x  <= cur_px;
-                prev_u_q4   <= pix_u_q4;
-                prev_v_q4   <= pix_v_q4;
-
-                tev_ras_r   <= ras0_r_reg; tev_ras_g  <= ras0_g_reg;
-                tev_ras_b   <= ras0_b_reg; tev_ras_a  <= ras0_a_reg;
-                tev_ras1_r  <= ras1_r_reg; tev_ras1_g <= ras1_g_reg;
-                tev_ras1_b  <= ras1_b_reg; tev_ras1_a <= ras1_a_reg;
-                tev_u_texel <= pix_u_q4;
-                tev_v_texel <= pix_v_q4;
-                tev_pix_z   <= pix_z_new;
-            end
-
-            ST_TRI_TEV_WAIT: begin
-                if (tev_out_valid) begin
-                    if (tev_out_alpha_pass && late_z_pass_c) begin
-                        tev_r_lat   <= tev_out_r;
-                        tev_g_lat   <= tev_out_g;
-                        tev_b_lat   <= tev_out_b;
-                        tev_a_lat   <= tev_out_a;
-                        pix_z_final <= late_z_val_c;
-                    end else begin
-                        if (early_z_active) begin
-                            if (row_done_after_pix && (py < max_y)) begin
-                                py     <= py + 10'd1;
-                                px     <= min_x;
-                                e0_row <= e0_row + de0_dy; e1_row <= e1_row + de1_dy; e2_row <= e2_row + de2_dy; z_row <= z_row + dz_dy;
-                                e0_cur <= e0_row + de0_dy; e1_cur <= e1_row + de1_dy; e2_cur <= e2_row + de2_dy; z_cur <= z_row + dz_dy;
-                            end
-                        end else if (px >= max_x) begin
-                            if (py < max_y) begin
-                                py     <= py + 10'd1;
-                                px     <= min_x;
-                                e0_row <= e0_row + de0_dy; e1_row <= e1_row + de1_dy; e2_row <= e2_row + de2_dy; z_row <= z_row + dz_dy;
-                                e0_cur <= e0_row + de0_dy; e1_cur <= e1_row + de1_dy; e2_cur <= e2_row + de2_dy; z_cur <= z_row + dz_dy;
-                            end
+                if (be_st == BE_IDLE) begin
+                    for (int lk = 0; lk < 8; lk = lk + 1) begin
+                        if (prev_pix_valid && (cur_px == prev_pix_x + 10'd1)) begin
+                            logic signed [23:0] du_s, dv_s;
+                            logic [23:0] du_a, dv_a, dm;
+                            logic [3:0]  lod_v;
+                            du_s  = $signed(pix_u_q4[lk]) - $signed(prev_u_q4[lk]);
+                            dv_s  = $signed(pix_v_q4[lk]) - $signed(prev_v_q4[lk]);
+                            du_a  = du_s[23] ? (~du_s + 24'd1) : du_s;
+                            dv_a  = dv_s[23] ? (~dv_s + 24'd1) : dv_s;
+                            dm    = (du_a > dv_a) ? du_a : dv_a;
+                            lod_v = dmax_to_lod(dm);
+                            tri_lod[lk]     <= lod_v;
+                            tev_pix_lod[lk] <= lod_v;
                         end else begin
-                            px     <= px + 10'd1;
-                            e0_cur <= e0_cur + de0_dx; e1_cur <= e1_cur + de1_dx; e2_cur <= e2_cur + de2_dx; z_cur <= z_cur + dz_dx;
+                            tev_pix_lod[lk] <= tri_lod[lk];
                         end
                     end
-                end
-            end
+                    prev_pix_x  <= cur_px;
+                    prev_u_q4   <= pix_u_q4;
+                    prev_v_q4   <= pix_v_q4;
 
-            ST_TRI_BLEND_WR: begin
-                logic [7:0] bl_r, bl_g, bl_b, bl_a;
-                if (!blend_en && logic_en) begin
-                    bl_r = logic_op8(tev_r_lat, dst_rgb_lat[23:16], logic_op);
-                    bl_g = logic_op8(tev_g_lat, dst_rgb_lat[15:8],  logic_op);
-                    bl_b = logic_op8(tev_b_lat, dst_rgb_lat[7:0],   logic_op);
-                end else begin
-                    bl_r = blend_ch(tev_r_lat, dst_rgb_lat[23:16], tev_a_lat, dst_a_lat, blend_en, blend_sub, blend_src_f, blend_dst_f);
-                    bl_g = blend_ch(tev_g_lat, dst_rgb_lat[15:8],  tev_a_lat, dst_a_lat, blend_en, blend_sub, blend_src_f, blend_dst_f);
-                    bl_b = blend_ch(tev_b_lat, dst_rgb_lat[7:0],   tev_a_lat, dst_a_lat, blend_en, blend_sub, blend_src_f, blend_dst_f);
-                end
-                bl_a = bp_const_alpha_en ? bp_const_alpha : tev_a_lat;
+                    tev_ras_r   <= ras0_r_reg; tev_ras_g  <= ras0_g_reg;
+                    tev_ras_b   <= ras0_b_reg; tev_ras_a  <= ras0_a_reg;
+                    tev_ras1_r  <= ras1_r_reg; tev_ras1_g <= ras1_g_reg;
+                    tev_ras1_b  <= ras1_b_reg; tev_ras1_a <= ras1_a_reg;
+                    tev_u_texel <= pix_u_q4;
+                    tev_v_texel <= pix_v_q4;
+                    tev_pix_z   <= pix_z_new;
 
-                uram_wcolor <= pack_efb_col(is_rgba6, bl_r, bl_g, bl_b, bl_a, dst_raw_c24, bp_color_update, bp_alpha_update);
-                uram_wz     <= pix_z_final;
+                    be_px          <= cur_px;
+                    be_py          <= py;
+                    be_pix_z       <= pix_z_new;
+                    be_dst_rgb     <= dst_rgb_lat;
+                    be_dst_raw_c24 <= dst_raw_c24;
+                    be_dst_z       <= dst_z_lat;
+                    be_dst_a       <= dst_a_lat;
 
-                if (early_z_active) begin
-                    if (row_done_after_pix && (py < max_y)) begin
-                        py     <= py + 10'd1;
-                        px     <= min_x;
-                        e0_row <= e0_row + de0_dy; e1_row <= e1_row + de1_dy; e2_row <= e2_row + de2_dy; z_row <= z_row + dz_dy;
-                        e0_cur <= e0_row + de0_dy; e1_cur <= e1_row + de1_dy; e2_cur <= e2_row + de2_dy; z_cur <= z_row + dz_dy;
+                    if (early_z_active) begin
+                        if (row_done_after_pix && (py < max_y)) begin
+                            py     <= py + 10'd1;
+                            px     <= min_x;
+                            e0_row <= e0_row + de0_dy; e1_row <= e1_row + de1_dy; e2_row <= e2_row + de2_dy; z_row <= z_row + dz_dy;
+                            e0_cur <= e0_row + de0_dy; e1_cur <= e1_row + de1_dy; e2_cur <= e2_row + de2_dy; z_cur <= z_row + dz_dy;
+                        end
+                    end else if (px >= max_x) begin
+                        if (py < max_y) begin
+                            py     <= py + 10'd1;
+                            px     <= min_x;
+                            e0_row <= e0_row + de0_dy; e1_row <= e1_row + de1_dy; e2_row <= e2_row + de2_dy; z_row <= z_row + dz_dy;
+                            e0_cur <= e0_row + de0_dy; e1_cur <= e1_row + de1_dy; e2_cur <= e2_row + de2_dy; z_cur <= z_row + dz_dy;
+                        end
+                    end else begin
+                        px     <= px + 10'd1;
+                        e0_cur <= e0_cur + de0_dx; e1_cur <= e1_cur + de1_dx; e2_cur <= e2_cur + de2_dx; z_cur <= z_cur + dz_dx;
                     end
-                end else if (px >= max_x) begin
-                    if (py < max_y) begin
-                        py     <= py + 10'd1;
-                        px     <= min_x;
-                        e0_row <= e0_row + de0_dy; e1_row <= e1_row + de1_dy; e2_row <= e2_row + de2_dy; z_row <= z_row + dz_dy;
-                        e0_cur <= e0_row + de0_dy; e1_cur <= e1_row + de1_dy; e2_cur <= e2_row + de2_dy; z_cur <= z_row + dz_dy;
-                    end
-                end else begin
-                    px     <= px + 10'd1;
-                    e0_cur <= e0_cur + de0_dx; e1_cur <= e1_cur + de1_dx; e2_cur <= e2_cur + de2_dx; z_cur <= z_cur + dz_dx;
                 end
             end
 
@@ -2225,6 +2201,29 @@ module flipper_gx_efb
 
             default: ;
         endcase
+        // Concurrent Backend Pixel Datapath (TEV capture + Blend/Write)
+        if (be_st == BE_TEV_WAIT && tev_out_valid && tev_out_alpha_pass && late_z_pass_c) begin
+            tev_r_lat   <= tev_out_r;
+            tev_g_lat   <= tev_out_g;
+            tev_b_lat   <= tev_out_b;
+            tev_a_lat   <= tev_out_a;
+            pix_z_final <= late_z_val_c;
+        end else if (be_st == BE_BLEND_WR) begin
+            logic [7:0] bl_r, bl_g, bl_b, bl_a;
+            if (!blend_en && logic_en) begin
+                bl_r = logic_op8(tev_r_lat, be_dst_rgb[23:16], logic_op);
+                bl_g = logic_op8(tev_g_lat, be_dst_rgb[15:8],  logic_op);
+                bl_b = logic_op8(tev_b_lat, be_dst_rgb[7:0],   logic_op);
+            end else begin
+                bl_r = blend_ch(tev_r_lat, be_dst_rgb[23:16], tev_a_lat, be_dst_a, blend_en, blend_sub, blend_src_f, blend_dst_f);
+                bl_g = blend_ch(tev_g_lat, be_dst_rgb[15:8],  tev_a_lat, be_dst_a, blend_en, blend_sub, blend_src_f, blend_dst_f);
+                bl_b = blend_ch(tev_b_lat, be_dst_rgb[7:0],   tev_a_lat, be_dst_a, blend_en, blend_sub, blend_src_f, blend_dst_f);
+            end
+            bl_a = bp_const_alpha_en ? bp_const_alpha : tev_a_lat;
+
+            uram_wcolor <= pack_efb_col(is_rgba6, bl_r, bl_g, bl_b, bl_a, be_dst_raw_c24, bp_color_update, bp_alpha_update);
+            uram_wz     <= pix_z_final;
+        end
     end
 
     // -------------------------------------------------------------------------
@@ -2259,6 +2258,7 @@ module flipper_gx_efb
             pix_u_q4[tc_pipe_idx] <= u_sum[39:16];
             pix_v_q4[tc_pipe_idx] <= v_sum[39:16];
         end
+
     end
 
 endmodule

@@ -400,7 +400,7 @@ module flipper_dsp (
                         aid_dma_addr <= {1'b0, aid_cur_addr};
                     end else if (aid_dma_req && aid_dma_ready) begin
                         aid_dma_req     <= 1'b0;
-                        aid_need_sample <= 1'b0;
+                        aid_need_sample <= ai_sample_tick;
                         // GC AI DMA stores Big-Endian signed 16-bit stereo: [31:16]=L, [15:0]=R
                         audio_l         <= $signed(aid_dma_rdata[31:16]);
                         audio_r         <= $signed(aid_dma_rdata[15:0]);

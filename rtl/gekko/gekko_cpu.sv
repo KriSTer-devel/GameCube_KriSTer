@@ -2243,8 +2243,7 @@ module gekko_cpu
     // =========================================================================
     // 10. MEM Stage: 32KB 2-Way WB L1 D$ Hit/Miss, Store-Forwarding, BRAM Controls
     // =========================================================================
-    wire        mem_snp_coll = cache_inval_all ||
-                               (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == mem_pa[24:5])) ||
+    wire        mem_snp_coll = (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == mem_pa[24:5])) ||
                                (snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == mem_pa[24:5])) ||
                                (snp_dc_inv_any && (snp_dc_inv_pa == mem_pa[24:5]));
     wire        mem_dc_elig  = mem_is_mem1_cached && !mem_snp_coll && dc_scrub_done;
@@ -2378,10 +2377,9 @@ module gekko_cpu
 
     // L1 D$ burst write & commit conditions
     wire dc_burst_wr_now = (bus_owner == BO_DC_MISS) && ic_burst_valid && !dc_fill_cancel &&
-                           !cache_inval_all &&
                            !(dma_snoop_en   && (dma_snoop_addr[24:5] == dc_fill_pa[24:5])) &&
                            !(di_ic_inval_en && (di_ic_inval_addr     == dc_fill_pa[24:5]));
-    wire dc_fill_ok      = !dc_fill_cancel && !cache_inval_all && (dc_fill_seen == 4'b1111) &&
+    wire dc_fill_ok      = !dc_fill_cancel && (dc_fill_seen == 4'b1111) &&
                            !(snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == dc_fill_pa[24:5])) &&
                            !(snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == dc_fill_pa[24:5])) &&
                            !(snp_dc_inv_any && (snp_dc_inv_pa == dc_fill_pa[24:5])) &&
@@ -2391,8 +2389,7 @@ module gekko_cpu
                            dc_fill_ok && dc_scrub_done && !snp_dc_inv_any && !mm_tag_inval_any;
 
     // Multi-word D$ hit wires (used in MM_MULTI_DC_CHK)
-    wire multi_snp_coll = cache_inval_all ||
-                          (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == multi_pa[24:5])) ||
+    wire multi_snp_coll = (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == multi_pa[24:5])) ||
                           (snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == multi_pa[24:5])) ||
                           (snp_dc_inv_any && (snp_dc_inv_pa == multi_pa[24:5]));
     wire multi_hit_w0   = !multi_snp_coll && dc_scrub_done && (dc_t_a_rd0 == {dc_epoch, multi_pa[24:14]});
@@ -2996,42 +2993,35 @@ module gekko_cpu
             snp_chk_ic_only <= snp_issue_ic_only;
             snp_chk_pa      <= snp_issue_pa;
 
+            // cache_inval_all (l2_di_ic_inval_all) invalidates I$/BTB only; WB L1 D$ is snooped 1/cyc via Port B
             if (cache_inval_all) begin
-                dc_dirty_wr_we       <= 2'b00;
-                dc_dirty_grp         <= 64'd0;
-                mm_tag_inval_w0      <= 1'b0;
-                mm_tag_inval_w1      <= 1'b0;
                 ic_victim_inval_pend <= 1'b0;
                 ic_fill_cancel       <= 1'b1;
-                dc_fill_cancel       <= 1'b1;
-                reserve_valid        <= 1'b0;
             end else begin
-                if (snp_chk_v) begin
-                    if (!ic_clear_all && ic_scrub_done) begin
-                        if (ic_t_b_rd0 == {ic_epoch, snp_chk_pa[24:14]}) snp_ic_inv_w0 <= 1'b1;
-                        if (ic_t_b_rd1 == {ic_epoch, snp_chk_pa[24:14]}) snp_ic_inv_w1 <= 1'b1;
-                        snp_ic_inv_pa <= snp_chk_pa;
-                    end
-                    if (!snp_chk_ic_only && dc_scrub_done) begin
-                        if (dc_t_b_rd0 == {dc_epoch, snp_chk_pa[24:14]}) snp_dc_inv_w0 <= 1'b1;
-                        if (dc_t_b_rd1 == {dc_epoch, snp_chk_pa[24:14]}) snp_dc_inv_w1 <= 1'b1;
-                        snp_dc_inv_pa <= snp_chk_pa;
-                        if (reserve_valid && (reserve_addr[24:5] == snp_chk_pa))
-                            reserve_valid <= 1'b0;
-                    end
+                if (snp_chk_v && !ic_clear_all && ic_scrub_done) begin
+                    if (ic_t_b_rd0 == {ic_epoch, snp_chk_pa[24:14]}) snp_ic_inv_w0 <= 1'b1;
+                    if (ic_t_b_rd1 == {ic_epoch, snp_chk_pa[24:14]}) snp_ic_inv_w1 <= 1'b1;
+                    snp_ic_inv_pa <= snp_chk_pa;
                 end
-                // Cancel in-flight fills if snoop/DI/icbi hits the filling line
                 if (bus_owner == BO_IC_MISS && (
                     (snp_issue_v    && (snp_issue_pa  == ic_fill_pa[24:5])) ||
                     (snp_chk_v      && (snp_chk_pa    == ic_fill_pa[24:5])) ||
                     (snp_ic_inv_any && (snp_ic_inv_pa == ic_fill_pa[24:5]))))
                     ic_fill_cancel <= 1'b1;
-                if ((bus_owner == BO_DC_MISS || mm_st == MM_DC_COMMIT) && (
-                    (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == dc_fill_pa[24:5])) ||
-                    (snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == dc_fill_pa[24:5])) ||
-                    (snp_dc_inv_any && (snp_dc_inv_pa == dc_fill_pa[24:5]))))
-                    dc_fill_cancel <= 1'b1;
             end
+            // Always process Port B D$ snoops and in-flight D$ fill cancellations (never masked by I$ inval_all!)
+            if (snp_chk_v && !snp_chk_ic_only && dc_scrub_done) begin
+                if (dc_t_b_rd0 == {dc_epoch, snp_chk_pa[24:14]}) snp_dc_inv_w0 <= 1'b1;
+                if (dc_t_b_rd1 == {dc_epoch, snp_chk_pa[24:14]}) snp_dc_inv_w1 <= 1'b1;
+                snp_dc_inv_pa <= snp_chk_pa;
+                if (reserve_valid && (reserve_addr[24:5] == snp_chk_pa))
+                    reserve_valid <= 1'b0;
+            end
+            if ((bus_owner == BO_DC_MISS || mm_st == MM_DC_COMMIT) && (
+                (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == dc_fill_pa[24:5])) ||
+                (snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == dc_fill_pa[24:5])) ||
+                (snp_dc_inv_any && (snp_dc_inv_pa == dc_fill_pa[24:5]))))
+                dc_fill_cancel <= 1'b1;
 
             // Track burst beats during active I$ / D$ fills (victim already invalidated at fill launch!)
             if (ic_burst_wr_now) begin
