@@ -4242,6 +4242,15 @@ module gekko_cpu
                             if (!mm_beat[0]) mem_wval    <= qnt_out;
                             else             mem_hi_word <= qnt_out;
                             mem_psq_type <= 3'd0; // Mark already quantized!
+                            // Refresh EX->MEM precomputed fast-store / stall flags for MM_DC_REDO -> MM_IDLE!
+                            begin : b_psq_quant_refresh
+                                logic q_fp64_ok, q_fast_st;
+                                q_fp64_ok = mem_is_fp64 && (mem_sz == 3'd4) && (mem_pa[2:0] == 3'd0) && !mem_spans_dw;
+                                q_fast_st = mem_is_mem1_cached && !mem_spans_dw && !(mem_is_fp64 && !q_fp64_ok);
+                                mem_fast_dc_st_elig_q    <= q_fast_st;
+                                mem_idle_always_stall_q  <= !q_fast_st;
+                                mem_idle_stall_on_miss_q <= q_fast_st;
+                            end
                             if (mem_is_lcache)
                                 mm_st <= MM_LC_WR_LO;
                             else if (mem_is_wgp)
