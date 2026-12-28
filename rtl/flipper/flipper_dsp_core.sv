@@ -149,6 +149,24 @@ module gc_dsp_bram_2kx16 (
     end
 endmodule
 
+module gc_dsp_stack_16x16 (
+    input  logic        clk,
+    input  logic        we,
+    input  logic [3:0]  waddr,
+    input  logic [15:0] wdata,
+    input  logic [3:0]  raddr,
+    output logic [15:0] rdata
+);
+    (* ram_style = "distributed" *) logic [15:0] mem [0:15];
+    initial begin
+        for (int ii = 0; ii < 16; ii = ii + 1) mem[ii] = 16'd0;
+    end
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+    end
+    assign rdata = mem[raddr];
+endmodule
+
 module flipper_dsp_core (
     input  logic        clk,
     input  logic        rst_n,
@@ -216,8 +234,18 @@ module flipper_dsp_core (
     logic [15:0] ar [0:3];
     logic [15:0] ix [0:3];
     logic [15:0] wr [0:3];
-    logic [15:0] st_mem [0:3][0:15];
-    logic [3:0]  st_sp  [0:3];
+    // DSP-1: 4x 16x16 SDP LUTRAM stacks (~48 LUTRAMs, 0 FFs, 0 BRAM, 0 RTGT-1)
+    logic        st_we    [0:3];
+    logic [3:0]  st_waddr [0:3];
+    logic [15:0] st_wdata [0:3];
+    logic [3:0]  st_raddr [0:3];
+    logic [15:0] st_rdata [0:3];
+    logic [3:0]  st_sp    [0:3];
+
+    gc_dsp_stack_16x16 u_st0 (.clk(clk), .we(st_we[0]), .waddr(st_waddr[0]), .wdata(st_wdata[0]), .raddr(st_raddr[0]), .rdata(st_rdata[0]));
+    gc_dsp_stack_16x16 u_st1 (.clk(clk), .we(st_we[1]), .waddr(st_waddr[1]), .wdata(st_wdata[1]), .raddr(st_raddr[1]), .rdata(st_rdata[1]));
+    gc_dsp_stack_16x16 u_st2 (.clk(clk), .we(st_we[2]), .waddr(st_waddr[2]), .wdata(st_wdata[2]), .raddr(st_raddr[2]), .rdata(st_rdata[2]));
+    gc_dsp_stack_16x16 u_st3 (.clk(clk), .we(st_we[3]), .waddr(st_waddr[3]), .wdata(st_wdata[3]), .raddr(st_raddr[3]), .rdata(st_rdata[3]));
 
     logic [15:0] cr;         // Reg 0x12: CR (config/page reg; bits 7:0 = LRS/SRS page)
     logic [15:0] sr;         // Reg 0x13: SR
@@ -299,7 +327,7 @@ module flipper_dsp_core (
             5'd0, 5'd1, 5'd2, 5'd3:     return ar[r[1:0]];
             5'd4, 5'd5, 5'd6, 5'd7:     return ix[r[1:0]];
             5'd8, 5'd9, 5'd10, 5'd11:   return wr[r[1:0]];
-            5'd12, 5'd13, 5'd14, 5'd15: return (st_sp[r[1:0]] != 4'd0) ? st_mem[r[1:0]][st_sp[r[1:0]] - 4'd1] : 16'd0;
+            5'd12, 5'd13, 5'd14, 5'd15: return (st_sp[r[1:0]] != 4'd0) ? st_rdata[r[1:0]] : 16'd0;
             5'd16: return {{8{ac[0][39]}}, ac[0][39:32]};
             5'd17: return {{8{ac[1][39]}}, ac[1][39:32]};
             5'd18: return cr;
@@ -479,13 +507,20 @@ module flipper_dsp_core (
     logic [15:0] ext_ls_wr_val;
     logic        ext_ar3_agu_pend;
     logic        ext_ar3_agu_add;
-    logic        ext_ar3_slot_is_3; // 0 -> bl_val[1] (LS/SL), 1 -> bl_val[3] (LD/LDAX)
 
-    // 4-slot Parallel EXT Backlog (committed atomically right after Main ALU!)
-    logic        bl_en   [0:3];
-    logic [4:0]  bl_reg  [0:3];
-    logic [15:0] bl_val  [0:3];
-    logic        bl_ext  [0:3]; // ConditionalExtendAccum for L/LN into ACM!
+    // DSP-1: Typed Parallel EXT Backlog (EXT only ever writes AR0..3, AX0..1, AC0..1!)
+    logic        ext_ar0_en;
+    logic [1:0]  ext_ar0_idx;
+    logic [15:0] ext_ar0_val;
+    logic        ext_ar3_en;
+    logic [15:0] ext_ar3_val;
+    logic        ext_d0_en;
+    logic [2:0]  ext_d0_reg;  // 0..3: ax_l0/1, ax_h0/1; 4..5: ac0/1.l; 6..7: ac0/1.m
+    logic [15:0] ext_d0_val;
+    logic        ext_d0_ext;  // ConditionalExtendAccum for L/LN into ACM
+    logic        ext_d1_en;
+    logic [1:0]  ext_d1_reg;  // 0..3: ax_l0/1, ax_h0/1
+    logic [15:0] ext_d1_val;
 
     // Accelerator sub-context
     logic        acc_is_raw;
@@ -630,6 +665,222 @@ module flipper_dsp_core (
         else                  agu_res = nar[15:0];
     end
 
+    // =========================================================================
+    // 5c. DSP-1: Hardware Loop Check, Accelerator Sample Decode, Shared WB &
+    //     4x 16x16 LUTRAM Stack Port Control
+    // =========================================================================
+    logic        loop_match_c, loop_repeat_c, loop_end_pop_c;
+    logic [15:0] eff_next_pc_c;
+    logic [3:0]  sp0_eff_c;
+    logic        is_ret_rti_c;
+
+    assign is_ret_rti_c   = ((op1 & 16'hFFF0) == 16'h02D0) || ((op1 & 16'hFFF0) == 16'h02F0);
+    assign loop_match_c   = (st_sp[2] != 4'd0) && (st_sp[3] != 4'd0) && ((next_pc - 16'd1) == st_rdata[2]);
+    assign loop_repeat_c  = loop_match_c && (st_rdata[3] > 16'd1);
+    assign loop_end_pop_c = loop_match_c && (st_rdata[3] <= 16'd1);
+    assign sp0_eff_c      = loop_end_pop_c ? (st_sp[0] - 4'd1) : st_sp[0];
+    assign eff_next_pc_c  = loop_repeat_c  ? st_rdata[0]       : next_pc;
+
+    assign st_raddr[0] = (loop_end_pop_c && is_ret_rti_c) ? (st_sp[0] - 4'd2) : (st_sp[0] - 4'd1);
+    assign st_raddr[1] = st_sp[1] - 4'd1;
+    assign st_raddr[2] = st_sp[2] - 4'd1;
+    assign st_raddr[3] = st_sp[3] - 4'd1;
+
+    // Shared Accelerator raw-sample extract & ADPCM/PCM16/PCM8 saturate
+    logic [15:0]        acc_raw_samp_c;
+    logic signed [15:0] acc_sat16_c;
+    logic               acc_wb_need_pred_c;
+
+    always_comb begin
+        logic [7:0]  b_val;
+        logic [3:0]  n_val;
+        logic signed [35:0] iir36, sum36;
+        logic signed [31:0] g32;
+
+        b_val = 8'd0;
+        n_val = 4'd0;
+        case (acc_fmt[1:0])
+            2'd0: begin
+                case (acc_curr[2:1])
+                    2'd0: b_val = mem_rdata[31:24];
+                    2'd1: b_val = mem_rdata[23:16];
+                    2'd2: b_val = mem_rdata[15:8];
+                    2'd3: b_val = mem_rdata[7:0];
+                endcase
+                n_val          = acc_curr[0] ? b_val[3:0] : b_val[7:4];
+                acc_raw_samp_c = {12'd0, n_val};
+            end
+            2'd1: begin
+                case (acc_curr[1:0])
+                    2'd0: b_val = mem_rdata[31:24];
+                    2'd1: b_val = mem_rdata[23:16];
+                    2'd2: b_val = mem_rdata[15:8];
+                    2'd3: b_val = mem_rdata[7:0];
+                endcase
+                acc_raw_samp_c = {{8{b_val[7]}}, b_val};
+            end
+            default: begin
+                acc_raw_samp_c = acc_curr[0] ? mem_rdata[15:0] : mem_rdata[31:16];
+            end
+        endcase
+
+        iir36 = 36'sd1024 + $signed({{4{acc_p1_r[31]}}, acc_p1_r}) + $signed({{4{acc_p2_r[31]}}, acc_p2_r});
+        sum36 = $signed({{4{acc_p0_r[31]}}, acc_p0_r}) + ($signed(iir36) >>> 11);
+        g32   = acc_p0_r >>> acc_gshift_r;
+        if (acc_is_adpcm_r) begin
+            if (sum36 > 36'sd32767)       acc_sat16_c = 16'sd32767;
+            else if (sum36 < -36'sd32768) acc_sat16_c = -16'sd32768;
+            else                          acc_sat16_c = sum36[15:0];
+        end else if (acc_fmt == 16'h000A) begin
+            acc_sat16_c = $signed(acc_raw_lat);
+        end else if (acc_fmt == 16'h0019) begin
+            acc_sat16_c = $signed({acc_raw_lat[7:0], 8'd0});
+        end else begin
+            if (g32 > 32'sd32767)       acc_sat16_c = 16'sd32767;
+            else if (g32 < -32'sd32768) acc_sat16_c = -16'sd32768;
+            else                        acc_sat16_c = g32[15:0];
+        end
+
+        acc_wb_need_pred_c = acc_is_adpcm_r &&
+                             !((acc_end[3:0] == 4'h0) && ((acc_curr + 32'd1) == acc_end)) &&
+                             !((acc_end[3:0] == 4'h1) && ((acc_curr + 32'd1) == (acc_end - 32'd1))) &&
+                             (((acc_curr + 32'd1) & 32'h0000_000F) == 32'd0);
+    end
+
+    // Single Shared General Register Writeback Bus (replaces all non-EXT do_reg_write calls)
+    logic        wb_en;
+    logic [4:0]  wb_reg;
+    logic [15:0] wb_val;
+    logic        wb_cond_ext;
+    logic        core_run_c;
+
+    assign core_run_c = rst_n && !dsp_reset && !dsp_halt && !halted_internal &&
+                        !(dma_active && (state == ST_FETCH_ADDR || state == ST_DMA_RUN));
+
+    always_comb begin
+        logic [15:0] dm_v;
+        wb_en       = 1'b0;
+        wb_reg      = 5'd0;
+        wb_val      = 16'd0;
+        wb_cond_ext = 1'b0;
+        dm_v        = (mem_rd_addr[15:12] == 4'h1) ? drom_rdata :
+                      (mem_rd_addr[15:12] == 4'h0) ? dram_rdata : 16'd0;
+
+        if (core_run_c) begin
+            case (state)
+                ST_EXEC: begin
+                    if (!if_skip_next) begin
+                        if ((op1 & 16'hFFE0) == 16'h0080) begin
+                            // LRI $D, #imm16
+                            wb_en = 1'b1; wb_reg = op1[4:0]; wb_val = op2; wb_cond_ext = 1'b1;
+                        end else if ((op1 & 16'hF800) == 16'h0800) begin
+                            // LRIS $(0x18+D), #imm8
+                            wb_en = 1'b1; wb_reg = {2'b11, op1[10:8]}; wb_val = {{8{op1[7]}}, op1[7:0]}; wb_cond_ext = 1'b1;
+                        end else if ((op1 & 16'hFC00) == 16'h1C00) begin
+                            // MRR $D, $S
+                            wb_en = 1'b1; wb_reg = op1[9:5]; wb_val = reg_read_noside(op1[4:0]); wb_cond_ext = 1'b1;
+                        end
+                    end
+                end
+                ST_MEM_WAIT: begin
+                    if (mem_rd_addr[15:12] == 4'hF &&
+                        !(mem_rd_addr == 16'hFFDD && !acc_reads_stopped) &&
+                        !(mem_rd_addr == 16'hFFD3)) begin
+                        wb_en       = 1'b1;
+                        wb_reg      = mem_rd_dst;
+                        wb_val      = (mem_rd_addr == 16'hFFDD) ? 16'd0 : dmem_mmio_rdata;
+                        wb_cond_ext = mem_rd_extend;
+                    end
+                end
+                ST_MEM2_WAIT: begin
+                    wb_en = 1'b1; wb_reg = mem_rd_dst; wb_val = dm_v; wb_cond_ext = mem_rd_extend;
+                end
+                ST_IMEM2_WAIT: begin
+                    wb_en = 1'b1; wb_reg = mem_rd_dst; wb_val = fetch_word; wb_cond_ext = mem_rd_extend;
+                end
+                ST_ACC_WAIT: begin
+                    if (mem_ready && acc_is_raw && !acc_return_to_ext) begin
+                        wb_en = 1'b1; wb_reg = mem_rd_dst; wb_val = acc_raw_samp_c; wb_cond_ext = mem_rd_extend;
+                    end
+                end
+                ST_ACC_WB: begin
+                    if (!acc_wb_need_pred_c && !acc_return_to_ext) begin
+                        wb_en = 1'b1; wb_reg = mem_rd_dst; wb_val = acc_sat16_c; wb_cond_ext = mem_rd_extend;
+                    end
+                end
+                ST_ACC_PRED_WAIT: begin
+                    if (mem_ready && !acc_return_to_ext) begin
+                        wb_en = 1'b1; wb_reg = mem_rd_dst; wb_val = acc_val_lat; wb_cond_ext = mem_rd_extend;
+                    end
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    // Write port control for the 4x 16x16 LUTRAM stacks
+    always_comb begin
+        logic [15:0] loop_cnt_v;
+        for (int k = 0; k < 4; k++) begin
+            st_we[k]    = 1'b0;
+            st_waddr[k] = 4'd0;
+            st_wdata[k] = 16'd0;
+        end
+        loop_cnt_v = 16'd0;
+
+        if (core_run_c) begin
+            if (state == ST_FETCH_ADDR) begin
+                if (!if_skip_next && !skip_loop_zero &&
+                    ((dsp_pi_int && sr[SR_EXT]) ||
+                     (exc_acc_ovf_pend && sr[SR_INT]) ||
+                     (exc_raw_wr_pend  && sr[SR_INT]) ||
+                     (exc_raw_rd_pend  && sr[SR_INT]))) begin
+                    st_we[0] = 1'b1; st_waddr[0] = st_sp[0]; st_wdata[0] = pc;
+                    st_we[1] = 1'b1; st_waddr[1] = st_sp[1]; st_wdata[1] = sr;
+                end
+            end else if (state == ST_EXEC) begin
+                if (loop_repeat_c) begin
+                    st_we[3] = 1'b1; st_waddr[3] = st_sp[3] - 4'd1; st_wdata[3] = st_rdata[3] - 16'd1;
+                end
+                if (!if_skip_next) begin
+                    if ((op1 & 16'hFFE0) == 16'h0040 || (op1 & 16'hFFE0) == 16'h0060) begin
+                        // LOOP / BLOOP
+                        loop_cnt_v = reg_read_noside(op1[4:0]);
+                        if (loop_cnt_v != 16'd0) begin
+                            st_we[0] = 1'b1; st_waddr[0] = sp0_eff_c; st_wdata[0] = next_pc;
+                            st_we[2] = 1'b1; st_waddr[2] = st_sp[2];  st_wdata[2] = op1[5] ? op2 : next_pc;
+                            st_we[3] = 1'b1; st_waddr[3] = st_sp[3];  st_wdata[3] = loop_cnt_v;
+                        end
+                    end else if ((op1 & 16'hFF00) == 16'h1000 || (op1 & 16'hFF00) == 16'h1100) begin
+                        // LOOPI / BLOOPI
+                        if (op1[7:0] != 8'd0) begin
+                            st_we[0] = 1'b1; st_waddr[0] = sp0_eff_c; st_wdata[0] = next_pc;
+                            st_we[2] = 1'b1; st_waddr[2] = st_sp[2];  st_wdata[2] = op1[8] ? op2 : next_pc;
+                            st_we[3] = 1'b1; st_waddr[3] = st_sp[3];  st_wdata[3] = {8'd0, op1[7:0]};
+                        end
+                    end else if ((op1 & 16'hFFF0) == 16'h02B0) begin
+                        // CALLcc
+                        if (cond_true(op1[3:0], sr)) begin
+                            st_we[0] = 1'b1; st_waddr[0] = sp0_eff_c; st_wdata[0] = eff_next_pc_c;
+                        end
+                    end else if ((op1 & 16'hFF00) == 16'h1700 && op1[4]) begin
+                        // CALLRcc
+                        if (cond_true(op1[3:0], sr)) begin
+                            st_we[0] = 1'b1; st_waddr[0] = sp0_eff_c; st_wdata[0] = eff_next_pc_c;
+                        end
+                    end
+                end
+            end
+
+            // Shared WB stack push (regs 12..15 = ST0..ST3)
+            if (wb_en && (wb_reg[4:2] == 3'b011)) begin
+                st_we[wb_reg[1:0]]    = 1'b1;
+                st_waddr[wb_reg[1:0]] = st_sp[wb_reg[1:0]];
+                st_wdata[wb_reg[1:0]] = wb_val;
+            end
+        end
+    end
+
     // Fetch / IMEM read mux
     logic [15:0] fetch_word;
     logic [15:0] fetch_pc_lat;
@@ -697,44 +948,7 @@ module flipper_dsp_core (
         dram_wdata = core_dram_wdata;
     end
 
-    // Register Write Task (with optional ConditionalExtendAccum for SET40 mode!)
-    task automatic do_reg_write(input logic [4:0] r, input logic [15:0] val, input logic cond_ext);
-        case (r)
-            5'd0, 5'd1, 5'd2, 5'd3: ar[r[1:0]] <= val;
-            5'd4, 5'd5, 5'd6, 5'd7: ix[r[1:0]] <= val;
-            5'd8, 5'd9, 5'd10, 5'd11: wr[r[1:0]] <= val;
-            5'd12, 5'd13, 5'd14, 5'd15: begin
-                st_mem[r[1:0]][st_sp[r[1:0]]] <= val;
-                st_sp[r[1:0]] <= st_sp[r[1:0]] + 4'd1;
-            end
-            5'd16: ac[0][39:32] <= val[7:0];
-            5'd17: ac[1][39:32] <= val[7:0];
-            5'd18: cr           <= val;
-            5'd19: sr           <= val & 16'hFEFF; // bit 8 always 0
-            5'd20: prod_l       <= val;
-            5'd21: prod_m1      <= val;
-            5'd22: prod_h       <= {8'd0, val[7:0]};
-            5'd23: prod_m2      <= val;
-            5'd24: ax_l[0]      <= val;
-            5'd25: ax_l[1]      <= val;
-            5'd26: ax_h[0]      <= val;
-            5'd27: ax_h[1]      <= val;
-            5'd28: ac[0][15:0]  <= val;
-            5'd29: ac[1][15:0]  <= val;
-            5'd30: begin
-                if (cond_ext && sr[SR_S40])
-                    ac[0] <= {{8{val[15]}}, val, 16'd0};
-                else
-                    ac[0][31:16] <= val;
-            end
-            5'd31: begin
-                if (cond_ext && sr[SR_S40])
-                    ac[1] <= {{8{val[15]}}, val, 16'd0};
-                else
-                    ac[1][31:16] <= val;
-            end
-        endcase
-    endtask
+    // (General register writes consolidated into single shared WB bus above)
 
     // Pop stack if a register read touched ST0..ST3
     task automatic maybe_pop_stack(input logic [4:0] r);
@@ -873,14 +1087,24 @@ module flipper_dsp_core (
                 ix[i]    <= 16'd0;
                 wr[i]    <= 16'hFFFF;
                 st_sp[i] <= 4'd0;
-                bl_en[i] <= 1'b0;
             end
+            ext_ar0_en        <= 1'b0;
+            ext_ar0_idx       <= 2'd0;
+            ext_ar0_val       <= 16'd0;
+            ext_ar3_en        <= 1'b0;
+            ext_ar3_val       <= 16'd0;
+            ext_d0_en         <= 1'b0;
+            ext_d0_reg        <= 3'd0;
+            ext_d0_val        <= 16'd0;
+            ext_d0_ext        <= 1'b0;
+            ext_d1_en         <= 1'b0;
+            ext_d1_reg        <= 2'd0;
+            ext_d1_val        <= 16'd0;
             ext_ls_wr_pend    <= 1'b0;
             ext_ls_wr_addr    <= 16'd0;
             ext_ls_wr_val     <= 16'd0;
             ext_ar3_agu_pend  <= 1'b0;
             ext_ar3_agu_add   <= 1'b0;
-            ext_ar3_slot_is_3 <= 1'b0;
             cr                <= 16'h00FF;
             sr                <= 16'h0000;
             prod_l            <= 16'd0; prod_m1 <= 16'd0; prod_h <= 16'd0; prod_m2 <= 16'd0;
@@ -940,8 +1164,12 @@ module flipper_dsp_core (
                 halted_internal   <= 1'b0;
                 for (int i = 0; i < 4; i++) begin
                     ar[i] <= 16'd0; ix[i] <= 16'd0; wr[i] <= 16'hFFFF;
-                    st_sp[i] <= 4'd0; bl_en[i] <= 1'b0;
+                    st_sp[i] <= 4'd0;
                 end
+                ext_ar0_en        <= 1'b0;
+                ext_ar3_en        <= 1'b0;
+                ext_d0_en         <= 1'b0;
+                ext_d1_en         <= 1'b0;
                 ext_ls_wr_pend    <= 1'b0;
                 ext_ar3_agu_pend  <= 1'b0;
                 cr                <= 16'h00FF;
@@ -1053,8 +1281,8 @@ module flipper_dsp_core (
                         // Vector 7 (ExternalInterrupt) is gated ONLY by sr[SR_EXT] (bit 11), NOT sr[SR_INT]!
                         // Verified against Wind Waker ww_jaudio.bin (0058:1203 clears SR[9], 002C/06D5:1305 sets SR[11]).
                         if (!if_skip_next && !skip_loop_zero && dsp_pi_int && sr[SR_EXT]) begin
-                            st_mem[0][st_sp[0]] <= pc; st_sp[0] <= st_sp[0] + 4'd1;
-                            st_mem[1][st_sp[1]] <= sr; st_sp[1] <= st_sp[1] + 4'd1;
+                            st_sp[0]       <= st_sp[0] + 4'd1;
+                            st_sp[1]       <= st_sp[1] + 4'd1;
                             sr[SR_EXT]     <= 1'b0;
                             dsp_pi_int_ack <= 1'b1;
                             pc             <= 16'h000E;
@@ -1064,8 +1292,8 @@ module flipper_dsp_core (
                             state          <= ST_FETCH_BRAM;
                         end else if (!if_skip_next && !skip_loop_zero && exc_acc_ovf_pend && sr[SR_INT]) begin
                             exc_acc_ovf_pend <= 1'b0;
-                            st_mem[0][st_sp[0]] <= pc; st_sp[0] <= st_sp[0] + 4'd1;
-                            st_mem[1][st_sp[1]] <= sr; st_sp[1] <= st_sp[1] + 4'd1;
+                            st_sp[0]       <= st_sp[0] + 4'd1;
+                            st_sp[1]       <= st_sp[1] + 4'd1;
                             sr[SR_INT]     <= 1'b0;
                             pc             <= 16'h000A;
                             core_iram_addr <= 12'h00A;
@@ -1074,8 +1302,8 @@ module flipper_dsp_core (
                             state          <= ST_FETCH_BRAM;
                         end else if (!if_skip_next && !skip_loop_zero && exc_raw_wr_pend && sr[SR_INT]) begin
                             exc_raw_wr_pend <= 1'b0;
-                            st_mem[0][st_sp[0]] <= pc; st_sp[0] <= st_sp[0] + 4'd1;
-                            st_mem[1][st_sp[1]] <= sr; st_sp[1] <= st_sp[1] + 4'd1;
+                            st_sp[0]       <= st_sp[0] + 4'd1;
+                            st_sp[1]       <= st_sp[1] + 4'd1;
                             sr[SR_INT]     <= 1'b0;
                             pc             <= 16'h0008;
                             core_iram_addr <= 12'h008;
@@ -1084,8 +1312,8 @@ module flipper_dsp_core (
                             state          <= ST_FETCH_BRAM;
                         end else if (!if_skip_next && !skip_loop_zero && exc_raw_rd_pend && sr[SR_INT]) begin
                             exc_raw_rd_pend <= 1'b0;
-                            st_mem[0][st_sp[0]] <= pc; st_sp[0] <= st_sp[0] + 4'd1;
-                            st_mem[1][st_sp[1]] <= sr; st_sp[1] <= st_sp[1] + 4'd1;
+                            st_sp[0]       <= st_sp[0] + 4'd1;
+                            st_sp[1]       <= st_sp[1] + 4'd1;
                             sr[SR_INT]     <= 1'b0;
                             pc             <= 16'h0006;
                             core_iram_addr <= 12'h006;
@@ -1141,41 +1369,38 @@ module flipper_dsp_core (
                     // ---------------------------------------------------------
                     ST_EXT_PRE: begin
                         ext = get_ext_op(op1);
-                        for (int i = 0; i < 4; i++) begin
-                            bl_en[i]  <= 1'b0;
-                            bl_ext[i] <= 1'b0;
-                        end
+                        ext_ar0_en       <= 1'b0;
+                        ext_ar3_en       <= 1'b0;
+                        ext_d0_en        <= 1'b0;
+                        ext_d0_ext       <= 1'b0;
+                        ext_d1_en        <= 1'b0;
                         ext_need_r2      <= 1'b0;
                         ext_ls_wr_pend   <= 1'b0;
                         ext_ar3_agu_pend <= 1'b0;
 
                         if ((ext & 8'hFC) == 8'h04) begin
                             // DR $arR
-                            bl_en[0]  <= 1'b1; bl_reg[0] <= {3'd0, ext[1:0]};
-                            bl_val[0] <= agu_res;
-                            state     <= ST_EXEC;
+                            ext_ar0_en  <= 1'b1; ext_ar0_idx <= ext[1:0]; ext_ar0_val <= agu_res;
+                            state       <= ST_EXEC;
                         end else if ((ext & 8'hFC) == 8'h08) begin
                             // IR $arR
-                            bl_en[0]  <= 1'b1; bl_reg[0] <= {3'd0, ext[1:0]};
-                            bl_val[0] <= agu_res;
-                            state     <= ST_EXEC;
+                            ext_ar0_en  <= 1'b1; ext_ar0_idx <= ext[1:0]; ext_ar0_val <= agu_res;
+                            state       <= ST_EXEC;
                         end else if ((ext & 8'hFC) == 8'h0C) begin
                             // NR $arR
-                            bl_en[0]  <= 1'b1; bl_reg[0] <= {3'd0, ext[1:0]};
-                            bl_val[0] <= agu_res;
-                            state     <= ST_EXEC;
+                            ext_ar0_en  <= 1'b1; ext_ar0_idx <= ext[1:0]; ext_ar0_val <= agu_res;
+                            state       <= ST_EXEC;
                         end else if ((ext & 8'hF0) == 8'h10) begin
                             // MV $axD.D, $acS.S (dreg=0x18+ext[3:2], sreg=0x1C+ext[1:0])
-                            bl_en[0]  <= 1'b1; bl_reg[0] <= 5'd24 + {3'd0, ext[3:2]};
-                            bl_val[0] <= reg_read_noside(5'd28 + {3'd0, ext[1:0]});
-                            state     <= ST_EXEC;
+                            ext_d0_en  <= 1'b1; ext_d0_reg <= {1'b0, ext[3:2]};
+                            ext_d0_val <= reg_read_noside(5'd28 + {3'd0, ext[1:0]});
+                            state      <= ST_EXEC;
                         end else if ((ext & 8'hE0) == 8'h20) begin
                             // S (bit2=0) / SN (bit2=1): 001s_sn_dd -> store reg(0x1C+ss) to @ar[dd]
                             ar_d  = ext[1:0];
                             r_src = 5'd28 + {3'd0, ext[4:3]};
                             do_dmem_write(ar[ar_d], reg_read_noside(r_src), started_wr);
-                            bl_en[0]  <= 1'b1; bl_reg[0] <= {3'd0, ar_d};
-                            bl_val[0] <= agu_res;
+                            ext_ar0_en  <= 1'b1; ext_ar0_idx <= ar_d; ext_ar0_val <= agu_res;
                             if (started_wr) begin
                                 acc_wr_phase      <= 1'b0;
                                 acc_return_to_ext <= 1'b1;
@@ -1186,11 +1411,9 @@ module flipper_dsp_core (
                         end else if ((ext & 8'hC0) == 8'h40) begin
                             // L (bit2=0) / LN (bit2=1): 01dd_dn_ss -> load reg(0x18+ddd) from @ar[ss]
                             ar_s  = ext[1:0];
-                            r_dst = 5'd24 + {2'd0, ext[5:3]};
                             ea    = ar[ar_s];
-                            bl_en[0]  <= 1'b1; bl_reg[0] <= r_dst; bl_ext[0] <= (r_dst >= 5'd30);
-                            bl_en[1]  <= 1'b1; bl_reg[1] <= {3'd0, ar_s};
-                            bl_val[1] <= agu_res;
+                            ext_d0_en   <= 1'b1; ext_d0_reg <= ext[5:3]; ext_d0_ext <= (ext[5:3] >= 3'd6);
+                            ext_ar0_en  <= 1'b1; ext_ar0_idx <= ar_s; ext_ar0_val <= agu_res;
                             mem_rd_addr     <= ea;
                             mem_rd_ext_slot <= 1'b0;
                             core_dram_addr  <= ea[11:0];
@@ -1199,27 +1422,21 @@ module flipper_dsp_core (
                         end else if ((ext & 8'hC0) == 8'h80) begin
                             // LS/LSN/LSM/LSNM (bit1=0) and SL/SLN/SLM/SLNM (bit1=1)
                             // Encoding: 10dd_mn_xs where dd=ax(0x18..0x1B), m=ar3_ix, n=ar0_ix, x=0(LS)/1(SL), s=acS.m
-                            // Defer store to ST_EXT_LS_WR so single-port u_dram never collides with load!
-                            r_dst = 5'd24 + {3'd0, ext[5:4]};
                             r_src = 5'd30 + {4'd0, ext[0]};
                             ext_ls_wr_pend <= 1'b1;
                             ext_ls_wr_val  <= reg_read_noside(r_src);
                             if (!ext[1]) begin
-                                // LS*: store acS.m -> @ar3, load axD.D <- @ar0
                                 ext_ls_wr_addr <= ar[3];
                                 ea = ar[0];
                             end else begin
-                                // SL*: store acS.m -> @ar0, load axD.D <- @ar3
                                 ext_ls_wr_addr <= ar[0];
                                 ea = ar[3];
                             end
-                            bl_en[0]  <= 1'b1; bl_reg[0] <= r_dst;
-                            bl_en[1]  <= 1'b1; bl_reg[1] <= 5'd3;
-                            ext_ar3_agu_pend  <= 1'b1;
-                            ext_ar3_agu_add   <= ext[3];
-                            ext_ar3_slot_is_3 <= 1'b0;
-                            bl_en[2]  <= 1'b1; bl_reg[2] <= 5'd0;
-                            bl_val[2] <= agu_res;
+                            ext_d0_en        <= 1'b1; ext_d0_reg <= {1'b0, ext[5:4]};
+                            ext_ar0_en       <= 1'b1; ext_ar0_idx <= 2'd0; ext_ar0_val <= agu_res;
+                            ext_ar3_en       <= 1'b1;
+                            ext_ar3_agu_pend <= 1'b1;
+                            ext_ar3_agu_add  <= ext[3];
                             mem_rd_addr     <= ea;
                             mem_rd_ext_slot <= 1'b0;
                             core_dram_addr  <= ea[11:0];
@@ -1227,25 +1444,19 @@ module flipper_dsp_core (
                             state           <= ST_EXT_R1_WAIT;
                         end else if ((ext & 8'hC0) == 8'hC0) begin
                             // LD*/LDAX*:
-                            // If ext[1:0] == 2'b11 -> LDAX/LDAXN/LDAXM/LDAXNM: 11sr_mn_11
-                            //   axR.h (0x1A+r) <- @ar[s], axR.l (0x18+r) <- @ar[3] (or @ar[s] if same 1KB area!)
-                            // Else -> LD/LDN/LDM/LDNM: 11dr_mn_ss
-                            //   ax0.D (0x18+(d<<1)) <- @ar[ss], ax1.R (0x19+(r<<1)) <- @ar[3] (or @ar[ss] if same area!)
                             if (ext[1:0] == 2'b11) begin
                                 ar_s = {1'b0, ext[5]};
-                                bl_en[0] <= 1'b1; bl_reg[0] <= 5'd26 + {4'd0, ext[4]}; // AXH0 + r
-                                bl_en[1] <= 1'b1; bl_reg[1] <= 5'd24 + {4'd0, ext[4]}; // AXL0 + r
+                                ext_d0_en <= 1'b1; ext_d0_reg <= {2'b01, ext[4]}; // AXH0 + r
+                                ext_d1_en <= 1'b1; ext_d1_reg <= {1'b0,  ext[4]}; // AXL0 + r
                             end else begin
                                 ar_s = ext[1:0];
-                                bl_en[0] <= 1'b1; bl_reg[0] <= 5'd24 + {3'd0, ext[5], 1'b0}; // AXL0 or AXH0
-                                bl_en[1] <= 1'b1; bl_reg[1] <= 5'd25 + {3'd0, ext[4], 1'b0}; // AXL1 or AXH1
+                                ext_d0_en <= 1'b1; ext_d0_reg <= {1'b0, ext[5], 1'b0}; // AXL0 or AXH0
+                                ext_d1_en <= 1'b1; ext_d1_reg <= {ext[4], 1'b1};       // AXL1 or AXH1
                             end
-                            bl_en[2]  <= 1'b1; bl_reg[2] <= {3'd0, ar_s};
-                            bl_val[2] <= agu_res;
-                            bl_en[3]  <= 1'b1; bl_reg[3] <= 5'd3;
-                            ext_ar3_agu_pend  <= 1'b1;
-                            ext_ar3_agu_add   <= ext[3];
-                            ext_ar3_slot_is_3 <= 1'b1;
+                            ext_ar0_en       <= 1'b1; ext_ar0_idx <= ar_s; ext_ar0_val <= agu_res;
+                            ext_ar3_en       <= 1'b1;
+                            ext_ar3_agu_pend <= 1'b1;
+                            ext_ar3_agu_add  <= ext[3];
 
                             ea = ar[ar_s];
                             ext_r1_addr <= ea;
@@ -1264,8 +1475,7 @@ module flipper_dsp_core (
                     ST_EXT_R1_WAIT: begin
                         if (ext_ar3_agu_pend) begin
                             ext_ar3_agu_pend <= 1'b0;
-                            if (ext_ar3_slot_is_3) bl_val[3] <= agu_res;
-                            else                   bl_val[1] <= agu_res;
+                            ext_ar3_val      <= agu_res;
                         end
                         if (mem_rd_addr[15:12] == 4'hF) begin
                             if (mem_rd_addr == 16'hFFFF) cpu_mbox_rd_lo <= 1'b1;
@@ -1276,8 +1486,8 @@ module flipper_dsp_core (
                                 start_acc_read(1'b1, 1'b1);
                                 state <= ST_ACC_WAIT;
                             end else begin
-                                if (!mem_rd_ext_slot) bl_val[0] <= dmem_mmio_rdata;
-                                else                  bl_val[1] <= dmem_mmio_rdata;
+                                if (!mem_rd_ext_slot) ext_d0_val <= dmem_mmio_rdata;
+                                else                  ext_d1_val <= dmem_mmio_rdata;
                                 if (!mem_rd_ext_slot && ext_need_r2) begin
                                     mem_rd_addr     <= ext_r2_addr;
                                     mem_rd_ext_slot <= 1'b1;
@@ -1296,8 +1506,8 @@ module flipper_dsp_core (
                     ST_EXT_R2_WAIT: begin
                         dmem_val = (mem_rd_addr[15:12] == 4'h1) ? drom_rdata :
                                    (mem_rd_addr[15:12] == 4'h0) ? dram_rdata : 16'd0;
-                        if (!mem_rd_ext_slot) bl_val[0] <= dmem_val;
-                        else                  bl_val[1] <= dmem_val;
+                        if (!mem_rd_ext_slot) ext_d0_val <= dmem_val;
+                        else                  ext_d1_val <= dmem_val;
                         if (!mem_rd_ext_slot && ext_need_r2) begin
                             mem_rd_addr     <= ext_r2_addr;
                             mem_rd_ext_slot <= 1'b1;
@@ -1327,20 +1537,13 @@ module flipper_dsp_core (
                     ST_EXEC: begin
                         insn_cnt <= insn_cnt + 32'd1;
 
-                        // Hardware BLOOP / LOOP check: matches when (next_pc - 1) == st2_top!
-                        eff_next_pc = next_pc;
-                        sp0_eff     = st_sp[0];
-                        if ((st_sp[2] != 4'd0) && (st_sp[3] != 4'd0) &&
-                            ((next_pc - 16'd1) == st_mem[2][st_sp[2] - 4'd1])) begin
-                            if (st_mem[3][st_sp[3] - 4'd1] > 16'd1) begin
-                                st_mem[3][st_sp[3] - 4'd1] <= st_mem[3][st_sp[3] - 4'd1] - 16'd1;
-                                eff_next_pc = st_mem[0][st_sp[0] - 4'd1];
-                            end else begin
-                                sp0_eff  = st_sp[0] - 4'd1;
-                                st_sp[0] <= sp0_eff;
-                                st_sp[2] <= st_sp[2] - 4'd1;
-                                st_sp[3] <= st_sp[3] - 4'd1;
-                            end
+                        // Hardware BLOOP / LOOP check (st_mem[3] decrement written via u_st3 LUTRAM)
+                        eff_next_pc = eff_next_pc_c;
+                        sp0_eff     = sp0_eff_c;
+                        if (loop_end_pop_c) begin
+                            st_sp[0] <= sp0_eff_c;
+                            st_sp[2] <= st_sp[2] - 4'd1;
+                            st_sp[3] <= st_sp[3] - 4'd1;
                         end
 
                         if (if_skip_next) begin
@@ -1373,13 +1576,13 @@ module flipper_dsp_core (
                                 halted_internal <= 1'b1;
                                 pc              <= pc;
                             end else if ((op1 & 16'hFFE0) == 16'h0040) begin
-                                // LOOP $R
+                                // LOOP $R (stack push handled by u_st0/2/3 LUTRAM)
                                 v16 = reg_read_noside(op1[4:0]);
                                 maybe_pop_stack(op1[4:0]);
                                 if (v16 != 16'd0) begin
-                                    st_mem[0][sp0_eff]  <= next_pc; st_sp[0] <= sp0_eff + 4'd1;
-                                    st_mem[2][st_sp[2]] <= next_pc; st_sp[2] <= st_sp[2] + 4'd1;
-                                    st_mem[3][st_sp[3]] <= v16;     st_sp[3] <= st_sp[3] + 4'd1;
+                                    st_sp[0] <= sp0_eff + 4'd1;
+                                    st_sp[2] <= st_sp[2] + 4'd1;
+                                    st_sp[3] <= st_sp[3] + 4'd1;
                                 end else begin
                                     skip_loop_zero <= 1'b1;
                                 end
@@ -1388,16 +1591,15 @@ module flipper_dsp_core (
                                 v16 = reg_read_noside(op1[4:0]);
                                 maybe_pop_stack(op1[4:0]);
                                 if (v16 != 16'd0) begin
-                                    st_mem[0][sp0_eff]  <= next_pc; st_sp[0] <= sp0_eff + 4'd1;
-                                    st_mem[2][st_sp[2]] <= op2;     st_sp[2] <= st_sp[2] + 4'd1;
-                                    st_mem[3][st_sp[3]] <= v16;     st_sp[3] <= st_sp[3] + 4'd1;
+                                    st_sp[0] <= sp0_eff + 4'd1;
+                                    st_sp[2] <= st_sp[2] + 4'd1;
+                                    st_sp[3] <= st_sp[3] + 4'd1;
                                 end else begin
                                     pc             <= op2;
                                     skip_loop_zero <= 1'b1;
                                 end
                             end else if ((op1 & 16'hFFE0) == 16'h0080) begin
-                                // LRI $D, #imm16
-                                do_reg_write(op1[4:0], op2, 1'b1);
+                                // LRI $D, #imm16 (written via shared WB bus)
                             end else if ((op1 & 16'hFFE0) == 16'h00C0) begin
                                 // LR $D, @addr16
                                 mem_rd_addr    <= op2;
@@ -1477,11 +1679,10 @@ module flipper_dsp_core (
                                 // ANDF $acD.m, #imm16: LZ = ((acD.m & imm16) == 0)
                                 sr[SR_LZ] <= ((ac[op1[8]][31:16] & op2) == 16'd0);
                             end else if ((op1 & 16'hFFF0) == 16'h02B0) begin
-                                // CALLcc addr16
+                                // CALLcc addr16 (st_mem[0] written via u_st0 LUTRAM)
                                 if (cond_true(op1[3:0], sr)) begin
-                                    st_mem[0][sp0_eff] <= eff_next_pc;
-                                    st_sp[0]           <= sp0_eff + 4'd1;
-                                    pc                 <= op2;
+                                    st_sp[0] <= sp0_eff + 4'd1;
+                                    pc       <= op2;
                                 end
                             end else if ((op1 & 16'hFEFF) == 16'h02C0) begin
                                 // ANDCF $acD.m, #imm16: LZ = ((acD.m & imm16) == imm16)
@@ -1510,7 +1711,7 @@ module flipper_dsp_core (
                                 // RETcc
                                 if (cond_true(op1[3:0], sr)) begin
                                     if (sp0_eff != 4'd0) begin
-                                        pc       <= st_mem[0][sp0_eff - 4'd1];
+                                        pc       <= st_rdata[0];
                                         st_sp[0] <= sp0_eff - 4'd1;
                                     end
                                 end
@@ -1518,11 +1719,11 @@ module flipper_dsp_core (
                                 // RTIcc
                                 if (cond_true(op1[3:0], sr)) begin
                                     if (sp0_eff != 4'd0) begin
-                                        pc       <= st_mem[0][sp0_eff - 4'd1];
+                                        pc       <= st_rdata[0];
                                         st_sp[0] <= sp0_eff - 4'd1;
                                     end
                                     if (st_sp[1] != 4'd0) begin
-                                        sr       <= st_mem[1][st_sp[1] - 4'd1] & 16'hFEFF;
+                                        sr       <= st_rdata[1] & 16'hFEFF;
                                         st_sp[1] <= st_sp[1] - 4'd1;
                                     end
                                 end
@@ -1545,23 +1746,22 @@ module flipper_dsp_core (
                                 ovf   = (acc_a[39] != acc_b[39]) && (acc_r[39] != acc_a[39]);
                                 sr <= update_sr40(sr, acc_r, cry, ovf);
                             end else if ((op1 & 16'hF800) == 16'h0800) begin
-                                // LRIS $(0x18+D), #imm8 (sign-extended!)
-                                do_reg_write({2'b11, op1[10:8]}, {{8{op1[7]}}, op1[7:0]}, 1'b1);
+                                // LRIS $(0x18+D), #imm8 (written via shared WB bus)
                             end else if ((op1 & 16'hFF00) == 16'h1000) begin
                                 // LOOPI #imm8
                                 if (op1[7:0] != 8'd0) begin
-                                    st_mem[0][sp0_eff]  <= next_pc;         st_sp[0] <= sp0_eff + 4'd1;
-                                    st_mem[2][st_sp[2]] <= next_pc;         st_sp[2] <= st_sp[2] + 4'd1;
-                                    st_mem[3][st_sp[3]] <= {8'd0, op1[7:0]}; st_sp[3] <= st_sp[3] + 4'd1;
+                                    st_sp[0] <= sp0_eff + 4'd1;
+                                    st_sp[2] <= st_sp[2] + 4'd1;
+                                    st_sp[3] <= st_sp[3] + 4'd1;
                                 end else begin
                                     skip_loop_zero <= 1'b1;
                                 end
                             end else if ((op1 & 16'hFF00) == 16'h1100) begin
                                 // BLOOPI #imm8, addr16
                                 if (op1[7:0] != 8'd0) begin
-                                    st_mem[0][sp0_eff]  <= next_pc;         st_sp[0] <= sp0_eff + 4'd1;
-                                    st_mem[2][st_sp[2]] <= op2;             st_sp[2] <= st_sp[2] + 4'd1;
-                                    st_mem[3][st_sp[3]] <= {8'd0, op1[7:0]}; st_sp[3] <= st_sp[3] + 4'd1;
+                                    st_sp[0] <= sp0_eff + 4'd1;
+                                    st_sp[2] <= st_sp[2] + 4'd1;
+                                    st_sp[3] <= st_sp[3] + 4'd1;
                                 end else begin
                                     pc             <= op2;
                                     skip_loop_zero <= 1'b1;
@@ -1600,8 +1800,7 @@ module flipper_dsp_core (
                                 if (cond_true(op1[3:0], sr)) begin
                                     v16 = reg_read_noside({2'b00, op1[7:5]});
                                     if (op1[4]) begin
-                                        st_mem[0][sp0_eff] <= eff_next_pc;
-                                        st_sp[0]           <= sp0_eff + 4'd1;
+                                        st_sp[0] <= sp0_eff + 4'd1;
                                     end
                                     pc <= v16;
                                 end
@@ -1632,10 +1831,8 @@ module flipper_dsp_core (
                                     state             <= ST_ACC_WR_WAIT;
                                 end
                             end else if ((op1 & 16'hFC00) == 16'h1C00) begin
-                                // MRR $D, $S
-                                v16 = reg_read_noside(op1[4:0]);
+                                // MRR $D, $S (write performed via shared WB bus)
                                 maybe_pop_stack(op1[4:0]);
-                                do_reg_write(op1[9:5], v16, 1'b1);
                             end else if ((op1 & 16'hF800) == 16'h2000) begin
                                 // LRS $(0x18+D), @{cr[7:0], op1[7:0]}
                                 ea = {cr[7:0], op1[7:0]};
@@ -2133,21 +2330,45 @@ module flipper_dsp_core (
                                     endcase
                                 end
 
-                                // Commit Parallel EXT Op Backlog (written AFTER Main ALU reads pre-state!)
-                                if (op_is_extendable(op1) && (get_ext_op(op1) != 8'h00)) begin
-                                    for (int bi = 0; bi < 4; bi++) begin
-                                        if (bl_en[bi]) begin
-                                            do_reg_write(bl_reg[bi], bl_val[bi], bl_ext[bi]);
-                                            bl_en[bi] <= 1'b0;
-                                        end
-                                    end
+                                // Commit Parallel EXT Op Backlog (DSP-1: restricted to AR/AX/AC only!)
+                                if (ext_ar0_en) begin
+                                    ar[ext_ar0_idx] <= ext_ar0_val;
+                                    ext_ar0_en      <= 1'b0;
+                                end
+                                if (ext_ar3_en) begin
+                                    ar[3]      <= ext_ar3_val;
+                                    ext_ar3_en <= 1'b0;
+                                end
+                                if (ext_d0_en) begin
+                                    case (ext_d0_reg)
+                                        3'd0: ax_l[0]     <= ext_d0_val;
+                                        3'd1: ax_l[1]     <= ext_d0_val;
+                                        3'd2: ax_h[0]     <= ext_d0_val;
+                                        3'd3: ax_h[1]     <= ext_d0_val;
+                                        3'd4: ac[0][15:0] <= ext_d0_val;
+                                        3'd5: ac[1][15:0] <= ext_d0_val;
+                                        3'd6: if (ext_d0_ext && sr[SR_S40]) ac[0] <= {{8{ext_d0_val[15]}}, ext_d0_val, 16'd0};
+                                              else                          ac[0][31:16] <= ext_d0_val;
+                                        3'd7: if (ext_d0_ext && sr[SR_S40]) ac[1] <= {{8{ext_d0_val[15]}}, ext_d0_val, 16'd0};
+                                              else                          ac[1][31:16] <= ext_d0_val;
+                                    endcase
+                                    ext_d0_en <= 1'b0;
+                                end
+                                if (ext_d1_en) begin
+                                    case (ext_d1_reg)
+                                        2'd0: ax_l[0] <= ext_d1_val;
+                                        2'd1: ax_l[1] <= ext_d1_val;
+                                        2'd2: ax_h[0] <= ext_d1_val;
+                                        2'd3: ax_h[1] <= ext_d1_val;
+                                    endcase
+                                    ext_d1_en <= 1'b0;
                                 end
                             end
                         end
                     end
 
                     // ---------------------------------------------------------
-                    // Standalone DMEM/DROM/MMIO Read Completion
+                    // Standalone DMEM/DROM/MMIO Read Completion (via shared WB)
                     // ---------------------------------------------------------
                     ST_MEM_WAIT: begin
                         if (mem_rd_addr[15:12] == 4'hF) begin
@@ -2159,7 +2380,6 @@ module flipper_dsp_core (
                                 start_acc_read(1'b1, 1'b0);
                                 state <= ST_ACC_WAIT;
                             end else begin
-                                do_reg_write(mem_rd_dst, (mem_rd_addr == 16'hFFDD) ? 16'd0 : dmem_mmio_rdata, mem_rd_extend);
                                 state <= ST_FETCH_ADDR;
                             end
                         end else begin
@@ -2168,9 +2388,6 @@ module flipper_dsp_core (
                     end
 
                     ST_MEM2_WAIT: begin
-                        dmem_val = (mem_rd_addr[15:12] == 4'h1) ? drom_rdata :
-                                   (mem_rd_addr[15:12] == 4'h0) ? dram_rdata : 16'd0;
-                        do_reg_write(mem_rd_dst, dmem_val, mem_rd_extend);
                         state <= ST_FETCH_ADDR;
                     end
 
@@ -2178,12 +2395,10 @@ module flipper_dsp_core (
                     // ILRR* (IMEM data read) Completion
                     // ---------------------------------------------------------
                     ST_IMEM_WAIT: begin
-                        // 1-cycle wait for synchronous IRAM/IROM BRAM read latency
                         state <= ST_IMEM2_WAIT;
                     end
 
                     ST_IMEM2_WAIT: begin
-                        do_reg_write(mem_rd_dst, fetch_word, mem_rd_extend);
                         state <= ST_FETCH_ADDR;
                     end
 
@@ -2193,32 +2408,7 @@ module flipper_dsp_core (
                     ST_ACC_WAIT: begin
                         if (mem_ready) begin
                             mem_req <= 1'b0;
-                            // Extract 4-bit, 8-bit, or 16-bit raw sample from big-endian 32-bit ARAM word
-                            case (acc_fmt[1:0])
-                                2'd0: begin // 4-bit nibble
-                                    boff = acc_curr[2:1];
-                                    case (boff)
-                                        2'd0: byte_val = mem_rdata[31:24];
-                                        2'd1: byte_val = mem_rdata[23:16];
-                                        2'd2: byte_val = mem_rdata[15:8];
-                                        2'd3: byte_val = mem_rdata[7:0];
-                                    endcase
-                                    nib      = acc_curr[0] ? byte_val[3:0] : byte_val[7:4];
-                                    raw_samp = {12'd0, nib};
-                                end
-                                2'd1: begin // 8-bit byte
-                                    case (acc_curr[1:0])
-                                        2'd0: byte_val = mem_rdata[31:24];
-                                        2'd1: byte_val = mem_rdata[23:16];
-                                        2'd2: byte_val = mem_rdata[15:8];
-                                        2'd3: byte_val = mem_rdata[7:0];
-                                    endcase
-                                    raw_samp = {{8{byte_val[7]}}, byte_val};
-                                end
-                                default: begin // 16-bit word
-                                    raw_samp = acc_curr[0] ? mem_rdata[15:0] : mem_rdata[31:16];
-                                end
-                            endcase
+                            raw_samp = acc_raw_samp_c;
 
                             if (acc_is_raw) begin
                                 // 0xFFD3 ACDAT2 Raw Read
@@ -2230,8 +2420,8 @@ module flipper_dsp_core (
                                 end
                                 acc_curr <= ncurr & 32'hBFFF_FFFF;
                                 if (acc_return_to_ext) begin
-                                    if (!mem_rd_ext_slot) bl_val[0] <= raw_samp;
-                                    else                  bl_val[1] <= raw_samp;
+                                    if (!mem_rd_ext_slot) ext_d0_val <= raw_samp;
+                                    else                  ext_d1_val <= raw_samp;
                                     if (!mem_rd_ext_slot && ext_need_r2) begin
                                         mem_rd_addr     <= ext_r2_addr;
                                         mem_rd_ext_slot <= 1'b1;
@@ -2240,11 +2430,9 @@ module flipper_dsp_core (
                                         state           <= ST_EXT_R1_WAIT;
                                     end else state <= ext_ls_wr_pend ? ST_EXT_LS_WR : ST_EXEC;
                                 end else begin
-                                    do_reg_write(mem_rd_dst, raw_samp, mem_rd_extend);
                                     state <= ST_FETCH_ADDR;
                                 end
                             end else begin
-                                // Stage 1: register raw sample, coefs, and scale (breaks acc_pred->mul->ac_reg timing path!)
                                 ci = acc_pred[6:4];
                                 acc_raw_lat   <= raw_samp;
                                 acc_c1_lat    <= {{16{acc_coef[{ci, 1'b0}][15]}}, acc_coef[{ci, 1'b0}]};
@@ -2256,7 +2444,6 @@ module flipper_dsp_core (
                     end
 
                     ST_ACC_CALC: begin
-                        // Stage 2a: Register 3 parallel DSP48 products (breaks 25-level WNS=+0.001ns path!)
                         c1 = acc_c1_lat;
                         c2 = acc_c2_lat;
                         acc_p1_r <= c1 * acc_yn1;
@@ -2281,126 +2468,65 @@ module flipper_dsp_core (
                     end
 
                     ST_ACC_WB: begin
-                        begin
-                            begin
-                                // Stage 2b: Sum registered products, saturate, update YN1/YN2 & write destination reg
-                                if (acc_is_adpcm_r) begin
-                                    adpcm_iir36 = 36'sd1024 + $signed({{4{acc_p1_r[31]}}, acc_p1_r}) + $signed({{4{acc_p2_r[31]}}, acc_p2_r});
-                                    adpcm36     = $signed({{4{acc_p0_r[31]}}, acc_p0_r}) + ($signed(adpcm_iir36) >>> 11);
-                                    if (adpcm36 > 36'sd32767)       sat16 = 16'sd32767;
-                                    else if (adpcm36 < -36'sd32768) sat16 = -16'sd32768;
-                                    else                            sat16 = adpcm36[15:0];
-                                    acc_yn2 <= acc_yn1;
-                                    acc_yn1 <= sat16;
-                                    ncurr   = acc_curr + 32'd1;
-                                    step_sz = 4'd2;
-
-                                    if ((acc_end[3:0] == 4'h0) && (ncurr == acc_end)) begin
-                                        acc_curr          <= (acc_start + 32'd1) & 32'hBFFF_FFFF;
-                                        acc_reads_stopped <= 1'b1;
-                                        exc_acc_ovf_pend  <= 1'b1;
-                                        if (acc_return_to_ext) begin
-                                            if (!mem_rd_ext_slot) bl_val[0] <= sat16;
-                                            else                  bl_val[1] <= sat16;
-                                            if (!mem_rd_ext_slot && ext_need_r2) begin
-                                                mem_rd_addr <= ext_r2_addr; mem_rd_ext_slot <= 1'b1;
-                                                core_dram_addr <= ext_r2_addr[11:0]; core_drom_addr <= ext_r2_addr[10:0];
-                                                state <= ST_EXT_R1_WAIT;
-                                            end else state <= ext_ls_wr_pend ? ST_EXT_LS_WR : ST_EXEC;
-                                        end else begin
-                                            do_reg_write(mem_rd_dst, sat16, mem_rd_extend);
-                                            state <= ST_FETCH_ADDR;
-                                        end
-                                    end else if ((acc_end[3:0] == 4'h1) && (ncurr == (acc_end - 32'd1))) begin
-                                        acc_curr          <= acc_start & 32'hBFFF_FFFF;
-                                        acc_reads_stopped <= 1'b1;
-                                        exc_acc_ovf_pend  <= 1'b1;
-                                        if (acc_return_to_ext) begin
-                                            if (!mem_rd_ext_slot) bl_val[0] <= sat16;
-                                            else                  bl_val[1] <= sat16;
-                                            if (!mem_rd_ext_slot && ext_need_r2) begin
-                                                mem_rd_addr <= ext_r2_addr; mem_rd_ext_slot <= 1'b1;
-                                                core_dram_addr <= ext_r2_addr[11:0]; core_drom_addr <= ext_r2_addr[10:0];
-                                                state <= ST_EXT_R1_WAIT;
-                                            end else state <= ext_ls_wr_pend ? ST_EXT_LS_WR : ST_EXEC;
-                                        end else begin
-                                            do_reg_write(mem_rd_dst, sat16, mem_rd_extend);
-                                            state <= ST_FETCH_ADDR;
-                                        end
-                                    end else if (ncurr[3:0] == 4'h0) begin
-                                        // Fetch next ADPCM block's pred_scale header byte at (ncurr >> 1)!
-                                        acc_val_lat       <= sat16;
-                                        acc_next_curr_lat <= ncurr + 32'd2;
-                                        acc_step_lat      <= 4'd4;
-                                        mem_req           <= 1'b1;
-                                        mem_we            <= 1'b0;
-                                        mem_addr          <= {1'b1, 1'b0, ncurr[24:3], 2'b00};
-                                        state             <= ST_ACC_PRED_WAIT;
-                                    end else begin
-                                        if (ncurr == (acc_end + 32'd1)) begin
-                                            acc_curr          <= acc_start & 32'hBFFF_FFFF;
-                                            acc_reads_stopped <= 1'b1;
-                                            exc_acc_ovf_pend  <= 1'b1;
-                                        end else begin
-                                            acc_curr <= ncurr & 32'hBFFF_FFFF;
-                                        end
-                                        if (acc_return_to_ext) begin
-                                            if (!mem_rd_ext_slot) bl_val[0] <= sat16;
-                                            else                  bl_val[1] <= sat16;
-                                            if (!mem_rd_ext_slot && ext_need_r2) begin
-                                                mem_rd_addr <= ext_r2_addr; mem_rd_ext_slot <= 1'b1;
-                                                core_dram_addr <= ext_r2_addr[11:0]; core_drom_addr <= ext_r2_addr[10:0];
-                                                state <= ST_EXT_R1_WAIT;
-                                            end else state <= ext_ls_wr_pend ? ST_EXT_LS_WR : ST_EXEC;
-                                        end else begin
-                                            do_reg_write(mem_rd_dst, sat16, mem_rd_extend);
-                                            state <= ST_FETCH_ADDR;
-                                        end
-                                    end
+                        sat16 = acc_sat16_c;
+                        acc_yn2 <= acc_yn1;
+                        acc_yn1 <= sat16;
+                        if (acc_is_adpcm_r) begin
+                            ncurr   = acc_curr + 32'd1;
+                            step_sz = 4'd2;
+                            if ((acc_end[3:0] == 4'h0) && (ncurr == acc_end)) begin
+                                acc_curr          <= (acc_start + 32'd1) & 32'hBFFF_FFFF;
+                                acc_reads_stopped <= 1'b1;
+                                exc_acc_ovf_pend  <= 1'b1;
+                            end else if ((acc_end[3:0] == 4'h1) && (ncurr == (acc_end - 32'd1))) begin
+                                acc_curr          <= acc_start & 32'hBFFF_FFFF;
+                                acc_reads_stopped <= 1'b1;
+                                exc_acc_ovf_pend  <= 1'b1;
+                            end else if (ncurr[3:0] == 4'h0) begin
+                                acc_val_lat       <= sat16;
+                                acc_next_curr_lat <= ncurr + 32'd2;
+                                acc_step_lat      <= 4'd4;
+                                mem_req           <= 1'b1;
+                                mem_we            <= 1'b0;
+                                mem_addr          <= {1'b1, 1'b0, ncurr[24:3], 2'b00};
+                            end else begin
+                                if (ncurr == (acc_end + 32'd1)) begin
+                                    acc_curr          <= acc_start & 32'hBFFF_FFFF;
+                                    acc_reads_stopped <= 1'b1;
+                                    exc_acc_ovf_pend  <= 1'b1;
                                 end else begin
-                                    // PCM8 / PCM16 / non-ADPCM decode (ZERO c1*yn1 + c2*yn2 IIR feedback!)
-                                    if (acc_fmt == 16'h000A) begin
-                                        sat16 = $signed(acc_raw_lat);
-                                    end else if (acc_fmt == 16'h0019) begin
-                                        sat16 = $signed({acc_raw_lat[7:0], 8'd0});
-                                    end else begin
-                                        gshift  = acc_gshift_r;
-                                        adpcm32 = (acc_p0_r >>> gshift);
-                                        if (adpcm32 > 32'sd32767)       sat16 = 16'sd32767;
-                                        else if (adpcm32 < -32'sd32768) sat16 = -16'sd32768;
-                                        else                            sat16 = adpcm32[15:0];
-                                    end
-                                    acc_yn2 <= acc_yn1;
-                                    acc_yn1 <= sat16;
-                                    ncurr   = (acc_fmt[3:2] == 2'd1) ? acc_curr : (acc_curr + 32'd1);
-                                    if (ncurr == (acc_end + 32'd1)) begin
-                                        acc_curr          <= acc_start & 32'hBFFF_FFFF;
-                                        acc_reads_stopped <= 1'b1;
-                                        exc_acc_ovf_pend  <= 1'b1;
-                                    end else begin
-                                        acc_curr <= ncurr & 32'hBFFF_FFFF;
-                                    end
-                                    if (acc_return_to_ext) begin
-                                        if (!mem_rd_ext_slot) bl_val[0] <= sat16;
-                                        else                  bl_val[1] <= sat16;
-                                        if (!mem_rd_ext_slot && ext_need_r2) begin
-                                            mem_rd_addr <= ext_r2_addr; mem_rd_ext_slot <= 1'b1;
-                                            core_dram_addr <= ext_r2_addr[11:0]; core_drom_addr <= ext_r2_addr[10:0];
-                                            state <= ST_EXT_R1_WAIT;
-                                        end else state <= ext_ls_wr_pend ? ST_EXT_LS_WR : ST_EXEC;
-                                    end else begin
-                                        do_reg_write(mem_rd_dst, sat16, mem_rd_extend);
-                                        state <= ST_FETCH_ADDR;
-                                    end
+                                    acc_curr <= ncurr & 32'hBFFF_FFFF;
                                 end
                             end
+                        end else begin
+                            ncurr = (acc_fmt[3:2] == 2'd1) ? acc_curr : (acc_curr + 32'd1);
+                            if (ncurr == (acc_end + 32'd1)) begin
+                                acc_curr          <= acc_start & 32'hBFFF_FFFF;
+                                acc_reads_stopped <= 1'b1;
+                                exc_acc_ovf_pend  <= 1'b1;
+                            end else begin
+                                acc_curr <= ncurr & 32'hBFFF_FFFF;
+                            end
+                        end
+
+                        if (acc_wb_need_pred_c) begin
+                            state <= ST_ACC_PRED_WAIT;
+                        end else if (acc_return_to_ext) begin
+                            if (!mem_rd_ext_slot) ext_d0_val <= sat16;
+                            else                  ext_d1_val <= sat16;
+                            if (!mem_rd_ext_slot && ext_need_r2) begin
+                                mem_rd_addr <= ext_r2_addr; mem_rd_ext_slot <= 1'b1;
+                                core_dram_addr <= ext_r2_addr[11:0]; core_drom_addr <= ext_r2_addr[10:0];
+                                state <= ST_EXT_R1_WAIT;
+                            end else state <= ext_ls_wr_pend ? ST_EXT_LS_WR : ST_EXEC;
+                        end else begin
+                            state <= ST_FETCH_ADDR;
                         end
                     end
 
                     ST_ACC_PRED_WAIT: begin
                         if (mem_ready) begin
                             mem_req <= 1'b0;
-                            // Extract header byte at byte offset (ncurr_before_plus2 >> 1)
                             case (acc_next_curr_lat[2:1] - 2'd1)
                                 2'd0: byte_val = mem_rdata[31:24];
                                 2'd1: byte_val = mem_rdata[23:16];
@@ -2416,15 +2542,14 @@ module flipper_dsp_core (
                                 acc_curr <= acc_next_curr_lat & 32'hBFFF_FFFF;
                             end
                             if (acc_return_to_ext) begin
-                                if (!mem_rd_ext_slot) bl_val[0] <= acc_val_lat;
-                                else                  bl_val[1] <= acc_val_lat;
+                                if (!mem_rd_ext_slot) ext_d0_val <= acc_val_lat;
+                                else                  ext_d1_val <= acc_val_lat;
                                 if (!mem_rd_ext_slot && ext_need_r2) begin
                                     mem_rd_addr <= ext_r2_addr; mem_rd_ext_slot <= 1'b1;
                                     core_dram_addr <= ext_r2_addr[11:0]; core_drom_addr <= ext_r2_addr[10:0];
                                     state <= ST_EXT_R1_WAIT;
                                 end else state <= ext_ls_wr_pend ? ST_EXT_LS_WR : ST_EXEC;
                             end else begin
-                                do_reg_write(mem_rd_dst, acc_val_lat, mem_rd_extend);
                                 state <= ST_FETCH_ADDR;
                             end
                         end
@@ -2458,6 +2583,34 @@ module flipper_dsp_core (
 
                     default: state <= ST_FETCH_ADDR;
                 endcase
+
+                // DSP-1: Single Shared 32-Register Writeback Mux
+                if (wb_en) begin
+                    case (wb_reg)
+                        5'd0, 5'd1, 5'd2, 5'd3:     ar[wb_reg[1:0]] <= wb_val;
+                        5'd4, 5'd5, 5'd6, 5'd7:     ix[wb_reg[1:0]] <= wb_val;
+                        5'd8, 5'd9, 5'd10, 5'd11:   wr[wb_reg[1:0]] <= wb_val;
+                        5'd12, 5'd13, 5'd14, 5'd15: st_sp[wb_reg[1:0]] <= st_sp[wb_reg[1:0]] + 4'd1;
+                        5'd16: ac[0][39:32] <= wb_val[7:0];
+                        5'd17: ac[1][39:32] <= wb_val[7:0];
+                        5'd18: cr           <= wb_val;
+                        5'd19: sr           <= wb_val & 16'hFEFF;
+                        5'd20: prod_l       <= wb_val;
+                        5'd21: prod_m1      <= wb_val;
+                        5'd22: prod_h       <= {8'd0, wb_val[7:0]};
+                        5'd23: prod_m2      <= wb_val;
+                        5'd24: ax_l[0]      <= wb_val;
+                        5'd25: ax_l[1]      <= wb_val;
+                        5'd26: ax_h[0]      <= wb_val;
+                        5'd27: ax_h[1]      <= wb_val;
+                        5'd28: ac[0][15:0]  <= wb_val;
+                        5'd29: ac[1][15:0]  <= wb_val;
+                        5'd30: if (wb_cond_ext && sr[SR_S40]) ac[0] <= {{8{wb_val[15]}}, wb_val, 16'd0};
+                               else                           ac[0][31:16] <= wb_val;
+                        5'd31: if (wb_cond_ext && sr[SR_S40]) ac[1] <= {{8{wb_val[15]}}, wb_val, 16'd0};
+                               else                           ac[1][31:16] <= wb_val;
+                    endcase
+                end
             end
         end
     end
