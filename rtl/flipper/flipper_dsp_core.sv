@@ -329,56 +329,7 @@ module flipper_dsp_core (
         endcase
     endfunction
 
-    // Exact Dolphin Circular Address Register Arithmetic
-    function automatic logic [15:0] addr_inc(input logic [15:0] a, input logic [15:0] w);
-        logic [31:0] ar32, wr32, nar;
-        ar32 = {16'd0, a}; wr32 = {16'd0, w};
-        nar  = ar32 + 32'd1;
-        if ((nar ^ ar32) > ((wr32 | 32'd1) << 1))
-            nar = nar - (wr32 + 32'd1);
-        return nar[15:0];
-    endfunction
-
-    function automatic logic [15:0] addr_dec(input logic [15:0] a, input logic [15:0] w);
-        logic [31:0] ar32, wr32, nar;
-        ar32 = {16'd0, a}; wr32 = {16'd0, w};
-        nar  = ar32 + wr32;
-        if (((nar ^ ar32) & ((wr32 | 32'd1) << 1)) > wr32)
-            nar = nar - (wr32 + 32'd1);
-        return nar[15:0];
-    endfunction
-
-    function automatic logic [15:0] addr_add(input logic [15:0] a, input logic [15:0] idx16, input logic [15:0] w);
-        logic [31:0] ar32, wr32, mx, nar, dar;
-        logic signed [31:0] ix32;
-        ar32 = {16'd0, a}; wr32 = {16'd0, w};
-        ix32 = {{16{idx16[15]}}, idx16};
-        mx   = (wr32 | 32'd1) << 1;
-        nar  = ar32 + $unsigned(ix32);
-        dar  = (nar ^ ar32 ^ $unsigned(ix32)) & mx;
-        if (ix32 >= 0) begin
-            if (dar > wr32) nar = nar - (wr32 + 32'd1);
-        end else begin
-            if ((((nar + wr32 + 32'd1) ^ nar) & dar) <= wr32) nar = nar + (wr32 + 32'd1);
-        end
-        return nar[15:0];
-    endfunction
-
-    function automatic logic [15:0] addr_sub(input logic [15:0] a, input logic [15:0] idx16, input logic [15:0] w);
-        logic [31:0] ar32, wr32, mx, nar, dar;
-        logic signed [31:0] ix32;
-        ar32 = {16'd0, a}; wr32 = {16'd0, w};
-        ix32 = {{16{idx16[15]}}, idx16};
-        mx   = (wr32 | 32'd1) << 1;
-        nar  = ar32 - $unsigned(ix32);
-        dar  = (nar ^ ar32 ^ (~$unsigned(ix32))) & mx;
-        if ($unsigned(ix32) > 32'hFFFF_8000) begin
-            if (dar > wr32) nar = nar - (wr32 + 32'd1);
-        end else begin
-            if ((((nar + wr32 + 32'd1) ^ nar) & dar) <= wr32) nar = nar + (wr32 + 32'd1);
-        end
-        return nar[15:0];
-    endfunction
+    // (Circular AGU narrowed to 17-bit and shared below in Section 5b)
 
     // Exact Dolphin Condition Evaluation (all 16 codes)
     function automatic logic cond_true(input logic [3:0] cc, input logic [15:0] s);
@@ -526,6 +477,9 @@ module flipper_dsp_core (
     logic        ext_ls_wr_pend;
     logic [15:0] ext_ls_wr_addr;
     logic [15:0] ext_ls_wr_val;
+    logic        ext_ar3_agu_pend;
+    logic        ext_ar3_agu_add;
+    logic        ext_ar3_slot_is_3; // 0 -> bl_val[1] (LS/SL), 1 -> bl_val[3] (LD/LDAX)
 
     // 4-slot Parallel EXT Backlog (committed atomically right after Main ALU!)
     logic        bl_en   [0:3];
@@ -549,6 +503,132 @@ module flipper_dsp_core (
     logic [31:0] insn_cnt;
     assign dbg_pc    = pc;
     assign dbg_insns = insn_cnt;
+
+    // =========================================================================
+    // 5b. Single Shared 17-bit Circular AGU (DSP-4: 27x 32-bit -> 1x 17-bit)
+    // =========================================================================
+    typedef enum logic [1:0] {
+        AGU_INC = 2'd0,
+        AGU_DEC = 2'd1,
+        AGU_ADD = 2'd2,
+        AGU_SUB = 2'd3
+    } agu_op_t;
+
+    agu_op_t     agu_op;
+    logic [1:0]  agu_ar_idx, agu_ix_idx;
+    logic [15:0] agu_res;
+
+    always_comb begin
+        logic [7:0] ext_c;
+        agu_op     = AGU_INC;
+        agu_ar_idx = 2'd0;
+        agu_ix_idx = 2'd0;
+        ext_c      = get_ext_op(op1);
+
+        if (state == ST_EXT_PRE) begin
+            if ((ext_c & 8'hFC) == 8'h04) begin
+                agu_op = AGU_DEC; agu_ar_idx = ext_c[1:0]; agu_ix_idx = ext_c[1:0];
+            end else if ((ext_c & 8'hFC) == 8'h08) begin
+                agu_op = AGU_INC; agu_ar_idx = ext_c[1:0]; agu_ix_idx = ext_c[1:0];
+            end else if ((ext_c & 8'hFC) == 8'h0C) begin
+                agu_op = AGU_ADD; agu_ar_idx = ext_c[1:0]; agu_ix_idx = ext_c[1:0];
+            end else if ((ext_c & 8'hE0) == 8'h20) begin
+                agu_op = ext_c[2] ? AGU_ADD : AGU_INC; agu_ar_idx = ext_c[1:0]; agu_ix_idx = ext_c[1:0];
+            end else if ((ext_c & 8'hC0) == 8'h40) begin
+                agu_op = ext_c[2] ? AGU_ADD : AGU_INC; agu_ar_idx = ext_c[1:0]; agu_ix_idx = ext_c[1:0];
+            end else if ((ext_c & 8'hC0) == 8'h80) begin
+                agu_op = ext_c[2] ? AGU_ADD : AGU_INC; agu_ar_idx = 2'd0; agu_ix_idx = 2'd0;
+            end else if ((ext_c & 8'hC0) == 8'hC0) begin
+                agu_op     = ext_c[2] ? AGU_ADD : AGU_INC;
+                agu_ar_idx = (ext_c[1:0] == 2'b11) ? {1'b0, ext_c[5]} : ext_c[1:0];
+                agu_ix_idx = agu_ar_idx;
+            end
+        end else if (state == ST_EXT_R1_WAIT) begin
+            agu_op     = ext_ar3_agu_add ? AGU_ADD : AGU_INC;
+            agu_ar_idx = 2'd3;
+            agu_ix_idx = 2'd3;
+        end else begin
+            if ((op1 & 16'hFFFC) == 16'h0004) begin
+                agu_op = AGU_DEC; agu_ar_idx = op1[1:0]; agu_ix_idx = op1[1:0];
+            end else if ((op1 & 16'hFFFC) == 16'h0008) begin
+                agu_op = AGU_INC; agu_ar_idx = op1[1:0]; agu_ix_idx = op1[1:0];
+            end else if ((op1 & 16'hFFFC) == 16'h000C) begin
+                agu_op = AGU_SUB; agu_ar_idx = op1[1:0]; agu_ix_idx = op1[1:0];
+            end else if ((op1 & 16'hFFF0) == 16'h0010) begin
+                agu_op = AGU_ADD; agu_ar_idx = op1[1:0]; agu_ix_idx = op1[3:2];
+            end else if ((op1 & 16'hFEF0) == 16'h0210) begin
+                agu_ar_idx = op1[1:0]; agu_ix_idx = op1[1:0];
+                case (op1[3:2])
+                    2'd1:    agu_op = AGU_DEC;
+                    2'd2:    agu_op = AGU_INC;
+                    default: agu_op = AGU_ADD;
+                endcase
+            end else if ((op1 & 16'hFE00) == 16'h1800 || (op1 & 16'hFE00) == 16'h1A00) begin
+                agu_ar_idx = op1[6:5]; agu_ix_idx = op1[6:5];
+                case (op1[8:7])
+                    2'd1:    agu_op = AGU_DEC;
+                    2'd2:    agu_op = AGU_INC;
+                    default: agu_op = AGU_ADD;
+                endcase
+            end
+        end
+    end
+
+    always_comb begin
+        logic [16:0] a17, w17, ix17, mx17, wp1;
+        logic [16:0] b17, nar, dar, nar_p, nar_m;
+        logic        is_sub_op, do_sub_wrap, do_add_wrap, neg_branch;
+
+        a17  = {1'b0, ar[agu_ar_idx]};
+        w17  = {1'b0, wr[agu_ar_idx]};
+        ix17 = {ix[agu_ix_idx][15], ix[agu_ix_idx]};
+        mx17 = {wr[agu_ar_idx][15:1], 2'b10}; // (wr | 1) << 1
+        wp1  = w17 + 17'd1;
+
+        case (agu_op)
+            AGU_INC: begin b17 = 17'd1; is_sub_op = 1'b0; end
+            AGU_DEC: begin b17 = w17;   is_sub_op = 1'b0; end
+            AGU_ADD: begin b17 = ix17;  is_sub_op = 1'b0; end
+            AGU_SUB: begin b17 = ~ix17; is_sub_op = 1'b1; end
+        endcase
+
+        nar   = a17 + b17 + {16'd0, is_sub_op};
+        nar_p = nar + wp1;
+        nar_m = nar - wp1;
+
+        dar         = 17'd0;
+        neg_branch  = 1'b0;
+        do_sub_wrap = 1'b0;
+        do_add_wrap = 1'b0;
+
+        case (agu_op)
+            AGU_INC: begin
+                do_sub_wrap = ((nar ^ a17) > mx17);
+            end
+            AGU_DEC: begin
+                do_sub_wrap = (((nar ^ a17) & mx17) > w17);
+            end
+            AGU_ADD: begin
+                dar = (nar ^ a17 ^ ix17) & mx17;
+                if (!ix[agu_ix_idx][15])
+                    do_sub_wrap = (dar > w17);
+                else
+                    do_add_wrap = (((nar_p ^ nar) & dar) <= w17);
+            end
+            AGU_SUB: begin
+                dar        = (nar ^ a17 ^ (~ix17)) & mx17;
+                neg_branch = ix[agu_ix_idx][15] && (ix[agu_ix_idx][14:0] != 15'd0);
+                if (neg_branch)
+                    do_sub_wrap = (dar > w17);
+                else
+                    do_add_wrap = (((nar_p ^ nar) & dar) <= w17);
+            end
+        endcase
+
+        if (do_sub_wrap)      agu_res = nar_m[15:0];
+        else if (do_add_wrap) agu_res = nar_p[15:0];
+        else                  agu_res = nar[15:0];
+    end
 
     // Fetch / IMEM read mux
     logic [15:0] fetch_word;
@@ -798,6 +878,9 @@ module flipper_dsp_core (
             ext_ls_wr_pend    <= 1'b0;
             ext_ls_wr_addr    <= 16'd0;
             ext_ls_wr_val     <= 16'd0;
+            ext_ar3_agu_pend  <= 1'b0;
+            ext_ar3_agu_add   <= 1'b0;
+            ext_ar3_slot_is_3 <= 1'b0;
             cr                <= 16'h00FF;
             sr                <= 16'h0000;
             prod_l            <= 16'd0; prod_m1 <= 16'd0; prod_h <= 16'd0; prod_m2 <= 16'd0;
@@ -860,6 +943,7 @@ module flipper_dsp_core (
                     st_sp[i] <= 4'd0; bl_en[i] <= 1'b0;
                 end
                 ext_ls_wr_pend    <= 1'b0;
+                ext_ar3_agu_pend  <= 1'b0;
                 cr                <= 16'h00FF;
                 sr                <= 16'h0000;
                 acc_reads_stopped <= 1'b0;
@@ -1061,23 +1145,24 @@ module flipper_dsp_core (
                             bl_en[i]  <= 1'b0;
                             bl_ext[i] <= 1'b0;
                         end
-                        ext_need_r2    <= 1'b0;
-                        ext_ls_wr_pend <= 1'b0;
+                        ext_need_r2      <= 1'b0;
+                        ext_ls_wr_pend   <= 1'b0;
+                        ext_ar3_agu_pend <= 1'b0;
 
                         if ((ext & 8'hFC) == 8'h04) begin
                             // DR $arR
                             bl_en[0]  <= 1'b1; bl_reg[0] <= {3'd0, ext[1:0]};
-                            bl_val[0] <= addr_dec(ar[ext[1:0]], wr[ext[1:0]]);
+                            bl_val[0] <= agu_res;
                             state     <= ST_EXEC;
                         end else if ((ext & 8'hFC) == 8'h08) begin
                             // IR $arR
                             bl_en[0]  <= 1'b1; bl_reg[0] <= {3'd0, ext[1:0]};
-                            bl_val[0] <= addr_inc(ar[ext[1:0]], wr[ext[1:0]]);
+                            bl_val[0] <= agu_res;
                             state     <= ST_EXEC;
                         end else if ((ext & 8'hFC) == 8'h0C) begin
                             // NR $arR
                             bl_en[0]  <= 1'b1; bl_reg[0] <= {3'd0, ext[1:0]};
-                            bl_val[0] <= addr_add(ar[ext[1:0]], ix[ext[1:0]], wr[ext[1:0]]);
+                            bl_val[0] <= agu_res;
                             state     <= ST_EXEC;
                         end else if ((ext & 8'hF0) == 8'h10) begin
                             // MV $axD.D, $acS.S (dreg=0x18+ext[3:2], sreg=0x1C+ext[1:0])
@@ -1090,8 +1175,7 @@ module flipper_dsp_core (
                             r_src = 5'd28 + {3'd0, ext[4:3]};
                             do_dmem_write(ar[ar_d], reg_read_noside(r_src), started_wr);
                             bl_en[0]  <= 1'b1; bl_reg[0] <= {3'd0, ar_d};
-                            bl_val[0] <= ext[2] ? addr_add(ar[ar_d], ix[ar_d], wr[ar_d])
-                                                : addr_inc(ar[ar_d], wr[ar_d]);
+                            bl_val[0] <= agu_res;
                             if (started_wr) begin
                                 acc_wr_phase      <= 1'b0;
                                 acc_return_to_ext <= 1'b1;
@@ -1106,8 +1190,7 @@ module flipper_dsp_core (
                             ea    = ar[ar_s];
                             bl_en[0]  <= 1'b1; bl_reg[0] <= r_dst; bl_ext[0] <= (r_dst >= 5'd30);
                             bl_en[1]  <= 1'b1; bl_reg[1] <= {3'd0, ar_s};
-                            bl_val[1] <= ext[2] ? addr_add(ar[ar_s], ix[ar_s], wr[ar_s])
-                                                : addr_inc(ar[ar_s], wr[ar_s]);
+                            bl_val[1] <= agu_res;
                             mem_rd_addr     <= ea;
                             mem_rd_ext_slot <= 1'b0;
                             core_dram_addr  <= ea[11:0];
@@ -1132,9 +1215,11 @@ module flipper_dsp_core (
                             end
                             bl_en[0]  <= 1'b1; bl_reg[0] <= r_dst;
                             bl_en[1]  <= 1'b1; bl_reg[1] <= 5'd3;
-                            bl_val[1] <= ext[3] ? addr_add(ar[3], ix[3], wr[3]) : addr_inc(ar[3], wr[3]);
+                            ext_ar3_agu_pend  <= 1'b1;
+                            ext_ar3_agu_add   <= ext[3];
+                            ext_ar3_slot_is_3 <= 1'b0;
                             bl_en[2]  <= 1'b1; bl_reg[2] <= 5'd0;
-                            bl_val[2] <= ext[2] ? addr_add(ar[0], ix[0], wr[0]) : addr_inc(ar[0], wr[0]);
+                            bl_val[2] <= agu_res;
                             mem_rd_addr     <= ea;
                             mem_rd_ext_slot <= 1'b0;
                             core_dram_addr  <= ea[11:0];
@@ -1156,9 +1241,11 @@ module flipper_dsp_core (
                                 bl_en[1] <= 1'b1; bl_reg[1] <= 5'd25 + {3'd0, ext[4], 1'b0}; // AXL1 or AXH1
                             end
                             bl_en[2]  <= 1'b1; bl_reg[2] <= {3'd0, ar_s};
-                            bl_val[2] <= ext[2] ? addr_add(ar[ar_s], ix[ar_s], wr[ar_s]) : addr_inc(ar[ar_s], wr[ar_s]);
+                            bl_val[2] <= agu_res;
                             bl_en[3]  <= 1'b1; bl_reg[3] <= 5'd3;
-                            bl_val[3] <= ext[3] ? addr_add(ar[3], ix[3], wr[3]) : addr_inc(ar[3], wr[3]);
+                            ext_ar3_agu_pend  <= 1'b1;
+                            ext_ar3_agu_add   <= ext[3];
+                            ext_ar3_slot_is_3 <= 1'b1;
 
                             ea = ar[ar_s];
                             ext_r1_addr <= ea;
@@ -1175,6 +1262,11 @@ module flipper_dsp_core (
                     end
 
                     ST_EXT_R1_WAIT: begin
+                        if (ext_ar3_agu_pend) begin
+                            ext_ar3_agu_pend <= 1'b0;
+                            if (ext_ar3_slot_is_3) bl_val[3] <= agu_res;
+                            else                   bl_val[1] <= agu_res;
+                        end
                         if (mem_rd_addr[15:12] == 4'hF) begin
                             if (mem_rd_addr == 16'hFFFF) cpu_mbox_rd_lo <= 1'b1;
                             if (mem_rd_addr == 16'hFFDD && !acc_reads_stopped) begin
@@ -1266,16 +1358,16 @@ module flipper_dsp_core (
                                 // NOP
                             end else if ((op1 & 16'hFFFC) == 16'h0004) begin
                                 // DAR $arD
-                                ar[op1[1:0]] <= addr_dec(ar[op1[1:0]], wr[op1[1:0]]);
+                                ar[op1[1:0]] <= agu_res;
                             end else if ((op1 & 16'hFFFC) == 16'h0008) begin
                                 // IAR $arD
-                                ar[op1[1:0]] <= addr_inc(ar[op1[1:0]], wr[op1[1:0]]);
+                                ar[op1[1:0]] <= agu_res;
                             end else if ((op1 & 16'hFFFC) == 16'h000C) begin
                                 // SUBARN $arD
-                                ar[op1[1:0]] <= addr_sub(ar[op1[1:0]], ix[op1[1:0]], wr[op1[1:0]]);
+                                ar[op1[1:0]] <= agu_res;
                             end else if ((op1 & 16'hFFF0) == 16'h0010) begin
                                 // ADDARN $arD, $ixS (D=bits[1:0], S=bits[3:2]!)
-                                ar[op1[1:0]] <= addr_add(ar[op1[1:0]], ix[op1[3:2]], wr[op1[1:0]]);
+                                ar[op1[1:0]] <= agu_res;
                             end else if (op1 == 16'h0021) begin
                                 // HALT
                                 halted_internal <= 1'b1;
@@ -1339,12 +1431,8 @@ module flipper_dsp_core (
                                 d_idx = op1[8];
                                 ar_s  = op1[1:0];
                                 ea    = ar[ar_s];
-                                case (op1[3:2])
-                                    2'd1: ar[ar_s] <= addr_dec(ar[ar_s], wr[ar_s]);
-                                    2'd2: ar[ar_s] <= addr_inc(ar[ar_s], wr[ar_s]);
-                                    2'd3: ar[ar_s] <= addr_add(ar[ar_s], ix[ar_s], wr[ar_s]);
-                                    default: ;
-                                endcase
+                                if (op1[3:2] != 2'd0)
+                                    ar[ar_s] <= agu_res;
                                 mem_rd_dst     <= 5'd30 + {4'd0, d_idx};
                                 mem_rd_extend  <= 1'b1;
                                 core_iram_addr <= ea[11:0];
@@ -1521,12 +1609,8 @@ module flipper_dsp_core (
                                 // LRR / LRRD / LRRI / LRRN
                                 ar_s = op1[6:5];
                                 ea   = ar[ar_s];
-                                case (op1[8:7])
-                                    2'd1: ar[ar_s] <= addr_dec(ar[ar_s], wr[ar_s]);
-                                    2'd2: ar[ar_s] <= addr_inc(ar[ar_s], wr[ar_s]);
-                                    2'd3: ar[ar_s] <= addr_add(ar[ar_s], ix[ar_s], wr[ar_s]);
-                                    default: ;
-                                endcase
+                                if (op1[8:7] != 2'd0)
+                                    ar[ar_s] <= agu_res;
                                 mem_rd_addr    <= ea;
                                 mem_rd_dst     <= op1[4:0];
                                 mem_rd_extend  <= 1'b1;
@@ -1540,12 +1624,8 @@ module flipper_dsp_core (
                                 v16  = reg_read_noside(op1[4:0]);
                                 maybe_pop_stack(op1[4:0]);
                                 do_dmem_write(ar[ar_d], v16, started_wr);
-                                case (op1[8:7])
-                                    2'd1: ar[ar_d] <= addr_dec(ar[ar_d], wr[ar_d]);
-                                    2'd2: ar[ar_d] <= addr_inc(ar[ar_d], wr[ar_d]);
-                                    2'd3: ar[ar_d] <= addr_add(ar[ar_d], ix[ar_d], wr[ar_d]);
-                                    default: ;
-                                endcase
+                                if (op1[8:7] != 2'd0)
+                                    ar[ar_d] <= agu_res;
                                 if (started_wr) begin
                                     acc_wr_phase      <= 1'b0;
                                     acc_return_to_ext <= 1'b0;
