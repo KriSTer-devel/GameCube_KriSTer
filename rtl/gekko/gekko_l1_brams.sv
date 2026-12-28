@@ -83,6 +83,38 @@ module gekko_l1_tag_tdp_bram (
     end
 endmodule
 
+// 512 x 16-bit Simple Dual-Port Byte-Write D$ Dirty+Epoch BRAM (1 x RAMB18E2)
+// Byte 0 (bits 7:0):  Way 0 {epoch[6:0], dirty}
+// Byte 1 (bits 15:8): Way 1 {epoch[6:0], dirty}
+// Active dirty iff (byte[7:1] == dc_epoch) && byte[0].
+// Independent byte write-enables allow updating Way 0 or Way 1 without RMW.
+module gekko_l1_dirty_sdp_bram (
+    input  logic        clk,
+    input  logic        we_en,
+    input  logic [1:0]  we,
+    input  logic [8:0]  waddr,
+    input  logic [15:0] wdata,
+    input  logic        re,
+    input  logic [8:0]  raddr,
+    output logic [15:0] rdata
+);
+    (* ram_style = "block" *) logic [15:0] mem [0:511];
+    integer di, b;
+    initial begin
+        for (di = 0; di < 512; di = di + 1) mem[di] = 16'd0;
+    end
+    always_ff @(posedge clk) begin
+        if (we_en) begin
+            for (b = 0; b < 2; b = b + 1) begin
+                if (we[b])
+                    mem[waddr][b*8 +: 8] <= wdata[b*8 +: 8];
+            end
+        end
+        if (re)
+            rdata <= mem[raddr];
+    end
+endmodule
+
 // 64-Entry Zero-Bubble Branch Target Buffer + 8-Entry Return Address Stack (~70 LUTs)
 // Combinational lookup in IF0 delivers 1.0-cycle taken branches (b, bl, bc, bdnz, blr)!
 module gekko_btb_ras (
