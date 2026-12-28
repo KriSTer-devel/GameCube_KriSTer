@@ -707,9 +707,14 @@ module gekko_cpu
     // =========================================================================
     // 4. Unified Coherency Snoop / DI / icbi Pipeline (Port B of I$ & D$ Tags)
     // =========================================================================
-    // Holds pending dma_snoop_en / icbi if simultaneous with 1/cyc di_ic_inval_en
-    logic        snp_hold_v, snp_hold_ic_only;
-    logic [24:5] snp_hold_pa;
+    // 4-entry snoop hold FIFO (prevents dma_snoop_en / icbi drops during 1/cyc di_ic_inval_en)
+    logic [20:0] snp_hold_fifo [0:3]; // {ic_only, pa[24:5]}
+    logic [1:0]  snp_hold_wptr, snp_hold_rptr;
+    logic [2:0]  snp_hold_cnt;
+    wire         snp_hold_v       = (snp_hold_cnt != 3'd0);
+    wire         snp_hold_full    = (snp_hold_cnt == 3'd4);
+    wire         snp_hold_ic_only = snp_hold_fifo[snp_hold_rptr][20];
+    wire [24:5]  snp_hold_pa      = snp_hold_fifo[snp_hold_rptr][19:0];
     logic        icbi_req_v;
     logic [24:5] icbi_req_pa;
 
@@ -938,7 +943,7 @@ module gekko_cpu
     logic [3:0]  mem_fpu_imm;
     logic        mem_fpu_rc;
     logic [2:0]  mem_cache_op; // 0=dcbst, 1=dcbf, 2=dcbi, 3=dcbz/dcbz_l, 4=icbi
-    logic        mem_is_halt, mem_is_sync;
+    logic        mem_is_halt, mem_is_sync, mem_is_eieio;
     logic [31:0] mem_psq_f0, mem_psq_f1;
 
     // MEM working registers for slow paths (evict/fill/flush/dcbz/div/multi/lc-dma/sync)
@@ -1363,10 +1368,10 @@ module gekko_cpu
                         dec_ra_is_ra0 = 1'b1;
                         dec_uses_rb   = 1'b1;
                     end
-                    10'd598: begin // sync
+                    10'd598, 10'd854: begin // sync, eieio
                         dec_cls = CLS_SERIAL;
                     end
-                    10'd4, 10'd306, 10'd246, 10'd278, 10'd854: begin // tw, tlbie, dcbtst, dcbt, eieio
+                    10'd4, 10'd306, 10'd246, 10'd278: begin // tw, tlbie, dcbtst, dcbt
                         dec_cls = CLS_NOP;
                     end
                     10'd20: begin // lwarx
@@ -2185,9 +2190,10 @@ module gekko_cpu
     wire ex_is_icbi     = (ex_cls == CLS_CACHE) && (ex_xo10 == 10'd982);
     wire ex_is_halt_op  = (ex_opcd == 6'd3) && (ex_insn == 32'h0FE0_0000);
     wire ex_is_sync_op  = (ex_opcd == 6'd31) && (ex_xo10 == 10'd598);
+    wire ex_is_eieio_op = (ex_opcd == 6'd31) && (ex_xo10 == 10'd854);
 
     wire ex_serial_redirect = ex_is_sc || ex_is_rfi || ex_is_isync || ex_is_mtmsr ||
-                              ex_is_slow_mtspr || ex_is_icbi || ex_is_halt_op || ex_is_sync_op;
+                              ex_is_slow_mtspr || ex_is_icbi || ex_is_halt_op || ex_is_sync_op || ex_is_eieio_op;
 
     assign ex_flush_fe = ex_fire && (ex_fp_trap || ex_br_mispred || ex_smc_mispred || ex_serial_redirect);
 
@@ -2313,7 +2319,7 @@ module gekko_cpu
         (mem_cls == CLS_FPU_SLOW) ||
         (mem_cls == CLS_CACHE && !mem_fast_cache_noop) ||
         (mem_cls == CLS_MULTI) ||
-        (mem_cls == CLS_SERIAL && (mem_is_sync || mem_is_halt || (mem_insn[31:26] == 6'd31 && mem_insn[10:1] == 10'd467 && {mem_insn[15:11], mem_insn[20:16]} == 10'd923 && mem_wval[1])))
+        (mem_cls == CLS_SERIAL && (mem_is_sync || mem_is_eieio || mem_is_halt || (mem_insn[31:26] == 6'd31 && mem_insn[10:1] == 10'd467 && {mem_insn[15:11], mem_insn[20:16]} == 10'd923 && mem_wval[1])))
     );
 
     assign mem_stall = (mm_st != MM_IDLE) || mem_idle_needs_stall;
@@ -2759,7 +2765,8 @@ module gekko_cpu
 
             st_fwd_v    <= 1'b0;   st_fwd_pa <= 22'd0; st_fwd_be <= 8'd0; st_fwd_data <= 64'd0;
 
-            snp_hold_v <= 1'b0; snp_hold_ic_only <= 1'b0; snp_hold_pa <= 20'd0;
+            snp_hold_wptr <= 2'd0; snp_hold_rptr <= 2'd0; snp_hold_cnt <= 3'd0;
+            snp_hold_fifo[0] <= 21'd0; snp_hold_fifo[1] <= 21'd0; snp_hold_fifo[2] <= 21'd0; snp_hold_fifo[3] <= 21'd0;
             icbi_req_v <= 1'b0; icbi_req_pa <= 20'd0;
             snp_chk_v  <= 1'b0; snp_chk_ic_only <= 1'b0; snp_chk_pa <= 20'd0;
             snp_ic_inv_w0 <= 1'b0; snp_ic_inv_w1 <= 1'b0; snp_ic_inv_pa <= 20'd0;
@@ -2838,7 +2845,7 @@ module gekko_cpu
             mem_fpu_opcd <= 6'd0; mem_fpu_xo <= 10'd0;
             mem_fpu_fra <= 5'd0; mem_fpu_frb <= 5'd0; mem_fpu_frc <= 5'd0;
             mem_fpu_fm <= 8'd0; mem_fpu_imm <= 4'd0; mem_fpu_rc <= 1'b0;
-            mem_cache_op <= 3'd0; mem_is_halt <= 1'b0; mem_is_sync <= 1'b0;
+            mem_cache_op <= 3'd0; mem_is_halt <= 1'b0; mem_is_sync <= 1'b0; mem_is_eieio <= 1'b0;
             mem_psq_f0 <= 32'd0; mem_psq_f1 <= 32'd0;
 
             mm_beat <= 3'd0; mm_way <= 1'b0; mm_evict_pa <= 20'd0; mm_evict_inval_l2 <= 1'b0;
@@ -2978,17 +2985,27 @@ module gekko_cpu
             // -----------------------------------------------------------------
             // C. Coherency Snoop / DI Range Inval / icbi Tag-Check Pipeline
             // -----------------------------------------------------------------
-            // Buffer simultaneous dma_snoop_en when di_ic_inval_en takes Port B
-            if (di_ic_inval_en && dma_snoop_en) begin
-                snp_hold_v       <= 1'b1;
-                snp_hold_ic_only <= 1'b0;
-                snp_hold_pa      <= dma_snoop_addr[24:5];
-            end else if (!di_ic_inval_en && !dma_snoop_en && snp_hold_v) begin
-                snp_hold_v <= 1'b0;
-            end else if (icbi_req_v && (di_ic_inval_en || dma_snoop_en || snp_hold_v)) begin
-                snp_hold_v       <= 1'b1;
-                snp_hold_ic_only <= 1'b1;
-                snp_hold_pa      <= icbi_req_pa;
+            // 4-entry snoop hold FIFO (never drops dma_snoop_en or icbi on simultaneous Port B collision!)
+            begin
+                logic snp_push_dma, snp_push_icbi, snp_pop_now;
+                snp_push_dma  = di_ic_inval_en && dma_snoop_en && !snp_hold_full;
+                snp_push_icbi = icbi_req_v && (di_ic_inval_en || dma_snoop_en || snp_hold_v) && !snp_push_dma && !snp_hold_full;
+                snp_pop_now   = !di_ic_inval_en && !dma_snoop_en && snp_hold_v;
+                if (snp_push_dma) begin
+                    snp_hold_fifo[snp_hold_wptr] <= {1'b0, dma_snoop_addr[24:5]};
+                    snp_hold_wptr <= snp_hold_wptr + 2'd1;
+                end else if (snp_push_icbi) begin
+                    snp_hold_fifo[snp_hold_wptr] <= {1'b1, icbi_req_pa};
+                    snp_hold_wptr <= snp_hold_wptr + 2'd1;
+                end
+                if (snp_pop_now) begin
+                    snp_hold_rptr <= snp_hold_rptr + 2'd1;
+                end
+                case ({(snp_push_dma || snp_push_icbi), snp_pop_now})
+                    2'b10:   snp_hold_cnt <= snp_hold_cnt + 3'd1;
+                    2'b01:   snp_hold_cnt <= snp_hold_cnt - 3'd1;
+                    default: ;
+                endcase
             end
 
             snp_chk_v       <= snp_issue_v;
@@ -3043,6 +3060,7 @@ module gekko_cpu
                 wb_pop_now  = 1'b0;
 
                 wb_force_drain = wb_buf_full ||
+                                 (mm_dc_bus_req && mm_dc_bus_we && !mm_dc_bus_cached) ||
                                  (mm_dc_bus_req && wb_cam_hit(mm_dc_bus_addr[24:5], wb_buf_v[0], wb_buf_pa[0], wb_buf_v[1], wb_buf_pa[1])) ||
                                  (ic_miss_req   && wb_cam_hit(ic_miss_pa[24:5],     wb_buf_v[0], wb_buf_pa[0], wb_buf_v[1], wb_buf_pa[1])) ||
                                  (mm_st == MM_SYNC_TAG || mm_st == MM_SYNC_CHK || mm_st == MM_SYNC_RD ||
@@ -3695,6 +3713,8 @@ module gekko_cpu
                                         end else begin
                                             mm_st <= MM_SYNC_WAIT;
                                         end
+                                    end else if (mem_is_eieio) begin
+                                        mm_st <= MM_SYNC_WAIT;
                                     end else if (mem_insn[31:26] == 6'd31 && mem_insn[10:1] == 10'd467 &&
                                                  {mem_insn[15:11], mem_insn[20:16]} == 10'd923 && mem_wval[1]) begin
                                         // Hardware Locked-Cache DMA (SPR 923)
@@ -4727,6 +4747,7 @@ module gekko_cpu
                         mem_spans_dw       <= ({1'b0, ex_pa[2:0]} + {1'b0, ex_mem_sz}) > 4'd8;
                         mem_is_halt        <= ex_is_halt_op;
                         mem_is_sync        <= ex_is_sync_op;
+                        mem_is_eieio       <= ex_is_eieio_op;
 
                         // Store data & PSQ GQR fields
                         if (ex_is_fp_mem && ex_is_psq) begin

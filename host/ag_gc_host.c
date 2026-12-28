@@ -42,6 +42,8 @@
 #define GC_DDR_BASE        0x40000000UL
 #define GC_DDR_SIZE        0x04000000UL  /* 64 MB: 24 MB MEM1 + 16 MB ARAM + 2 MB MemCard + scratch */
 #define GC_MEM1_SIZE       0x01800000UL  /* 24 MB */
+#define GC_ARAM_OFF        0x02000000UL  /* 0x4200_0000: 16 MB ARAM */
+#define GC_ARAM_SIZE       0x01000000UL  /* 16 MB */
 #define GC_MCARD_OFF       0x03000000UL  /* 0x4300_0000: 2 MB EXI Slot A Memory Card (251 blocks) */
 #define GC_MCARD_SIZE      0x00200000UL  /* 2 MB */
 
@@ -986,6 +988,14 @@ int main(int argc, char **argv) {
     /* Hold PL GameCube in reset while staging MEM1 + optional BRAMs */
     mmio[REG_CTRL] = 0;
     __sync_synchronize();
+
+    /* Batch 5: Deterministically zero full 24 MB MEM1 + 16 MB ARAM (eliminates stale DDR4/ARAM across runs) */
+    ddr_memset(ddr, 0, GC_MEM1_SIZE);
+    ddr_memset(ddr + GC_ARAM_OFF, 0, GC_ARAM_SIZE);
+    __sync_synchronize();
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
 
     load_bram_file(mmio, 0, dsp_rom,   2);
     load_bram_file(mmio, 1, dsp_coef,  2);

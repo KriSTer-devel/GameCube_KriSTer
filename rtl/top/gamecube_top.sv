@@ -420,9 +420,12 @@ module gamecube_top
     // all MMIO reads and non-DMA writes (PE, VI, PI, MI, SI, AI) proceed with zero stall!
     wire mmio_is_dma_kick = cpu_bus_we && (
         (mmio_addr16[15:12] == 4'h0) ||       // CP
-        (mmio_addr16[15:12] == 4'h5) ||       // DSP
+        (mmio_addr16[15:12] == 4'h2) ||       // VI (TFBL/BFBL)
+        (mmio_addr16[15:12] == 4'h3) ||       // PI (PI_CP_WPTR)
+        (mmio_addr16[15:12] == 4'h5) ||       // DSP (AR_DMA / AI_DMA)
         (mmio_addr16[15:10] == 6'b0110_00) || // DI
-        (mmio_addr16[15:10] == 6'b0110_10)    // EXI
+        (mmio_addr16[15:10] == 6'b0110_10) || // EXI
+        (mmio_addr16[15:10] == 6'b0110_11)    // AI
     );
     wire mmio_posted_ok = !mmio_is_dma_kick || !l2_wr_posted;
 
