@@ -435,6 +435,7 @@ module flipper_gx_tex (
         TS_TILE_ADDR,
         TS_WRAP_FOLD,
         TS_NEXT_TILE,
+        TS_TAG_CHK,
         TS_DECODE,
         TS_FILL_REQ,
         TS_FILL_WAIT,
@@ -588,6 +589,53 @@ module flipper_gx_tex (
         end
     end
 
+    // Tag comparison & active 256-bit tile selection
+    wire [31:0]  expected_tag = {1'b1, cache_epoch, cur_tile_pa[24:15], 1'b0};
+    wire         hit_way0     = (tt0_rdata == expected_tag);
+    wire         hit_way1     = (tt1_rdata == expected_tag);
+    wire         way0_valid   = (tt0_rdata[31:11] == {1'b1, cache_epoch});
+    wire         way1_valid   = (tt1_rdata[31:11] == {1'b1, cache_epoch});
+    logic [255:0] active_tile_r;
+    wire [255:0] active_tile  = (tst == TS_FILL_DECODE) ? fill_buf : active_tile_r;
+
+    // TEX-2: 2-Way Parallel Tap Selector + Format & TLUT Decoders (cuts decoders & TLUT BRAMs in half!)
+    logic [1:0] dec_idx_a, dec_idx_b;
+    logic       dec_en_a,  dec_en_b;
+    always_comb begin
+        case (cur_tile_mask)
+            4'b1111: begin
+                dec_idx_a = dec_hi ? 2'd2 : 2'd0;
+                dec_idx_b = dec_hi ? 2'd3 : 2'd1;
+                dec_en_a  = 1'b1; dec_en_b = 1'b1;
+            end
+            4'b0011: begin dec_idx_a = 2'd0; dec_idx_b = 2'd1; dec_en_a = 1'b1; dec_en_b = 1'b1; end
+            4'b1100: begin dec_idx_a = 2'd2; dec_idx_b = 2'd3; dec_en_a = 1'b1; dec_en_b = 1'b1; end
+            4'b0101: begin dec_idx_a = 2'd0; dec_idx_b = 2'd2; dec_en_a = 1'b1; dec_en_b = 1'b1; end
+            4'b1010: begin dec_idx_a = 2'd1; dec_idx_b = 2'd3; dec_en_a = 1'b1; dec_en_b = 1'b1; end
+            4'b0001: begin dec_idx_a = 2'd0; dec_idx_b = 2'd0; dec_en_a = 1'b1; dec_en_b = 1'b0; end
+            4'b0010: begin dec_idx_a = 2'd1; dec_idx_b = 2'd1; dec_en_a = 1'b1; dec_en_b = 1'b0; end
+            4'b0100: begin dec_idx_a = 2'd2; dec_idx_b = 2'd2; dec_en_a = 1'b1; dec_en_b = 1'b0; end
+            default: begin dec_idx_a = 2'd3; dec_idx_b = 2'd3; dec_en_a = 1'b1; dec_en_b = 1'b0; end
+        endcase
+    end
+
+    wire [31:0] dec_tap_a = decode_tap_from_tile(active_tile, c_fmt, tap_bx[dec_idx_a], tap_by[dec_idx_a]);
+    wire [31:0] dec_tap_b = decode_tap_from_tile(active_tile, c_fmt, tap_bx[dec_idx_b], tap_by[dec_idx_b]);
+
+    wire [31:0] tlut_rgba_a = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata0);
+    wire [31:0] tlut_rgba_b = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata1);
+
+    // Combinational BRAM read/write control (strictly FF->BRAM, zero BRAM->BRAM paths!)
+    logic [255:0] fill_complete_tile;
+    always_comb begin
+        fill_complete_tile = fill_buf;
+        if (dma_burst_cap) begin
+            fill_complete_tile[{dma_burst_idx, 6'd0} +: 64] = bswap_beat64(dma_rdata64);
+        end else begin
+            fill_complete_tile[{fill_word, 5'd0} +: 32] = dma_rdata;
+        end
+    end
+
     always_ff @(posedge clk) begin
         if (tst == TS_WRAP && !any_fold) begin
             logic [4:0] wx0_t, wx1_t, wy0_t, wy1_t;
@@ -611,7 +659,10 @@ module flipper_gx_tex (
             bw2 <= b_en ? (9'(wx0_t) * 9'(wy1_t)) : 9'd0;
             bw3 <= b_en ? (9'(wx1_t) * 9'(wy1_t)) : 9'd0;
         end
-        if ((tst == TS_DECODE || tst == TS_FILL_DECODE) && ((tst == TS_FILL_DECODE) || hit_way0 || hit_way1)) begin
+        if (tst == TS_TAG_CHK && (hit_way0 || hit_way1)) begin
+            active_tile_r <= hit_way0 ? tc0_rdata : tc1_rdata;
+        end
+        if (tst == TS_DECODE || tst == TS_FILL_DECODE) begin
             if (c_fmt == 4'h8 || c_fmt == 4'h9) begin
                 if (dec_en_a) ci_lat[dec_idx_a] <= dec_tap_a[7:0];
                 if (dec_en_b) ci_lat[dec_idx_b] <= dec_tap_b[7:0];
@@ -675,51 +726,7 @@ module flipper_gx_tex (
         end
     end
 
-    // Tag comparison & active 256-bit tile selection
-    wire [31:0]  expected_tag = {1'b1, cache_epoch, cur_tile_pa[24:15], 1'b0};
-    wire         hit_way0     = (tt0_rdata == expected_tag);
-    wire         hit_way1     = (tt1_rdata == expected_tag);
-    wire         way0_valid   = (tt0_rdata[31:11] == {1'b1, cache_epoch});
-    wire         way1_valid   = (tt1_rdata[31:11] == {1'b1, cache_epoch});
-    wire [255:0] active_tile  = (tst == TS_FILL_DECODE) ? fill_buf : (hit_way0 ? tc0_rdata : tc1_rdata);
 
-    // TEX-2: 2-Way Parallel Tap Selector + Format & TLUT Decoders (cuts decoders & TLUT BRAMs in half!)
-    logic [1:0] dec_idx_a, dec_idx_b;
-    logic       dec_en_a,  dec_en_b;
-    always_comb begin
-        case (cur_tile_mask)
-            4'b1111: begin
-                dec_idx_a = dec_hi ? 2'd2 : 2'd0;
-                dec_idx_b = dec_hi ? 2'd3 : 2'd1;
-                dec_en_a  = 1'b1; dec_en_b = 1'b1;
-            end
-            4'b0011: begin dec_idx_a = 2'd0; dec_idx_b = 2'd1; dec_en_a = 1'b1; dec_en_b = 1'b1; end
-            4'b1100: begin dec_idx_a = 2'd2; dec_idx_b = 2'd3; dec_en_a = 1'b1; dec_en_b = 1'b1; end
-            4'b0101: begin dec_idx_a = 2'd0; dec_idx_b = 2'd2; dec_en_a = 1'b1; dec_en_b = 1'b1; end
-            4'b1010: begin dec_idx_a = 2'd1; dec_idx_b = 2'd3; dec_en_a = 1'b1; dec_en_b = 1'b1; end
-            4'b0001: begin dec_idx_a = 2'd0; dec_idx_b = 2'd0; dec_en_a = 1'b1; dec_en_b = 1'b0; end
-            4'b0010: begin dec_idx_a = 2'd1; dec_idx_b = 2'd1; dec_en_a = 1'b1; dec_en_b = 1'b0; end
-            4'b0100: begin dec_idx_a = 2'd2; dec_idx_b = 2'd2; dec_en_a = 1'b1; dec_en_b = 1'b0; end
-            default: begin dec_idx_a = 2'd3; dec_idx_b = 2'd3; dec_en_a = 1'b1; dec_en_b = 1'b0; end
-        endcase
-    end
-
-    wire [31:0] dec_tap_a = decode_tap_from_tile(active_tile, c_fmt, tap_bx[dec_idx_a], tap_by[dec_idx_a]);
-    wire [31:0] dec_tap_b = decode_tap_from_tile(active_tile, c_fmt, tap_bx[dec_idx_b], tap_by[dec_idx_b]);
-
-    wire [31:0] tlut_rgba_a = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata0);
-    wire [31:0] tlut_rgba_b = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata1);
-
-    // Combinational BRAM read/write control (strictly FF->BRAM, zero BRAM->BRAM paths!)
-    logic [255:0] fill_complete_tile;
-    always_comb begin
-        fill_complete_tile = fill_buf;
-        if (dma_burst_cap) begin
-            fill_complete_tile[{dma_burst_idx, 6'd0} +: 64] = bswap_beat64(dma_rdata64);
-        end else begin
-            fill_complete_tile[{fill_word, 5'd0} +: 32] = dma_rdata;
-        end
-    end
 
     wire fill_write_now = (tst == TS_FILL_WAIT) && dma_ready && (dma_burst_cap || (fill_word == 3'd7));
 
@@ -734,7 +741,7 @@ module flipper_gx_tex (
         tt_wdata  = expected_tag;
         lru_ren   = 1'b0;
         lru_raddr = cur_tile_pa[14:5];
-        lru_we    = ((tst == TS_DECODE) && !dec_hi && (hit_way0 || hit_way1)) || fill_write_now;
+        lru_we    = ((tst == TS_TAG_CHK) && (hit_way0 || hit_way1)) || fill_write_now;
         lru_waddr = cur_tile_pa[14:5];
         lru_wdata = fill_write_now ? ~fill_way : hit_way0;
 
@@ -1065,7 +1072,7 @@ module flipper_gx_tex (
                         tile_pa_list[2]   <= pa_01_c; tile_mask_list[2] <= 4'b0100;
                         tile_pa_list[3]   <= pa_11_c; tile_mask_list[3] <= 4'b1000;
                     end
-                    tst <= TS_DECODE;
+                    tst <= TS_TAG_CHK;
                 end
 
                 TS_WRAP_FOLD: begin
@@ -1093,12 +1100,35 @@ module flipper_gx_tex (
                 // Launch BRAM + LRU read for RGBA8 GB half or next cross-tile pass (breaks any BRAM->BRAM path!)
                 TS_NEXT_TILE: begin
                     dec_hi <= 1'b0;
-                    tst    <= TS_DECODE;
+                    tst    <= TS_TAG_CHK;
                 end
 
-                // Check 2-way tags and decode up to 2 taps/cycle (TEX-2)!
+                // 1-cycle registered tag check + active_tile_r capture (breaks BRAM->decoder 135 MHz path!)
+                TS_TAG_CHK: begin
+                    if (hit_way0 || hit_way1) begin
+                        dec_hi <= 1'b0;
+                        tst    <= TS_DECODE;
+                    end else begin
+                        // Cache MISS: select victim way (prefer invalid way, else RAMB18 PLRU)
+                        if (!way0_valid)      fill_way <= 1'b0;
+                        else if (!way1_valid) fill_way <= 1'b1;
+                        else                  fill_way <= lru_rdata;
+                        fill_word <= 3'd0;
+                        dec_hi    <= 1'b0;
+                        if (dma_burst_cap) begin
+                            dma_req   <= 1'b1;
+                            dma_burst <= 1'b1;
+                            dma_addr  <= {cur_tile_pa[24:5], 5'b00000};
+                            tst       <= TS_FILL_WAIT;
+                        end else begin
+                            tst <= TS_FILL_REQ;
+                        end
+                    end
+                end
+
+                // Decode up to 2 taps/cycle directly from registered active_tile_r / fill_buf (TEX-2)!
                 TS_DECODE, TS_FILL_DECODE: begin
-                    if ((tst == TS_FILL_DECODE) || hit_way0 || hit_way1) begin
+                    if (1'b1) begin
                         if ((cur_tile_mask == 4'b1111) && !dec_hi) begin
                             // 4-tap intra-tile hit: beat 0 decoded taps {0,1} in reset-free block; beat 1 decodes {2,3}!
                             dec_hi <= 1'b1;

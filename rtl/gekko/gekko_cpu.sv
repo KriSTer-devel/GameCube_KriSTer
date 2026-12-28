@@ -673,6 +673,8 @@ module gekko_cpu
     logic        btb_inval_all;
     logic        btb_upd_valid, btb_upd_is_br, btb_upd_is_call, btb_upd_is_ret, btb_upd_taken;
     logic [31:0] btb_upd_pc, btb_upd_target;
+    logic        ex_pred_hit;
+    logic [1:0]  ex_pred_cnt;
 
     gekko_btb_ras u_btb (
         .clk         (clk),
@@ -854,8 +856,7 @@ module gekko_cpu
 
     logic        ex_v;
     logic [31:0] ex_pc, ex_insn, ex_pred_target;
-    logic        ex_pred_taken, ex_pred_hit;
-    logic [1:0]  ex_pred_cnt;
+    logic        ex_pred_taken;
     insn_cls_t   ex_cls;
     logic [4:0]  ex_ra, ex_rb, ex_rs, ex_dst;
     logic        ex_uses_ra, ex_ra_is_ra0, ex_uses_rb, ex_uses_rs;
@@ -2480,7 +2481,7 @@ module gekko_cpu
         dc_t_a_en    = 1'b0;
         dc_t_a_we0   = 1'b0;
         dc_t_a_we1   = 1'b0;
-        dc_t_a_addr  = 9'd0;
+        dc_t_a_addr  = ex_ea_raw[13:5];
         dc_t_a_wdata = 18'd0;
         if (!dc_scrub_done) begin
             dc_t_a_en    = 1'b1;
@@ -2528,7 +2529,7 @@ module gekko_cpu
 
         // --- D$ Dirty+Epoch SDP BRAM Port B (always reads in lockstep with Tag BRAM Port A reads) ---
         dc_dirty_re    = 1'b0;
-        dc_dirty_raddr = 9'd0;
+        dc_dirty_raddr = ex_ea_raw[13:5];
         if (mm_st == MM_SYNC_TAG) begin
             dc_dirty_re    = 1'b1;
             dc_dirty_raddr = sync_set;
@@ -3053,7 +3054,7 @@ module gekko_cpu
                             if (mm_dc_bus_burst) begin
                                 bus_owner      <= BO_DC_MISS;
                                 dc_fill_way    <= mm_way;
-                                dc_fill_pa     <= mm_dc_bus_addr;
+                                dc_fill_pa     <= {mm_dc_bus_addr[31:5], 5'b00000};
                                 dc_fill_cancel <= 1'b0;
                                 dc_fill_seen   <= 4'd0;
                             end else begin
@@ -3061,9 +3062,9 @@ module gekko_cpu
                             end
                             bus_req    <= 1'b1;
                             bus_we     <= mm_dc_bus_we;
-                            bus_size   <= mm_dc_bus_size;
+                            bus_size   <= mm_dc_bus_burst ? 3'd4 : mm_dc_bus_size;
                             bus_cached <= mm_dc_bus_cached;
-                            bus_addr   <= mm_dc_bus_addr;
+                            bus_addr   <= mm_dc_bus_burst ? {mm_dc_bus_addr[31:5], 5'b00000} : mm_dc_bus_addr;
                             bus_wdata  <= mm_dc_bus_wdata;
                         end else if (ic_miss_req && !ex_flush_fe && !irq_drain && !irq_pending) begin
                             bus_owner            <= BO_IC_MISS;
