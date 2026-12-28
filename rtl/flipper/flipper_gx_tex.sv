@@ -1392,7 +1392,16 @@ module flipper_gx_tex (
                 SLOW_DECODE,
                 SLOW_FILL_DECODE: begin
                     if (s_fmt == 4'h8 || s_fmt == 4'h9) begin
-                        slow_st <= SLOW_TLUT_RD;
+                        // CI4/CI8: the 2-port TLUT cannot decode 4 taps at once. When all 4 bilinear
+                        // taps share one tile (mask 1111), take a second decode cycle with s_dec_hi=1
+                        // so s_ci[2]/s_ci[3] are captured before the TLUT lookups (else they hold
+                        // stale indices from an earlier pixel).
+                        if ((s_cur_mask == 4'b1111) && !s_dec_hi) begin
+                            s_dec_hi <= 1'b1;
+                        end else begin
+                            s_dec_hi <= 1'b0;
+                            slow_st  <= SLOW_TLUT_RD;
+                        end
                     end else if ((s_cur_mask == 4'b1111) && !s_dec_hi && !s_dec_4tap) begin
                         s_dec_hi <= 1'b1;
                     end else begin
