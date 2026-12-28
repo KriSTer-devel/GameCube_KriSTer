@@ -1252,6 +1252,7 @@ module gamecube_top
         .resp_b          (tex_resp_b),
         .resp_a          (tex_resp_a),
         .tex_busy        (tex_busy),
+        .req_ready       (),
         .map_width       (map_width),
         .map_height      (map_height),
         .dma_req         (tex_dma_req),
