@@ -139,7 +139,7 @@ module gekko_l2_cache #(
     logic [31:0] burst_ret_word;
 
     // 16-Entry Posted Write FIFO (accepts two full 32B dirty evictions back-to-back!)
-    (* ram_style = "distributed" *) logic [24:0] pw_addr  [0:15];
+    logic [24:0] pw_addr  [0:15];
     (* ram_style = "distributed" *) logic [31:0] pw_wdata [0:15];
     (* ram_style = "distributed" *) logic [2:0]  pw_size  [0:15];
     logic [3:0]  pw_wptr, pw_rptr;

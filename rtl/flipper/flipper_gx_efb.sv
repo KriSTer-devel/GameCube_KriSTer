@@ -26,14 +26,19 @@ module efb_uram_bank #(
     (* ram_style = "ultra", cascade_height = 1 *) logic [71:0] mem [0:DEPTH-1];
     logic [71:0] rd_stage0, rd_b_stage0;
 
-    // Native URAM288 READ_FIRST with matched CE on rd_stage0 & rdata for 100% OREG_A absorption!
+    // Native URAM288 True Dual-Port NO_CHANGE with matched CE on rd_stage0 & rdata for 100% OREG_A absorption!
+    // ST_COPY_BURST / ST_COPY_YS_LOAD (copy_src_x[1:0]==0) read all 4 banks on even cycles (we==0)
+    // and clear the same x_group on odd cycles (we!=0), where NO_CHANGE holds rd_stage0 intact.
     always_ff @(posedge clk) begin
         if (en) begin
-            for (int b = 0; b < 9; b++) begin
-                if (we[b]) mem[addr][b*8 +: 8] <= wdata[b*8 +: 8];
+            if (|we) begin
+                for (int b = 0; b < 9; b++) begin
+                    if (we[b]) mem[addr][b*8 +: 8] <= wdata[b*8 +: 8];
+                end
+            end else begin
+                rd_stage0 <= mem[addr];
             end
-            rd_stage0 <= mem[addr];
-            rdata     <= rd_stage0;
+            rdata <= rd_stage0;
         end
     end
     // Port B: Read-only with matched 2-stage OREG_B absorption
