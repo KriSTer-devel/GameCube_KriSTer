@@ -135,7 +135,7 @@ module tb_phase12_unit
         .resp_valid(fpu_resp_v), .resp_cr_we(fpu_cr_we), .resp_cr_field(fpu_cr_field),
         .resp_cr_val(fpu_cr_val), .fpscr_out(fpu_fpscr),
         .fpu_can_accept_pipe(), .fpu_can_accept_nonpipe(),
-        .fpu_pipe_busy(), .fpu_pending_mask(), .fpr_ps0_exact_f32()
+        .fpu_pipe_busy(), .fpu_pipe_pending_mask(), .fpu_pending_mask(), .fpr_ps0_exact_f32()
     );
 
     logic [7:0] st;

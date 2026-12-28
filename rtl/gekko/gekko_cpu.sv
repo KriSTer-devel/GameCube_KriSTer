@@ -413,7 +413,7 @@ module gekko_cpu
     logic [3:0]  fpu_resp_cr_val;
     logic [31:0] fpscr_val;
     logic        fpu_can_accept_pipe, fpu_can_accept_nonpipe, fpu_pipe_busy;
-    logic [31:0] fpu_pending_mask, fpu_ps0_exact_f32;
+    logic [31:0] fpu_pending_mask, fpu_pipe_pending_mask, fpu_ps0_exact_f32;
 
     gekko_fpu_ps u_fpu_ps (
         .clk                    (clk),
@@ -445,6 +445,7 @@ module gekko_cpu
         .fpu_can_accept_nonpipe (fpu_can_accept_nonpipe),
         .fpu_pipe_busy          (fpu_pipe_busy),
         .fpu_pending_mask       (fpu_pending_mask),
+        .fpu_pipe_pending_mask  (fpu_pipe_pending_mask),
         .fpr_ps0_exact_f32      (fpu_ps0_exact_f32)
     );
 
@@ -1163,12 +1164,16 @@ module gekko_cpu
                             (id_spr == 10'd26) || (id_spr == 10'd27) ||
                             (id_spr[9:2] == 8'd68);
 
-    wire id_is_ps_pipe  = (id_opcd == 6'd4) && (
+    wire id_is_ps_x_pipe = (id_opcd == 6'd4) && (
+        id_xo10 == 10'd40  || id_xo10 == 10'd72  || id_xo10 == 10'd136 || id_xo10 == 10'd264 ||
+        id_xo10 == 10'd528 || id_xo10 == 10'd560 || id_xo10 == 10'd592 || id_xo10 == 10'd624
+    );
+    wire id_is_ps_pipe  = ((id_opcd == 6'd4) && (
         id_xo5 == 5'd10 || id_xo5 == 5'd11 || id_xo5 == 5'd12 || id_xo5 == 5'd13 ||
         id_xo5 == 5'd14 || id_xo5 == 5'd15 || id_xo5 == 5'd20 || id_xo5 == 5'd21 ||
         id_xo5 == 5'd23 || id_xo5 == 5'd25 || id_xo5 == 5'd28 || id_xo5 == 5'd29 ||
         id_xo5 == 5'd30 || id_xo5 == 5'd31
-    );
+    )) || id_is_ps_x_pipe;
     wire id_is_f32_pipe = (id_opcd == 6'd59) && (
         id_xo5 == 5'd20 || id_xo5 == 5'd21 || id_xo5 == 5'd25 ||
         id_xo5 == 5'd28 || id_xo5 == 5'd29 || id_xo5 == 5'd30 || id_xo5 == 5'd31
@@ -1249,7 +1254,7 @@ module gekko_cpu
                 end else begin
                     dec_cls            = CLS_FPU_SLOW;
                     dec_is_fp_insn     = 1'b1;
-                    dec_writes_cr_late = 1'b1;
+                    dec_writes_cr_late = id_rc || (id_xo10 == 10'd0) || (id_xo10 == 10'd32) || (id_xo10 == 10'd64) || (id_xo10 == 10'd96);
                 end
             end
 
@@ -1638,13 +1643,13 @@ module gekko_cpu
             6'd59: begin // FP32
                 dec_cls            = id_is_f32_pipe ? CLS_FPU_PIPE : CLS_FPU_SLOW;
                 dec_is_fp_insn     = 1'b1;
-                dec_writes_cr_late = id_is_f32_pipe ? id_rc : 1'b1;
+                dec_writes_cr_late = id_rc;
             end
 
             6'd63: begin // FP64 / Misc FPU
                 dec_cls            = CLS_FPU_SLOW;
                 dec_is_fp_insn     = 1'b1;
-                dec_writes_cr_late = 1'b1;
+                dec_writes_cr_late = id_rc || (id_xo10 == 10'd0) || (id_xo10 == 10'd32) || (id_xo10 == 10'd64);
             end
 
             default: dec_cls = CLS_NOP;
@@ -1746,17 +1751,20 @@ module gekko_cpu
     //   2) FP Store: wait for fpu_pending_mask[ex_rs] == 0 and no FP load to ex_rs in MEM
     //   3) FP Load: wait for fpu_pending_mask[ex_rD] == 0 (WAW safety)
     //   4) Non-pipe FPU op / FP trap / Serial / Cache / stwcx.: wait for fpu_pipe_busy == 0 (and !mem_v for stwcx./trap)
-    wire ex_fpu_pipe_uses_a = (ex_opcd == 6'd4 || ex_opcd == 6'd59);
+    wire ex_ps_is_unary  = (ex_opcd == 6'd4) && (ex_xo10 == 10'd40 || ex_xo10 == 10'd72 || ex_xo10 == 10'd136 || ex_xo10 == 10'd264);
+    wire ex_ps_is_merge  = (ex_opcd == 6'd4) && (ex_xo10 == 10'd528 || ex_xo10 == 10'd560 || ex_xo10 == 10'd592 || ex_xo10 == 10'd624);
+    wire ex_fpu_pipe_uses_a = (ex_opcd == 6'd4 || ex_opcd == 6'd59) && !ex_ps_is_unary;
     wire ex_fpu_pipe_uses_b = (ex_opcd == 6'd4 || ex_opcd == 6'd59) &&
-                              !(ex_insn[5:1] == 5'd12 || ex_insn[5:1] == 5'd13 || ex_insn[5:1] == 5'd25);
-    wire ex_fpu_pipe_uses_c = (ex_opcd == 6'd4 || ex_opcd == 6'd59) &&
+                              (ex_ps_is_unary || ex_ps_is_merge || !(ex_insn[5:1] == 5'd12 || ex_insn[5:1] == 5'd13 || ex_insn[5:1] == 5'd25));
+    wire ex_fpu_pipe_uses_c = (ex_opcd == 6'd4 || ex_opcd == 6'd59) && !ex_ps_is_unary && !ex_ps_is_merge &&
                               !(ex_insn[5:1] == 5'd20 || ex_insn[5:1] == 5'd21);
     wire mem_is_fp_load = mem_v && (mem_cls == CLS_LOAD) && mem_is_fp;
 
     // Include registered fpu_req_valid in effective scoreboard/busy so back-to-back dependent
     // FPU/FP-store ops in EX see a just-issued pipelined FPU op 1 cycle before u_fpu latches it!
     wire        fpu_req_hold = fpu_req_valid && fpu_req_is_pipe && !fpu_can_accept_pipe;
-    wire [31:0] fpu_pend_eff = fpu_pending_mask | (fpu_req_valid ? (32'd1 << fpu_req_frd) : 32'd0);
+    wire [31:0] fpu_pend_eff      = fpu_pending_mask      | (fpu_req_valid ? (32'd1 << fpu_req_frd) : 32'd0);
+    wire [31:0] fpu_pipe_pend_eff = fpu_pipe_pending_mask | (fpu_req_valid ? (32'd1 << fpu_req_frd) : 32'd0);
     wire        fpu_busy_eff = fpu_pipe_busy || fpu_req_valid;
 
     // Op 59 (fadds/fsubs/fmuls/fmadds/etc.) must run on the exact FP64 FSM whenever any
@@ -1771,10 +1779,10 @@ module gekko_cpu
 
     wire ex_fpu_pipe_haz = ex_is_fpu_pipe_eff && !ex_fp_trap && (
         !fpu_can_accept_pipe ||
-        (ex_fpu_pipe_uses_a && (fpu_pend_eff[ex_ra] || (mem_is_fp_load && mem_dst == ex_ra) || (fpr_wr_en && fpr_wr_idx == ex_ra))) ||
-        (ex_fpu_pipe_uses_b && (fpu_pend_eff[ex_rb] || (mem_is_fp_load && mem_dst == ex_rb) || (fpr_wr_en && fpr_wr_idx == ex_rb))) ||
-        (ex_fpu_pipe_uses_c && (fpu_pend_eff[ex_rC] || (mem_is_fp_load && mem_dst == ex_rC) || (fpr_wr_en && fpr_wr_idx == ex_rC))) ||
-        fpu_pend_eff[ex_rD] || (mem_is_fp_load && mem_dst == ex_rD) || (fpr_wr_en && fpr_wr_idx == ex_rD) ||
+        (ex_fpu_pipe_uses_a && (fpu_pipe_pend_eff[ex_ra] || (mem_is_fp_load && mem_dst == ex_ra))) ||
+        (ex_fpu_pipe_uses_b && (fpu_pipe_pend_eff[ex_rb] || (mem_is_fp_load && mem_dst == ex_rb))) ||
+        (ex_fpu_pipe_uses_c && (fpu_pipe_pend_eff[ex_rC] || (mem_is_fp_load && mem_dst == ex_rC))) ||
+        fpu_pipe_pend_eff[ex_rD] || (mem_is_fp_load && mem_dst == ex_rD) ||
         (ex_rc_f && fpu_busy_eff)
     );
     wire ex_fp_st_haz = (ex_cls == CLS_STORE) && ex_is_fp_mem && !ex_fp_trap && (

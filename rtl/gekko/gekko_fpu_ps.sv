@@ -42,6 +42,7 @@ module gekko_fpu_ps (
     output logic        fpu_can_accept_nonpipe,
     output logic        fpu_pipe_busy,
     output logic [31:0] fpu_pending_mask,
+    output logic [31:0] fpu_pipe_pending_mask,
     output logic [31:0] fpr_ps0_exact_f32
 );
 
@@ -429,12 +430,16 @@ module gekko_fpu_ps (
     //   - Rare op 63 (FP64), divides, fres/rsqrte, cmp, frsp, ctiw use legacy FSM
     // =========================================================================
     wire [4:0] req_xo5 = req_xo[4:0];
-    wire req_is_ps_pipe = (req_opcd == 6'd4) && (
+    wire req_is_ps_x_pipe = (req_opcd == 6'd4) && (
+        req_xo == 10'd40  || req_xo == 10'd72  || req_xo == 10'd136 || req_xo == 10'd264 ||
+        req_xo == 10'd528 || req_xo == 10'd560 || req_xo == 10'd592 || req_xo == 10'd624
+    );
+    wire req_is_ps_pipe = ((req_opcd == 6'd4) && (
         req_xo5 == 5'd10 || req_xo5 == 5'd11 || req_xo5 == 5'd12 || req_xo5 == 5'd13 ||
         req_xo5 == 5'd14 || req_xo5 == 5'd15 || req_xo5 == 5'd20 || req_xo5 == 5'd21 ||
         req_xo5 == 5'd23 || req_xo5 == 5'd25 || req_xo5 == 5'd28 || req_xo5 == 5'd29 ||
         req_xo5 == 5'd30 || req_xo5 == 5'd31
-    );
+    )) || req_is_ps_x_pipe;
     // Op 59 (fadds/fsubs/fmuls/fmadds/etc.) operates on 64-bit FP64 FPRs in PowerPC Gekko
     // (critical for CodeWarrior int->float via lfd 0x43300000_xxxxxxxx + fsubs!).
     // Use the fast pipelined FP32 engine only when all active source FPRs are exact FP32 values;
@@ -467,13 +472,17 @@ module gekko_fpu_ps (
 
     // 32-bit in-flight destination FPR scoreboard for CPU hazard detection
     always_comb begin
-        fpu_pending_mask = 32'd0;
-        if (p1_v) fpu_pending_mask[p1_frd] = 1'b1;
-        if (p2_v) fpu_pending_mask[p2_frd] = 1'b1;
-        if (p3_v) fpu_pending_mask[p3_frd] = 1'b1;
-        if (p4_v) fpu_pending_mask[p4_frd] = 1'b1;
-        if (p5_v) fpu_pending_mask[p5_frd] = 1'b1;
-        if (fst != FS_IDLE) fpu_pending_mask[r_frd] = 1'b1;
+        fpu_pending_mask      = 32'd0;
+        fpu_pipe_pending_mask = 32'd0;
+        if (p1_v) begin fpu_pending_mask[p1_frd] = 1'b1; fpu_pipe_pending_mask[p1_frd] = 1'b1; end
+        if (p2_v) begin fpu_pending_mask[p2_frd] = 1'b1; fpu_pipe_pending_mask[p2_frd] = 1'b1; end
+        if (p3_v) begin fpu_pending_mask[p3_frd] = 1'b1; fpu_pipe_pending_mask[p3_frd] = 1'b1; end
+        if (p4_v) begin fpu_pending_mask[p4_frd] = 1'b1; fpu_pipe_pending_mask[p4_frd] = 1'b1; end
+        if (p5_v) begin
+            fpu_pending_mask[p5_frd] = 1'b1;
+            if (pipe_stall) fpu_pipe_pending_mask[p5_frd] = 1'b1;
+        end
+        if (fst != FS_IDLE) begin fpu_pending_mask[r_frd] = 1'b1; fpu_pipe_pending_mask[r_frd] = 1'b1; end
     end
 
     // Lane 0 & Lane 1 Issue Operand Routing (combinational at S0)
@@ -501,7 +510,20 @@ module gekko_fpu_ps (
         ln_byp_en[0]  = 1'b0; ln_byp_en[1]  = 1'b0;
         ln_byp_val[0] = 32'd0; ln_byp_val[1] = 32'd0;
 
-        case (req_xo5)
+        if (req_is_ps_x_pipe) begin
+            ln_byp_en[0] = 1'b1; ln_byp_en[1] = 1'b1;
+            case (req_xo)
+                10'd40:  begin ln_byp_val[0] = {~rb_ps0_f32_w[31], rb_ps0_f32_w[30:0]}; ln_byp_val[1] = {~rb_ps1_w[31], rb_ps1_w[30:0]}; end // ps_neg
+                10'd72:  begin ln_byp_val[0] = rb_ps0_f32_w;                             ln_byp_val[1] = rb_ps1_w;                         end // ps_mr
+                10'd136: begin ln_byp_val[0] = {1'b1, rb_ps0_f32_w[30:0]};               ln_byp_val[1] = {1'b1, rb_ps1_w[30:0]};           end // ps_nabs
+                10'd264: begin ln_byp_val[0] = {1'b0, rb_ps0_f32_w[30:0]};               ln_byp_val[1] = {1'b0, rb_ps1_w[30:0]};           end // ps_abs
+                10'd528: begin ln_byp_val[0] = ra_ps0_f32_w;                             ln_byp_val[1] = rb_ps0_f32_w;                     end // ps_merge00
+                10'd560: begin ln_byp_val[0] = ra_ps0_f32_w;                             ln_byp_val[1] = rb_ps1_w;                         end // ps_merge01
+                10'd592: begin ln_byp_val[0] = ra_ps1_w;                                 ln_byp_val[1] = rb_ps0_f32_w;                     end // ps_merge10
+                10'd624: begin ln_byp_val[0] = ra_ps1_w;                                 ln_byp_val[1] = rb_ps1_w;                         end // ps_merge11
+                default: begin ln_byp_val[0] = rb_ps0_f32_w;                             ln_byp_val[1] = rb_ps1_w;                         end
+            endcase
+        end else case (req_xo5)
             5'd10: begin // ps_sum0: ps0 = a0 + b1, ps1 = c1
                 ln_a[0] = ra_ps0_f32_w; ln_b[0] = rb_ps1_w; ln_c[0] = 32'h3F80_0000;
                 ln_byp_en[1] = 1'b1; ln_byp_val[1] = rc_ps1_w;
