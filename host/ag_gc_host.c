@@ -504,7 +504,10 @@ static void dp_restore_fb(dp_live_state_t *s) {
  * Supports both GameCube 32 kHz (2:3 linear resampling) and 48 kHz (1:1).
  * ============================================================================ */
 #define ALSA_PERIOD_FRAMES 384u
-#define ALSA_PERIODS       8u
+#define ALSA_PERIODS       16u  /* 6144 frames = 128 ms of ALSA buffering (was 8 = 64 ms) */
+/* If the PL FIFO cannot supply a period and fewer than this many frames are queued in ALSA,
+ * write one period of silence instead of letting the playback buffer underrun. */
+#define ALSA_LOW_WATER_FRAMES (ALSA_PERIOD_FRAMES * 6u)
 #define ALSA_BUFFER_FRAMES (ALSA_PERIOD_FRAMES * ALSA_PERIODS)
 
 typedef struct {
@@ -514,6 +517,8 @@ typedef struct {
     pthread_t          tid;
     uint64_t           frames_written;
     uint32_t           xruns;
+    uint32_t           silence_periods;
+    int                rt_ok;
 } alsa_audio_ctx_t;
 
 static void alsa_mask_set(struct snd_mask *m, unsigned int bit) {
@@ -577,7 +582,7 @@ static void *alsa_audio_thread(void *arg) {
     alsa_audio_ctx_t *ctx = (alsa_audio_ctx_t *)arg;
     struct sched_param sp_rt;
     sp_rt.sched_priority = 20;
-    (void)pthread_setschedparam(pthread_self(), SCHED_RR, &sp_rt);
+    ctx->rt_ok = (pthread_setschedparam(pthread_self(), SCHED_RR, &sp_rt) == 0);
 
     int fd = alsa_open_pcm();
     if (fd < 0) return NULL;
@@ -585,6 +590,8 @@ static void *alsa_audio_thread(void *arg) {
            ALSA_PERIOD_FRAMES, ALSA_PERIODS);
 
     uint32_t out_buf[ALSA_PERIOD_FRAMES];
+    uint32_t silence_buf[ALSA_PERIOD_FRAMES];
+    memset(silence_buf, 0, sizeof(silence_buf));
     int16_t  in_l[257], in_r[257];
     int16_t  prev_l = 0, prev_r = 0;
 
@@ -595,7 +602,24 @@ static void *alsa_audio_thread(void *arg) {
         uint32_t need = is_32k ? 256u : ALSA_PERIOD_FRAMES;
 
         if (cnt < need) {
-            usleep(1000);
+            snd_pcm_sframes_t delay = 0;
+            if (ioctl(fd, SNDRV_PCM_IOCTL_DELAY, &delay) == 0 &&
+                delay < (snd_pcm_sframes_t)ALSA_LOW_WATER_FRAMES) {
+                struct snd_xferi sx;
+                sx.result = 0;
+                sx.buf = silence_buf;
+                sx.frames = ALSA_PERIOD_FRAMES;
+                if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &sx) < 0) {
+                    if (errno == EPIPE || errno == ESTRPIPE) {
+                        ctx->xruns++;
+                        ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
+                    }
+                } else {
+                    ctx->silence_periods++;
+                }
+                continue;
+            }
+            usleep(500);
             continue;
         }
         /* Gentle 1-frame slip if PL clock drifts slightly ahead of PS 48 kHz */
@@ -676,9 +700,10 @@ static void alsa_audio_stop(alsa_audio_ctx_t *ctx) {
     pthread_join(ctx->tid, NULL);
     ctx->started = false;
     uint32_t st = ctx->mmio[REG_AUD_FIFO_STAT];
-    printf("[ag_gc_host] ALSA audio stopped: frames=%llu xruns=%u pl_fifo_ovf=%u rate=%s\n",
+    printf("[ag_gc_host] ALSA audio stopped: frames=%llu xruns=%u pl_fifo_ovf=%u rate=%s silence_periods=%u rt_sched=%s\n",
            (unsigned long long)ctx->frames_written, ctx->xruns, (st >> 17) & 0xFFu,
-           ((st >> 16) & 1u) ? "32kHz->48kHz" : "48kHz");
+           ((st >> 16) & 1u) ? "32kHz->48kHz" : "48kHz",
+           ctx->silence_periods, ctx->rt_ok ? "ok" : "failed");
 }
 
 /* Verify 0x40000000..0x43FFFFFF does not overlap Linux System RAM */
@@ -868,8 +893,9 @@ static void init_formatted_memcard_2mb(uint8_t *ddr_mc) {
     }
     memset(tmp, 0xFF, 0xA000);
 
-    /* Block 0 (0x0000..0x01FF): Header (Dolphin SDK VerifyID-compliant serial = LCG(formatTime) + flashID[0]) */
-    memset(tmp, 0x00, 0x0200);
+    /* Block 0 (0x0000..0x01FF): Header (Dolphin SDK VerifyID-compliant serial = LCG(formatTime) + flashID[0]).
+     * Unused header bytes (0x0026..0x01FB, incl. update counter at 0x01FA) must stay 0xFF, as on a
+     * Nintendo-formatted card; zeroing them makes CARDMount flag the card as broken. */
     uint64_t format_time = 0x0000000030E00000ULL;
     for (int i = 0; i < 8; i++) tmp[0x0C + i] = (uint8_t)(format_time >> (56 - i * 8));
     uint64_t rnd = format_time;
@@ -878,6 +904,7 @@ static void init_formatted_memcard_2mb(uint8_t *ddr_mc) {
         tmp[0x00 + i] = (uint8_t)(rnd & 0xFFU); /* sramEx.flashID[0][i] == 0x00 */
         rnd = (((rnd * 0x0000000041C64E6DULL) + 0x0000000000003039ULL) >> 16) & 0x7FFFULL;
     }
+    memset(tmp + 0x14, 0x00, 0x0E);     /* SRAM bias/language, DTV status, device id = 0 (as before) */
     tmp[0x22] = 0x00; tmp[0x23] = 0x10; /* sizeMb = 16 (251 blocks) */
     tmp[0x24] = 0x00; tmp[0x25] = 0x00; /* encoding = 0 (NTSC-U Windows-1252) */
     uint16_t hc1, hc2;
@@ -889,7 +916,7 @@ static void init_formatted_memcard_2mb(uint8_t *ddr_mc) {
     for (int d = 0; d < 2; d++) {
         uint8_t *dir = tmp + (d == 0 ? 0x2000 : 0x4000);
         memset(dir, 0xFF, 0x2000);
-        memset(dir + 0x1FC0, 0x00, 0x40);
+        /* 0x1FC0..0x1FF9 is unused padding and must remain 0xFF (Dolphin Directory(): checksum 0xF003). */
         uint16_t upd = (uint16_t)d;
         dir[0x1FFA] = (uint8_t)(upd >> 8); dir[0x1FFB] = (uint8_t)upd;
         uint16_t dc1, dc2;
