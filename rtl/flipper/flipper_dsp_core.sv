@@ -798,9 +798,9 @@ module flipper_dsp_core (
             dec_mul_sub_c   = op1[10];
             if (!op1[11]) begin
                 case ({s_b, t_b})
-                    2'b00: begin dec_mul_raw_a_c = ax_l[0]; dec_mul_raw_b_c = ax_l[1]; dec_mul_smode_c = 2'd1; end
-                    2'b01: begin dec_mul_raw_a_c = ax_l[0]; dec_mul_raw_b_c = ax_h[1]; dec_mul_smode_c = 2'd2; end
-                    2'b10: begin dec_mul_raw_a_c = ax_l[1]; dec_mul_raw_b_c = ax_h[0]; dec_mul_smode_c = 2'd2; end
+                    2'b00: begin dec_mul_raw_a_c = ax_l[0]; dec_mul_raw_b_c = ax_l[1]; dec_mul_smode_c = 2'd0; end
+                    2'b01: begin dec_mul_raw_a_c = ax_l[0]; dec_mul_raw_b_c = ax_h[1]; dec_mul_smode_c = 2'd0; end
+                    2'b10: begin dec_mul_raw_a_c = ax_l[1]; dec_mul_raw_b_c = ax_h[0]; dec_mul_smode_c = 2'd0; end
                     2'b11: begin dec_mul_raw_a_c = ax_h[0]; dec_mul_raw_b_c = ax_h[1]; dec_mul_smode_c = 2'd0; end
                 endcase
             end else begin

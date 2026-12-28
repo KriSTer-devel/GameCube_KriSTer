@@ -706,8 +706,16 @@ module gekko_l2_cache #(
                         st              <= L2_DI_INVAL;
                     end else if (inv32_pop) begin
                         st <= L2_IDLE;
-                    end else if (!snoop_chk_pend && !l2_upd_pend && !inv32_pending && !di_inval_req && pw_bvalid_drained && (di_inv_pend || snoop_ovf_sweep)) begin
-                        if (!di_inv_pend && snoop_ovf_sweep) begin
+                    end else if (!snoop_chk_pend && !l2_upd_pend && !inv32_pending && !di_inval_req && pw_bvalid_drained && (di_inv_pend || di_req_q_v || snoop_ovf_sweep)) begin
+                        if (!di_inv_pend && di_req_q_v) begin
+                            di_req_q_v   <= 1'b0;
+                            di_inv_pa    <= di_req_q_pa;
+                            di_inv_rem   <= di_req_q_rem;
+                            di_inv_all_r <= 1'b0;
+                            di_inv_is_di <= 1'b1;
+                            di_inv_pend  <= 1'b1;
+                            st           <= L2_DI_INVAL;
+                        end else if (!di_inv_pend && snoop_ovf_sweep) begin
                             snoop_ovf_sweep <= 1'b0;
                             snoop_cnt       <= 6'd0;
                             snoop_rptr      <= snoop_push ? (snoop_wptr + 5'd1) : snoop_wptr;

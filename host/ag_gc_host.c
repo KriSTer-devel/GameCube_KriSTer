@@ -1337,22 +1337,43 @@ int main(int argc, char **argv) {
             mmio[REG_PAD0_HI] = ((uint32_t)cx << 24) | ((uint32_t)cy << 16) | ((uint32_t)lt_out << 8) | rt_out;
         } else if (pad_file && (ticks % 10 == 0)) {
             static uint32_t last_pad_lo = 0x00808080U;
+            static uint32_t last_pad_hi = 0x80800000U;
             FILE *pf = fopen(pad_file, "r");
             if (pf) {
-                unsigned int pb = 0, psx = 128, psy = 128, pcx = 128, pcy = 128, plt = 0, prt = 0;
-                if (fscanf(pf, "%x %u %u %u %u %u %u", &pb, &psx, &psy, &pcx, &pcy, &plt, &prt) >= 1) {
-                    uint32_t plo = ((pb & 0xFFFFU) << 16) | ((psx & 0xFFU) << 8) | (psy & 0xFFU);
-                    uint32_t phi = ((pcx & 0xFFU) << 24) | ((pcy & 0xFFU) << 16) | ((plt & 0xFFU) << 8) | (prt & 0xFFU);
-                    mmio[REG_PAD0_LO] = plo;
-                    mmio[REG_PAD0_HI] = phi;
-                    if (plo != last_pad_lo) {
-                        printf("[ag_gc_host] pad_file -> REG_PAD0_LO=0x%08X HI=0x%08X (readback=0x%08X)\n",
-                               plo, phi, mmio[REG_PAD0_LO]);
-                        fflush(stdout);
-                        last_pad_lo = plo;
+                char pbuf[256];
+                char *line = fgets(pbuf, sizeof(pbuf), pf);
+                fclose(pf);
+                if (line) {
+                    /* Backwards-compatible --pad-file format:
+                     *   buttons [stick_x stick_y [cstick_x cstick_y [trig_l trig_r]]]
+                     * buttons: hex ("1000" or "0x1000")
+                     * sticks/triggers: decimal OR 0x-hex ("0x10 0x80" or "16 128"), default 0x80 0x80 0x80 0x80 0 0 */
+                    unsigned int vals[7] = { 0, 0x80, 0x80, 0x80, 0x80, 0, 0 };
+                    int nf = 0;
+                    char *p = line;
+                    while (nf < 7) {
+                        while (*p == 0x20 || *p == 0x09 || *p == 0x2C || *p == 0x0D || *p == 0x0A) p++;
+                        if (!*p || *p == 0x23) break;
+                        char *end = NULL;
+                        unsigned long v = strtoul(p, &end, (nf == 0) ? 16 : 0);
+                        if (end == p) break;
+                        vals[nf++] = (unsigned int)v;
+                        p = end;
+                    }
+                    if (nf >= 1) {
+                        uint32_t plo = ((vals[0] & 0xFFFFU) << 16) | ((vals[1] & 0xFFU) << 8) | (vals[2] & 0xFFU);
+                        uint32_t phi = ((vals[3] & 0xFFU) << 24) | ((vals[4] & 0xFFU) << 16) | ((vals[5] & 0xFFU) << 8) | (vals[6] & 0xFFU);
+                        mmio[REG_PAD0_LO] = plo;
+                        mmio[REG_PAD0_HI] = phi;
+                        if (plo != last_pad_lo || phi != last_pad_hi) {
+                            printf("[ag_gc_host] pad_file -> REG_PAD0_LO=0x%08X HI=0x%08X (stick=%u,%u readback=0x%08X)\n",
+                                   plo, phi, vals[1] & 0xFFU, vals[2] & 0xFFU, mmio[REG_PAD0_LO]);
+                            fflush(stdout);
+                            last_pad_lo = plo;
+                            last_pad_hi = phi;
+                        }
                     }
                 }
-                fclose(pf);
             }
         }
 
