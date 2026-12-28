@@ -12,25 +12,26 @@
 //     PE_TOKEN / BP_TEX_INVAL / BP_LOADTLUT1 while preserving all Phase 18/19 ring/RPTR/J2D fixes!
 `timescale 1ns / 1ps
 
-// Dedicated reset-free 16-entry packed-vector Distributed LUTRAM for 5-plane S-H clipper
-module gx_sh_poly_ram #(
-    parameter int WIDTH = 665
-) (
-    input  logic             clk,
-    input  logic             we,
-    input  logic [3:0]       waddr,
-    input  logic [WIDTH-1:0] wdata,
-    input  logic [3:0]       raddr,
-    output logic [WIDTH-1:0] rdata
+// 32-Slot x 4-Beat x 268-Bit Synchronous BRAM36 Vertex Pool (128 x 268 = 4 RAMB36E2, DOB_REG=1)
+// Replaces 16x665 LUTRAM u_sh_poly + 9 x 665-bit vertex FF structs (v_first/prev2/prev1/cl_a..c/q2_a..c)!
+module gx_vtx_pool_bram (
+    input  logic         clk,
+    input  logic         we,
+    input  logic [6:0]   waddr,
+    input  logic [267:0] wdata,
+    input  logic [6:0]   raddr,
+    output logic [267:0] rdata
 );
-    (* ram_style = "distributed" *) logic [WIDTH-1:0] mem [0:15];
+    (* ram_style = "block" *) logic [267:0] mem [0:127];
+    logic [267:0] rd_stage0;
     always_ff @(posedge clk) begin
         if (we) mem[waddr] <= wdata;
+        rd_stage0 <= mem[raddr];
+        rdata     <= rd_stage0;
     end
-    assign rdata = mem[raddr];
 endmodule
 
-// Dedicated reset-free 256x24 Distributed LUTRAM for BP_MASK (0xFE) register shadow (reclaims 6,144 FFs!)
+// Dedicated reset-free 256x24 Synchronous BRAM (1 x RAMB18E2) for BP_MASK (0xFE) register shadow
 module gx_bp_shadow_ram (
     input  logic        clk,
     input  logic        we,
@@ -39,14 +40,14 @@ module gx_bp_shadow_ram (
     input  logic [7:0]  raddr,
     output logic [23:0] rdata
 );
-    (* ram_style = "distributed" *) logic [23:0] mem [0:255];
+    (* ram_style = "block" *) logic [23:0] mem [0:255];
     always_ff @(posedge clk) begin
         if (we) mem[waddr] <= wdata;
+        rdata <= mem[raddr];
     end
-    assign rdata = mem[raddr];
 endmodule
 
-// 8 KB Indexed Vertex Attribute Cache Data BRAM (1024 x 64-bit = 256 x 32B lines = 2 RAMB36E2)
+// 8 KB Indexed Vertex Attribute Cache Data BRAM (1024 x 64-bit = 2 RAMB36E2, DOB_REG=1 for 135 MHz!)
 module gx_vtx_cache_data_bram (
     input  logic        clk,
     input  logic        we,
@@ -56,9 +57,11 @@ module gx_vtx_cache_data_bram (
     output logic [63:0] rdata
 );
     (* ram_style = "block" *) logic [63:0] mem [0:1023];
+    logic [63:0] rd_stage0;
     always_ff @(posedge clk) begin
         if (we) mem[waddr] <= wdata;
-        rdata <= mem[raddr];
+        rd_stage0 <= mem[raddr];
+        rdata     <= rd_stage0;
     end
 endmodule
 
@@ -441,46 +444,43 @@ module flipper_gx_cp
         dequant_shft = (byte_dequant || fmt[1]) ? frac : 5'd0;
     endfunction
 
-    function automatic logic [31:0] unpack_comp(
-        input logic [95:0] abuf,
-        input logic [1:0]  cidx,
-        input logic [2:0]  fmt,
-        input logic [4:0]  shft
-    );
-        logic [7:0]  b8;
-        logic [15:0] h16;
-        logic [31:0] w32;
-        begin
-            case (fmt)
-                3'd0: begin
-                    b8 = (cidx == 2'd0) ? abuf[95:88] : (cidx == 2'd1) ? abuf[87:80] : abuf[79:72];
-                    unpack_comp = fixed16_to_fp32({8'd0, b8}, 1'b0, shft);
-                end
-                3'd1: begin
-                    b8 = (cidx == 2'd0) ? abuf[95:88] : (cidx == 2'd1) ? abuf[87:80] : abuf[79:72];
-                    unpack_comp = fixed16_to_fp32({{8{b8[7]}}, b8}, 1'b1, shft);
-                end
-                3'd2: begin
-                    h16 = (cidx == 2'd0) ? abuf[95:80] : (cidx == 2'd1) ? abuf[79:64] : abuf[63:48];
-                    unpack_comp = fixed16_to_fp32(h16, 1'b0, shft);
-                end
-                3'd3: begin
-                    h16 = (cidx == 2'd0) ? abuf[95:80] : (cidx == 2'd1) ? abuf[79:64] : abuf[63:48];
-                    unpack_comp = fixed16_to_fp32(h16, 1'b1, shft);
-                end
-                default: begin
-                    w32 = (cidx == 2'd0) ? abuf[95:64] : (cidx == 2'd1) ? abuf[63:32] : abuf[31:0];
-                    unpack_comp = w32;
-                end
-            endcase
-        end
-    endfunction
-
     function automatic logic [535:0] pack_tri_vtx(input gx_vtx_out_t v);
         pack_tri_vtx = {v.x, v.y, v.z, v.inv_w,
                         v.r, v.g, v.b, v.a,
                         v.r1, v.g1, v.b1, v.a1,
                         v.u, v.v};
+    endfunction
+
+    function automatic gx_vtx_out_t unpack_vpool_vtx(
+        input logic [267:0] b0,
+        input logic [267:0] b1,
+        input logic [128:0] hdr
+    );
+        logic [535:0] t;
+        gx_vtx_out_t  v;
+        begin
+            t         = {b0, b1};
+            v.x       = t[535:520];
+            v.y       = t[519:504];
+            v.z       = t[503:480];
+            v.inv_w   = t[479:448];
+            v.r       = t[447:440];
+            v.g       = t[439:432];
+            v.b       = t[431:424];
+            v.a       = t[423:416];
+            v.r1      = t[415:408];
+            v.g1      = t[407:400];
+            v.b1      = t[399:392];
+            v.a1      = t[391:384];
+            v.u       = t[383:192];
+            v.v       = t[191:0];
+            v.cx      = hdr[128:97];
+            v.cy      = hdr[96:65];
+            v.cz      = hdr[64:33];
+            v.cw      = hdr[32:1];
+            v.clip_in = hdr[0];
+            unpack_vpool_vtx = v;
+        end
     endfunction
 
     // -------------------------------------------------------------------------
@@ -516,8 +516,9 @@ module flipper_gx_cp
     logic [31:0] gx_tri_cnt_r, gx_bp_cnt_r;
 
     // -------------------------------------------------------------------------
-    // Main Command Processor & Vertex Loader State Machine (36 states -> 6-bit encoding)
-    logic [5:0] pst_r, pst_ret_r;
+    // Main Command Processor & Vertex Loader State Machine (44 states -> 6-bit encoding)
+    (* MAX_FANOUT = 128 *) logic [5:0] pst_r;
+    logic [5:0] pst_ret_r;
     localparam logic [5:0]
         S_OP              = 6'd0,
         S_CP_REG          = 6'd1,
@@ -535,26 +536,32 @@ module flipper_gx_cp
         S_VTX_NEXT_ATTR   = 6'd13,
         S_VTX_READ_STREAM = 6'd14,
         S_VTX_VC_CHK      = 6'd15,
-        S_VTX_VC_TAKE     = 6'd16,
-        S_VTX_VC_FILL     = 6'd17,
-        S_VTX_SEND_XF     = 6'd18,
-        S_VTX_WAIT_XF     = 6'd19,
-        S_TRI_PUSH        = 6'd20,
-        S_CLIP_EVAL       = 6'd21,
-        S_CLIP_INIT1      = 6'd22,
-        S_CLIP_INIT2      = 6'd23,
-        S_CLIP_LOAD_A     = 6'd24,
-        S_CLIP_LOAD_B     = 6'd25,
-        S_CLIP_EDGE       = 6'd26,
-        S_CLIP_WAIT       = 6'd27,
-        S_CLIP_EMIT_B     = 6'd28,
-        S_CLIP_NEXT       = 6'd29,
-        S_CLIP_FAN0       = 6'd30,
-        S_CLIP_FAN1       = 6'd31,
-        S_CLIP_FAN_EMIT   = 6'd32,
-        S_TRI_EMIT        = 6'd33,
-        S_DL_REFILL       = 6'd34,
-        S_RING_REFILL     = 6'd35;
+        S_VTX_VC_RD       = 6'd16,
+        S_VTX_VC_TAKE     = 6'd17,
+        S_VTX_VC_FILL     = 6'd18,
+        S_VTX_ALIGN       = 6'd19,
+        S_VTX_UNPACK      = 6'd20,
+        S_ARR_MUL         = 6'd21,
+        S_ARR_ADD         = 6'd22,
+        S_VTX_SEND_XF     = 6'd23,
+        S_VTX_WAIT_XF     = 6'd24,
+        S_TRI_PUSH        = 6'd25,
+        S_CLIP_EVAL       = 6'd26,
+        S_CLIP_LOAD_A     = 6'd27,
+        S_CLIP_LOAD_B     = 6'd28,
+        S_CLIP_LOAD_W1    = 6'd29,
+        S_CLIP_LOAD_W2    = 6'd30,
+        S_CLIP_EDGE       = 6'd31,
+        S_CLIP_FETCH_AB   = 6'd32,
+        S_CLIP_REQ        = 6'd33,
+        S_CLIP_WAIT       = 6'd34,
+        S_CLIP_WR_RES     = 6'd35,
+        S_CLIP_EMIT_B     = 6'd36,
+        S_CLIP_NEXT       = 6'd37,
+        S_CLIP_FAN_EMIT   = 6'd38,
+        S_TRI_EMIT        = 6'd39,
+        S_DL_REFILL       = 6'd40,
+        S_RING_REFILL     = 6'd41;
 
     // -------------------------------------------------------------------------
     // Depth-8 Triangle FIFO + 512-Entry State-Delta Order FIFO
@@ -761,12 +768,13 @@ module flipper_gx_cp
     logic [31:0] pend_xf_wdata;
 
     // Primitive state
-    logic [2:0]  prim_type;
+    (* MAX_FANOUT = 128 *) logic [2:0] prim_type;
     logic [2:0]  prim_vat;
     logic [15:0] prim_fetch_rem; // vertices remaining to send to XF
     logic [15:0] prim_vidx;      // received vertex index (0, 1, 2, ...)
     logic [1:0]  prim_tri_mod3;  // 0->1->2->0 counter replacing prim_vidx % 3
     logic [71:0] leg_vtx_buf;
+    logic [7:0]  bp_reg_id;      // Sync lookahead address for u_bp_shadow RAMB18E2
 
     // Commercial VCD/VAT per-vertex attribute decoder with 21-bit priority encoder
     wire [20:0] vcd_active_mask = {
@@ -795,35 +803,42 @@ module flipper_gx_cp
     logic [95:0] attr_buf;
     logic [5:0]  idx_bytes_rem;
 
+    // CP-1: Shared 1-component-per-cycle unpacker state (replaces 176 fixed16_to_fp32 copies!)
+    logic [5:0]  upk_nbytes;
+    logic [2:0]  upk_fmt;
+    logic [4:0]  upk_shft;
+    logic [1:0]  upk_ncomp;
+    logic [1:0]  upk_cidx;
+
+    // CP-5: Pipelined reset-free 1-DSP indexed array address calculator (0 latches!)
+    logic [15:0] arr_mul_a, arr_mul_b;
+    logic [24:0] arr_mul_base;
+    logic        arr_mul_for_indx;
+    (* use_dsp = "yes" *) logic [31:0] arr_mul_prod_r;
+
     gx_vtx_in_t  cur_vin;
 
-    // Primitive assembly vertex ring & clipper regs
-    gx_vtx_out_t v_first, v_prev2, v_prev1;
-    gx_vtx_out_t cl_a, cl_b, cl_c;
-    gx_vtx_out_t q2_a, q2_b, q2_c;
-    logic        q2_pend;
-    logic [2:0]  tri_push_beat;
-    logic        tri_push_from_fan;
+    // CP-2: 32-Slot x 4-Beat x 268-Bit BRAM36 Vertex Pool (replaces u_sh_poly + 9x665b FF structs!)
+    logic [31:0]  vpool_fast_in, vpool_clip_in;
+    logic [4:0]   sp_first, sp_prev2, sp_prev1, sp_wr;
+    logic [4:0]   tri_sa, tri_sb, tri_sc;
+    logic [4:0]   q2_sa, q2_sb, q2_sc;
+    logic         q2_pend;
+    logic [1:0]   vpool_wbeat;
+    logic [2:0]   tri_push_beat;
+    logic         tri_push_from_fan;
 
-    // Triangle push BRAM write mux (from cl_a, cl_b, cl_c -> 268-bit beat!)
-    logic [535:0] tri_push_vtx_sel;
-    always_comb begin
-        case (tri_push_beat[2:1])
-            2'd0:    tri_push_vtx_sel = pack_tri_vtx(cl_a);
-            2'd1:    tri_push_vtx_sel = pack_tri_vtx(cl_b);
-            default: tri_push_vtx_sel = pack_tri_vtx(cl_c);
-        endcase
-        tri_fifo_wdata = tri_push_beat[0] ? tri_push_vtx_sel[267:0] : tri_push_vtx_sel[535:268];
-        tri_fifo_waddr = {tri_wr_ptr[2:0], tri_push_beat};
-        tri_fifo_we    = (pst_r == S_TRI_PUSH) && !tri_fifo_full && !be_cmd_full && !cp_rptr_wr;
-    end
-
-    // Compact 5-Plane Sutherland-Hodgman Polygon Buffer (16x gx_vtx_out_t distributed RAM)
-    localparam int SH_VTX_W = $bits(gx_vtx_out_t);
-    logic        sh_bank;
-    logic [3:0]  sh_in_cnt, sh_out_cnt, sh_idx;
-    logic [2:0]  sh_plane;
-    logic        sh_emit_b;
+    logic         sh_bank;
+    logic [3:0]   sh_in_cnt, sh_out_cnt, sh_idx;
+    logic [2:0]   sh_plane;
+    logic         sh_emit_b;
+    logic         cl_need_load_a;
+    logic [4:0]   sh_alloc;
+    logic [4:0]   sh_poly [0:1][0:7];
+    logic [4:0]   sh_slot_a, sh_slot_b, cl_in_slot, cl_out_slot;
+    logic [128:0] cl_hdr_a, cl_hdr_b, cl_in_hdr, cl_out_hdr;
+    logic [2:0]   cl_step;
+    logic [267:0] vpool_b0_hold;
 
     function automatic logic [31:0] fp32_mul4_cp(input logic [31:0] a);
         if (a[30:23] == 8'd0)
@@ -834,17 +849,22 @@ module flipper_gx_cp
             fp32_mul4_cp = {a[31], a[30:23] + 8'd2, a[22:0]};
     endfunction
 
-    function automatic logic vtx_in_plane(input gx_vtx_out_t v, input logic [2:0] plane);
-        logic [31:0] w4;
+    function automatic logic hdr_in_plane(input logic [128:0] hdr, input logic [2:0] plane);
+        logic [31:0] cx_v, cy_v, cw_v, w4;
+        logic        cin_v;
         begin
-            w4 = fp32_mul4_cp(v.cw);
+            cx_v  = hdr[128:97];
+            cy_v  = hdr[96:65];
+            cw_v  = hdr[32:1];
+            cin_v = hdr[0];
+            w4    = fp32_mul4_cp(cw_v);
             case (plane)
-                3'd0: vtx_in_plane = v.clip_in;
-                3'd1: vtx_in_plane = !v.cw[31] && (!v.cx[31] || (v.cx[30:0] <= w4[30:0]));
-                3'd2: vtx_in_plane = !v.cw[31] && ( v.cx[31] || (v.cx[30:0] <= w4[30:0]));
-                3'd3: vtx_in_plane = !v.cw[31] && (!v.cy[31] || (v.cy[30:0] <= w4[30:0]));
-                3'd4: vtx_in_plane = !v.cw[31] && ( v.cy[31] || (v.cy[30:0] <= w4[30:0]));
-                default: vtx_in_plane = v.clip_in;
+                3'd0: hdr_in_plane = cin_v;
+                3'd1: hdr_in_plane = !cw_v[31] && (!cx_v[31] || (cx_v[30:0] <= w4[30:0]));
+                3'd2: hdr_in_plane = !cw_v[31] && ( cx_v[31] || (cx_v[30:0] <= w4[30:0]));
+                3'd3: hdr_in_plane = !cw_v[31] && (!cy_v[31] || (cy_v[30:0] <= w4[30:0]));
+                3'd4: hdr_in_plane = !cw_v[31] && ( cy_v[31] || (cy_v[30:0] <= w4[30:0]));
+                default: hdr_in_plane = cin_v;
             endcase
         end
     endfunction
@@ -857,58 +877,70 @@ module flipper_gx_cp
         end
     endfunction
 
-    wire [3:0]   sh_nxt_idx = (sh_idx + 4'd1 >= sh_in_cnt) ? 4'd0 : (sh_idx + 4'd1);
-    wire         sh_in_a    = vtx_in_plane(cl_a, sh_plane);
-    wire         sh_in_b    = vtx_in_plane(cl_b, sh_plane);
-    logic        sh_we;
-    logic [3:0]  sh_waddr, sh_raddr;
-    gx_vtx_out_t sh_wdata, sh_rdata;
+    wire [3:0]   sh_nxt_idx     = (sh_idx + 4'd1 >= sh_in_cnt) ? 4'd0 : (sh_idx + 4'd1);
+    wire         sh_in_a        = hdr_in_plane(cl_hdr_a, sh_plane);
+    wire         sh_in_b        = hdr_in_plane(cl_hdr_b, sh_plane);
+    wire         cur_vtx_fin_c  = vtx_fast_in(vtx_out);
+
+    logic         vpool_we;
+    logic [6:0]   vpool_waddr, vpool_raddr;
+    logic [267:0] vpool_wdata, vpool_rdata;
+
+    wire [535:0]  vpool_src_tri = (pst_r == S_CLIP_WR_RES) ? pack_tri_vtx(clip_v_res) : pack_tri_vtx(vtx_out);
+    wire [128:0]  vpool_src_hdr = (pst_r == S_CLIP_WR_RES)
+                                  ? {clip_v_res.cx, clip_v_res.cy, clip_v_res.cz, clip_v_res.cw, clip_v_res.clip_in}
+                                  : {vtx_out.cx, vtx_out.cy, vtx_out.cz, vtx_out.cw, vtx_out.clip_in};
 
     always_comb begin
-        sh_we    = 1'b0;
-        sh_waddr = 4'd0;
-        sh_wdata = cl_a;
-        sh_raddr = 4'd0;
-        case (pst_r)
-            S_CLIP_EVAL:   begin sh_we = 1'b1; sh_waddr = 4'd0; sh_wdata = cl_a; end
-            S_CLIP_INIT1:  begin sh_we = 1'b1; sh_waddr = 4'd1; sh_wdata = cl_b; end
-            S_CLIP_INIT2:  begin sh_we = 1'b1; sh_waddr = 4'd2; sh_wdata = cl_c; end
-            S_CLIP_LOAD_A: begin sh_raddr = {sh_bank, sh_idx[2:0]}; end
-            S_CLIP_LOAD_B: begin sh_raddr = {sh_bank, sh_nxt_idx[2:0]}; end
-            S_CLIP_EDGE: begin
-                if (sh_in_a && sh_in_b && (sh_out_cnt < 4'd8)) begin
-                    sh_we    = 1'b1;
-                    sh_waddr = {~sh_bank, sh_out_cnt[2:0]};
-                    sh_wdata = cl_b;
-                end
-            end
-            S_CLIP_WAIT: begin
-                if (clip_resp_valid && (sh_out_cnt < 4'd8)) begin
-                    sh_we    = 1'b1;
-                    sh_waddr = {~sh_bank, sh_out_cnt[2:0]};
-                    sh_wdata = clip_v_res;
-                end
-            end
-            S_CLIP_EMIT_B: begin
-                if (sh_out_cnt < 4'd8) begin
-                    sh_we    = 1'b1;
-                    sh_waddr = {~sh_bank, sh_out_cnt[2:0]};
-                    sh_wdata = cl_b;
-                end
-            end
-            S_CLIP_FAN0:     begin sh_raddr = {sh_bank, 3'd0}; end
-            S_CLIP_FAN1:     begin sh_raddr = {sh_bank, 3'd1}; end
-            S_CLIP_FAN_EMIT: begin sh_raddr = {sh_bank, sh_idx[2:0]}; end
-            default: ;
+        vpool_we    = !cp_rptr_wr && (
+                          ((pst_r == S_VTX_WAIT_XF) && vtx_out_valid) ||
+                          (pst_r == S_CLIP_WR_RES)
+                      );
+        vpool_waddr = {(pst_r == S_CLIP_WR_RES) ? sh_alloc : sp_wr, vpool_wbeat};
+        case (vpool_wbeat)
+            2'd0:    vpool_wdata = vpool_src_tri[535:268];
+            2'd1:    vpool_wdata = vpool_src_tri[267:0];
+            default: vpool_wdata = {139'd0, vpool_src_hdr};
         endcase
+
+        vpool_raddr = 7'd0;
+        case (pst_r)
+            S_TRI_PUSH: begin
+                case (tri_push_beat)
+                    3'd0:    vpool_raddr = {tri_sa, 2'd0};
+                    3'd1:    vpool_raddr = {tri_sa, 2'd1};
+                    3'd2:    vpool_raddr = {tri_sb, 2'd0};
+                    3'd3:    vpool_raddr = {tri_sb, 2'd1};
+                    3'd4:    vpool_raddr = {tri_sc, 2'd0};
+                    default: vpool_raddr = {tri_sc, 2'd1};
+                endcase
+            end
+            S_CLIP_LOAD_A: vpool_raddr = {sh_poly[sh_bank][sh_idx[2:0]], 2'd2};
+            S_CLIP_LOAD_B: vpool_raddr = {sh_poly[sh_bank][sh_nxt_idx[2:0]], 2'd2};
+            S_CLIP_FETCH_AB: begin
+                case (cl_step)
+                    3'd0:    vpool_raddr = {cl_in_slot,  2'd0};
+                    3'd1:    vpool_raddr = {cl_in_slot,  2'd1};
+                    3'd2:    vpool_raddr = {cl_out_slot, 2'd0};
+                    default: vpool_raddr = {cl_out_slot, 2'd1};
+                endcase
+            end
+            default: vpool_raddr = 7'd0;
+        endcase
+
+        // Triangle FIFO write port driven directly from DOB_REG=1 u_vpool output!
+        tri_fifo_wdata = vpool_rdata;
+        tri_fifo_waddr = {tri_wr_ptr[2:0], tri_push_beat - 3'd2};
+        tri_fifo_we    = (pst_r == S_TRI_PUSH) && (tri_push_beat >= 3'd2) && !cp_rptr_wr;
     end
 
-    logic [SH_VTX_W-1:0] sh_wdata_bits, sh_rdata_bits;
-    assign sh_wdata_bits = sh_wdata;
-    assign sh_rdata      = gx_vtx_out_t'(sh_rdata_bits);
-    gx_sh_poly_ram #(.WIDTH(SH_VTX_W)) u_sh_poly (
-        .clk(clk), .we(sh_we), .waddr(sh_waddr), .wdata(sh_wdata_bits),
-        .raddr(sh_raddr), .rdata(sh_rdata_bits)
+    gx_vtx_pool_bram u_vpool (
+        .clk   (clk),
+        .we    (vpool_we),
+        .waddr (vpool_waddr),
+        .wdata (vpool_wdata),
+        .raddr (vpool_raddr),
+        .rdata (vpool_rdata)
     );
 
     gx_bp_shadow_ram u_bp_shadow (
@@ -916,7 +948,7 @@ module flipper_gx_cp
         .we    (fe_bp_shadow_we),
         .waddr (fe_bp_shadow_waddr),
         .wdata (fe_bp_shadow_wdata),
-        .raddr (accum32[23:16]),
+        .raddr (bp_reg_id),
         .rdata (bp_shadow_rdata)
     );
 
@@ -1069,30 +1101,15 @@ module flipper_gx_cp
         endcase
     end
 
-    // Shared DSP48E2 for indexed array address calculation (idx * stride)
-    logic [15:0] arr_mul_idx;
-    logic [15:0] arr_mul_stride;
-    (* use_dsp = "yes" *) wire [31:0] arr_mul_prod = 32'(arr_mul_idx) * 32'(arr_mul_stride);
-
-    always_comb begin
-        if (pst_r == S_INDX_HDR) begin
-            arr_mul_idx    = accum32[23:8];
-            arr_mul_stride = array_stride[{2'b11, indx_arr_id}][15:0];
-        end else begin
-            logic [95:0] raw_peek;
-            raw_peek = (attr_bcnt < 6'd12) ? {attr_buf[87:0], strm_byte} : attr_buf;
-            if (attr_id == 5'd10 && cur_va[9] && cur_va[31])
-                arr_mul_idx = (attr_mode == 2'd2) ? {8'd0, raw_peek[23:16]} : raw_peek[47:32];
-            else
-                arr_mul_idx = (attr_mode == 2'd2) ? {8'd0, raw_peek[7:0]} : raw_peek[15:0];
-            arr_mul_stride = array_stride[next_arr_idx][15:0];
-        end
+    // Reset-free DSP48E2 multiply register for CP-5 indexed array address calculation (0 DPIR-2, 0 latches!)
+    always_ff @(posedge clk) begin
+        if (pst_r == S_ARR_MUL)
+            arr_mul_prod_r <= 32'(arr_mul_a) * 32'(arr_mul_b);
     end
 
     logic [31:0] dec_c0;
     logic [7:0]  bp_id_w;
     logic [23:0] bp_val_w;
-    logic [4:0]  n_shft;
     logic [24:0] next_rptr;
     logic [95:0] abuf_aligned;
     logic [63:0] shifted64;
@@ -1205,20 +1222,33 @@ module flipper_gx_cp
             prim_type <= 3'd0; prim_vat <= 3'd0; prim_fetch_rem <= 16'd0;
             prim_vidx <= 16'd0; prim_tri_mod3 <= 2'd0;
             leg_vtx_buf <= 72'd0;
+            bp_reg_id <= 8'd0;
             attr_rem_mask <= 21'd0; attr_id <= 5'd0; attr_mode <= 2'd0;
             attr_nbytes <= 6'd0; attr_bcnt <= 6'd0; attr_buf <= 96'd0;
             idx_fetch_addr <= 25'd0; idx_bytes_rem <= 6'd0;
+            upk_nbytes <= 6'd0; upk_fmt <= 3'd0; upk_shft <= 5'd0; upk_ncomp <= 2'd0; upk_cidx <= 2'd0;
+            arr_mul_a <= 16'd0; arr_mul_b <= 16'd0; arr_mul_base <= 25'd0; arr_mul_for_indx <= 1'b0;
             vc_valid <= 256'd0; vc_fill_set <= 6'd0; vc_fill_way <= 2'd0; vc_fill_tag <= 14'd0;
             vc_fill_wcnt <= 3'd0; vc_fill_even_w <= 32'd0;
             for (k = 0; k < 64; k = k + 1) vc_rr[k] <= 2'd0;
             cur_vin <= '0;
             xf_inflight <= 1'b0;
-            v_first <= '0; v_prev2 <= '0; v_prev1 <= '0;
-            cl_a <= '0; cl_b <= '0; cl_c <= '0;
-            q2_a <= '0; q2_b <= '0; q2_c <= '0; q2_pend <= 1'b0;
+            vpool_fast_in <= 32'd0; vpool_clip_in <= 32'd0;
+            sp_first <= 5'd0; sp_prev2 <= 5'd0; sp_prev1 <= 5'd1; sp_wr <= 5'd0;
+            tri_sa <= 5'd0; tri_sb <= 5'd1; tri_sc <= 5'd2;
+            q2_sa <= 5'd0; q2_sb <= 5'd2; q2_sc <= 5'd3; q2_pend <= 1'b0;
+            vpool_wbeat <= 2'd0;
             tri_push_beat <= 3'd0; tri_push_from_fan <= 1'b0;
             sh_bank <= 1'b0; sh_in_cnt <= 4'd0; sh_out_cnt <= 4'd0; sh_idx <= 4'd0;
-            sh_plane <= 3'd0; sh_emit_b <= 1'b0;
+            sh_plane <= 3'd0; sh_emit_b <= 1'b0; cl_need_load_a <= 1'b0;
+            sh_alloc <= 5'd4;
+            for (k = 0; k < 8; k = k + 1) begin
+                sh_poly[0][k] <= 5'd0;
+                sh_poly[1][k] <= 5'd0;
+            end
+            sh_slot_a <= 5'd0; sh_slot_b <= 5'd0; cl_in_slot <= 5'd0; cl_out_slot <= 5'd0;
+            cl_hdr_a <= 129'd0; cl_hdr_b <= 129'd0; cl_in_hdr <= 129'd0; cl_out_hdr <= 129'd0;
+            cl_step <= 3'd0; vpool_b0_hold <= 268'd0;
 
             be_cmd_wr_ptr <= 10'd0; be_cmd_rd_ptr <= 10'd0;
             be_cmd_we     <= 1'b0;  be_cmd_wdata  <= 33'd0;
@@ -1385,6 +1415,7 @@ module flipper_gx_cp
                         dl_buf_cnt     <= 6'd0;
                         dl_rd_idx      <= 5'd0;
                         q2_pend        <= 1'b0;
+                        vpool_wbeat    <= 2'd0;
                         bcnt           <= 4'd0;
                         prim_fetch_rem <= 16'd0;
                         xf_inflight    <= 1'b0;
@@ -1586,17 +1617,13 @@ module flipper_gx_cp
                         if (strm_valid) begin
                             accum32 <= {accum32[23:0], strm_byte};
                             if (bcnt == 4'd3) begin
-                                logic [15:0] i_dst;
-                                logic [24:0] i_addr;
-                                i_dst  = {accum32[7:0], strm_byte};
-                                i_addr = array_base[{2'b11, indx_arr_id}][24:0] + arr_mul_prod[24:0];
-                                indx_words_rem <= {1'b0, i_dst[15:12]} + 5'd1;
-                                cur_xf_addr    <= {4'd0, i_dst[11:0]};
-                                indx_mem_addr  <= i_addr;
-                                mem_rd_req     <= 1'b1;
-                                mem_rd_burst   <= 1'b0;
-                                mem_rd_addr    <= i_addr;
-                                pst_r          <= S_INDX_RD;
+                                arr_mul_a        <= accum32[23:8];
+                                arr_mul_b        <= array_stride[{2'b11, indx_arr_id}][15:0];
+                                arr_mul_base     <= array_base[{2'b11, indx_arr_id}][24:0];
+                                arr_mul_for_indx <= 1'b1;
+                                indx_words_rem   <= {1'b0, accum32[7:4]} + 5'd1;
+                                cur_xf_addr      <= {4'd0, accum32[3:0], strm_byte};
+                                pst_r            <= S_ARR_MUL;
                             end else begin
                                 bcnt <= bcnt + 4'd1;
                             end
@@ -1656,6 +1683,8 @@ module flipper_gx_cp
                     S_BP_DATA: begin
                         if (strm_valid) begin
                             accum32 <= {accum32[23:0], strm_byte};
+                            if (bcnt == 4'd0)
+                                bp_reg_id <= strm_byte;
                             if (bcnt == 4'd3) begin
                                 logic [23:0] bp_old_w;
                                 logic [23:0] bp_merged_w;
@@ -1814,6 +1843,11 @@ module flipper_gx_cp
                                 prim_fetch_rem <= {accum32[7:0], strm_byte};
                                 prim_vidx      <= 16'd0;
                                 prim_tri_mod3  <= 2'd0;
+                                sp_first       <= 5'd0;
+                                sp_prev2       <= 5'd0;
+                                sp_prev1       <= 5'd1;
+                                sp_wr          <= 5'd0;
+                                vpool_wbeat    <= 2'd0;
                                 xf_inflight    <= 1'b0;
                                 bcnt           <= 4'd0;
                                 if ({accum32[7:0], strm_byte} == 16'd0) begin
@@ -1915,95 +1949,43 @@ module flipper_gx_cp
                                 raw_in    = (attr_bcnt < 6'd12) ? {attr_buf[87:0], strm_byte} : attr_buf;
                                 cap_bytes = (attr_nbytes > 6'd12) ? 6'd12 : attr_nbytes;
                                 if (attr_mode == 2'd1) begin
-                                    abuf_aligned = raw_in << ((6'd12 - cap_bytes) * 8);
-                                    case (attr_id)
-                                        5'd0: cur_vin.pos_mtx    <= abuf_aligned[93:88];
-                                        5'd1: cur_vin.tex_mtx[0] <= abuf_aligned[93:88];
-                                        5'd2: cur_vin.tex_mtx[1] <= abuf_aligned[93:88];
-                                        5'd3: cur_vin.tex_mtx[2] <= abuf_aligned[93:88];
-                                        5'd4: cur_vin.tex_mtx[3] <= abuf_aligned[93:88];
-                                        5'd5: cur_vin.tex_mtx[4] <= abuf_aligned[93:88];
-                                        5'd6: cur_vin.tex_mtx[5] <= abuf_aligned[93:88];
-                                        5'd7: cur_vin.tex_mtx[6] <= abuf_aligned[93:88];
-                                        5'd8: cur_vin.tex_mtx[7] <= abuf_aligned[93:88];
-                                        5'd9: begin
-                                            if (!xf_vp_loaded && cur_va[3:1] == 3'd3) begin
-                                                cur_vin.pos_x         <= {{16{abuf_aligned[95]}}, abuf_aligned[95:80]};
-                                                cur_vin.pos_y         <= {{16{abuf_aligned[79]}}, abuf_aligned[79:64]};
-                                                cur_vin.pos_z         <= {8'd0, abuf_aligned[63:48], 8'd0};
-                                                cur_vin.is_raw_screen <= 1'b1;
-                                            end else begin
-                                                cur_vin.pos_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4]));
-                                                cur_vin.pos_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4]));
-                                                cur_vin.pos_z <= cur_va[0] ? unpack_comp(abuf_aligned, 2'd2, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4])) : 32'd0;
-                                            end
-                                        end
-                                        5'd10: begin
-                                            n_shft = (cur_va[12:10] == 3'd1) ? 5'd6 : (cur_va[12:10] == 3'd3) ? 5'd14 : 5'd0;
-                                            cur_vin.nrm_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[12:10], n_shft);
-                                            cur_vin.nrm_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[12:10], n_shft);
-                                            cur_vin.nrm_z <= unpack_comp(abuf_aligned, 2'd2, cur_va[12:10], n_shft);
-                                        end
-                                        5'd11: begin
-                                            dec_c0 = decode_color_bytes(cur_va[16:14], abuf_aligned[95:64]);
-                                            cur_vin.r <= dec_c0[31:24]; cur_vin.g <= dec_c0[23:16];
-                                            cur_vin.b <= dec_c0[15:8];  cur_vin.a <= dec_c0[7:0];
-                                        end
-                                        5'd12: begin
-                                            dec_c0 = decode_color_bytes(cur_va[20:18], abuf_aligned[95:64]);
-                                            cur_vin.r1 <= dec_c0[31:24]; cur_vin.g1 <= dec_c0[23:16];
-                                            cur_vin.b1 <= dec_c0[15:8];  cur_vin.a1 <= dec_c0[7:0];
-                                        end
-                                        5'd13: begin
-                                            cur_vin.tex_u[0] <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], dequant_shft(cur_va[30], cur_va[24:22], cur_va[29:25]));
-                                            cur_vin.tex_v[0] <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], dequant_shft(cur_va[30], cur_va[24:22], cur_va[29:25])) : 32'd0;
-                                        end
-                                        5'd14: begin
-                                            cur_vin.tex_u[1] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[3:1], dequant_shft(cur_va[30], cur_vb[3:1], cur_vb[8:4]));
-                                            cur_vin.tex_v[1] <= cur_vb[0] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[3:1], dequant_shft(cur_va[30], cur_vb[3:1], cur_vb[8:4])) : 32'd0;
-                                        end
-                                        5'd15: begin
-                                            cur_vin.tex_u[2] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[12:10], dequant_shft(cur_va[30], cur_vb[12:10], cur_vb[17:13]));
-                                            cur_vin.tex_v[2] <= cur_vb[9] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[12:10], dequant_shft(cur_va[30], cur_vb[12:10], cur_vb[17:13])) : 32'd0;
-                                        end
-                                        5'd16: begin
-                                            cur_vin.tex_u[3] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[21:19], dequant_shft(cur_va[30], cur_vb[21:19], cur_vb[26:22]));
-                                            cur_vin.tex_v[3] <= cur_vb[18] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[21:19], dequant_shft(cur_va[30], cur_vb[21:19], cur_vb[26:22])) : 32'd0;
-                                        end
-                                        5'd17: begin
-                                            cur_vin.tex_u[4] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[30:28], dequant_shft(cur_va[30], cur_vb[30:28], cur_vc[4:0]));
-                                            cur_vin.tex_v[4] <= cur_vb[27] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[30:28], dequant_shft(cur_va[30], cur_vb[30:28], cur_vc[4:0])) : 32'd0;
-                                        end
-                                        5'd18: begin
-                                            cur_vin.tex_u[5] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[8:6], dequant_shft(cur_va[30], cur_vc[8:6], cur_vc[13:9]));
-                                            cur_vin.tex_v[5] <= cur_vc[5] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[8:6], dequant_shft(cur_va[30], cur_vc[8:6], cur_vc[13:9])) : 32'd0;
-                                        end
-                                        5'd19: begin
-                                            cur_vin.tex_u[6] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[17:15], dequant_shft(cur_va[30], cur_vc[17:15], cur_vc[22:18]));
-                                            cur_vin.tex_v[6] <= cur_vc[14] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[17:15], dequant_shft(cur_va[30], cur_vc[17:15], cur_vc[22:18])) : 32'd0;
-                                        end
-                                        5'd20: begin
-                                            cur_vin.tex_u[7] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[26:24], dequant_shft(cur_va[30], cur_vc[26:24], cur_vc[31:27]));
-                                            cur_vin.tex_v[7] <= cur_vc[23] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[26:24], dequant_shft(cur_va[30], cur_vc[26:24], cur_vc[31:27])) : 32'd0;
-                                        end
-                                        default: ;
-                                    endcase
-                                    if (attr_rem_mask == 21'd0)
-                                        pst_r <= xf_inflight ? S_VTX_WAIT_XF : S_VTX_SEND_XF;
-                                    else
-                                        pst_r <= S_VTX_NEXT_ATTR;
+                                    if (attr_id <= 5'd8) begin
+                                        case (attr_id)
+                                            5'd0: cur_vin.pos_mtx    <= strm_byte[5:0];
+                                            5'd1: cur_vin.tex_mtx[0] <= strm_byte[5:0];
+                                            5'd2: cur_vin.tex_mtx[1] <= strm_byte[5:0];
+                                            5'd3: cur_vin.tex_mtx[2] <= strm_byte[5:0];
+                                            5'd4: cur_vin.tex_mtx[3] <= strm_byte[5:0];
+                                            5'd5: cur_vin.tex_mtx[4] <= strm_byte[5:0];
+                                            5'd6: cur_vin.tex_mtx[5] <= strm_byte[5:0];
+                                            5'd7: cur_vin.tex_mtx[6] <= strm_byte[5:0];
+                                            default: cur_vin.tex_mtx[7] <= strm_byte[5:0];
+                                        endcase
+                                        if (attr_rem_mask == 21'd0)
+                                            pst_r <= xf_inflight ? S_VTX_WAIT_XF : S_VTX_SEND_XF;
+                                        else
+                                            pst_r <= S_VTX_NEXT_ATTR;
+                                    end else begin
+                                        attr_buf   <= raw_in;
+                                        upk_nbytes <= cap_bytes;
+                                        pst_r      <= S_VTX_ALIGN;
+                                    end
                                 end else begin
-                                    // INDEX8 or INDEX16 -> lookup 8 KB BRAM Vertex Cache!
+                                    // INDEX8 or INDEX16 -> pipelined 1-DSP address calc (CP-5) -> 8 KB BRAM Vertex Cache!
                                     if (attr_id >= 5'd9 && attr_id <= 5'd20) begin
-                                        logic [24:0] a_byte_addr;
-                                        logic [5:0]  fetch_nbytes;
+                                        logic [5:0] fetch_nbytes;
                                         fetch_nbytes = (attr_id == 5'd10) ? (6'd3 * {2'd0, comp_bytes(cur_va[12:10])}) : next_abytes;
-                                        a_byte_addr  = array_base[next_arr_idx][24:0] + arr_mul_prod[24:0];
-                                        idx_fetch_addr <= a_byte_addr;
-                                        idx_bytes_rem  <= fetch_nbytes;
-                                        attr_nbytes    <= fetch_nbytes;
-                                        attr_buf       <= 96'd0;
-                                        pst_r          <= S_VTX_VC_CHK;
+                                        if (attr_id == 5'd10 && cur_va[9] && cur_va[31])
+                                            arr_mul_a <= (attr_mode == 2'd2) ? {8'd0, raw_in[23:16]} : raw_in[47:32];
+                                        else
+                                            arr_mul_a <= (attr_mode == 2'd2) ? {8'd0, raw_in[7:0]} : raw_in[15:0];
+                                        arr_mul_b        <= array_stride[next_arr_idx][15:0];
+                                        arr_mul_base     <= array_base[next_arr_idx][24:0];
+                                        arr_mul_for_indx <= 1'b0;
+                                        idx_bytes_rem    <= fetch_nbytes;
+                                        attr_nbytes      <= fetch_nbytes;
+                                        attr_buf         <= 96'd0;
+                                        pst_r            <= S_ARR_MUL;
                                     end else begin
                                         if (attr_rem_mask == 21'd0)
                                             pst_r <= xf_inflight ? S_VTX_WAIT_XF : S_VTX_SEND_XF;
@@ -2017,11 +1999,31 @@ module flipper_gx_cp
                         end
                     end
 
-                    // ---- 8 KB 4-Way BRAM Indexed Vertex Attribute Cache Lookup / Take / Burst Fill ----
+                    // ---- CP-5: Pipelined 1-DSP Indexed Address Calc (breaks 16-lvl ring_rd_idx -> idx_fetch_addr!) ----
+                    S_ARR_MUL: begin
+                        pst_r <= S_ARR_ADD;
+                    end
+
+                    S_ARR_ADD: begin
+                        logic [24:0] a_byte_addr;
+                        a_byte_addr = arr_mul_base + arr_mul_prod_r[24:0];
+                        if (arr_mul_for_indx) begin
+                            indx_mem_addr <= a_byte_addr;
+                            mem_rd_req    <= 1'b1;
+                            mem_rd_burst  <= 1'b0;
+                            mem_rd_addr   <= a_byte_addr;
+                            pst_r         <= S_INDX_RD;
+                        end else begin
+                            idx_fetch_addr <= a_byte_addr;
+                            pst_r          <= S_VTX_VC_CHK;
+                        end
+                    end
+
+                    // ---- 8 KB 4-Way BRAM Indexed Vertex Attribute Cache Lookup / DOB_REG / Take / Burst Fill ----
                     S_VTX_VC_CHK: begin
                         if (vc_hit) begin
-                            // BRAM synchronous read completes on this edge -> data ready in S_VTX_VC_TAKE!
-                            pst_r <= S_VTX_VC_TAKE;
+                            // Stage 1 BRAM read -> Stage 2 DOB_REG in S_VTX_VC_RD -> ready in S_VTX_VC_TAKE!
+                            pst_r <= S_VTX_VC_RD;
                         end else begin
                             vc_fill_set     <= vc_set_idx;
                             vc_fill_way     <= vc_vic_way;
@@ -2035,6 +2037,10 @@ module flipper_gx_cp
                             mem_rd_addr     <= {idx_fetch_addr[24:5], 5'b00000};
                             pst_r           <= S_VTX_VC_FILL;
                         end
+                    end
+
+                    S_VTX_VC_RD: begin
+                        pst_r <= S_VTX_VC_TAKE;
                     end
 
                     S_VTX_VC_FILL: begin
@@ -2086,71 +2092,143 @@ module flipper_gx_cp
                         end
                         attr_buf <= nb_buf;
                         if (rem_n <= {2'd0, take_b}) begin
-                            abuf_aligned = nb_buf << ((6'd12 - attr_nbytes) * 8);
-                            case (attr_id)
-                                5'd9: begin
-                                    cur_vin.pos_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4]));
-                                    cur_vin.pos_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4]));
-                                    cur_vin.pos_z <= cur_va[0] ? unpack_comp(abuf_aligned, 2'd2, cur_va[3:1], dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4])) : 32'd0;
-                                end
-                                5'd10: begin
-                                    n_shft = (cur_va[12:10] == 3'd1) ? 5'd6 : (cur_va[12:10] == 3'd3) ? 5'd14 : 5'd0;
-                                    cur_vin.nrm_x <= unpack_comp(abuf_aligned, 2'd0, cur_va[12:10], n_shft);
-                                    cur_vin.nrm_y <= unpack_comp(abuf_aligned, 2'd1, cur_va[12:10], n_shft);
-                                    cur_vin.nrm_z <= unpack_comp(abuf_aligned, 2'd2, cur_va[12:10], n_shft);
-                                end
-                                5'd11: begin
-                                    dec_c0 = decode_color_bytes(cur_va[16:14], abuf_aligned[95:64]);
-                                    cur_vin.r <= dec_c0[31:24]; cur_vin.g <= dec_c0[23:16];
-                                    cur_vin.b <= dec_c0[15:8];  cur_vin.a <= dec_c0[7:0];
-                                end
-                                5'd12: begin
-                                    dec_c0 = decode_color_bytes(cur_va[20:18], abuf_aligned[95:64]);
-                                    cur_vin.r1 <= dec_c0[31:24]; cur_vin.g1 <= dec_c0[23:16];
-                                    cur_vin.b1 <= dec_c0[15:8];  cur_vin.a1 <= dec_c0[7:0];
-                                end
-                                5'd13: begin
-                                    cur_vin.tex_u[0] <= unpack_comp(abuf_aligned, 2'd0, cur_va[24:22], dequant_shft(cur_va[30], cur_va[24:22], cur_va[29:25]));
-                                    cur_vin.tex_v[0] <= cur_va[21] ? unpack_comp(abuf_aligned, 2'd1, cur_va[24:22], dequant_shft(cur_va[30], cur_va[24:22], cur_va[29:25])) : 32'd0;
-                                end
-                                5'd14: begin
-                                    cur_vin.tex_u[1] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[3:1], dequant_shft(cur_va[30], cur_vb[3:1], cur_vb[8:4]));
-                                    cur_vin.tex_v[1] <= cur_vb[0] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[3:1], dequant_shft(cur_va[30], cur_vb[3:1], cur_vb[8:4])) : 32'd0;
-                                end
-                                5'd15: begin
-                                    cur_vin.tex_u[2] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[12:10], dequant_shft(cur_va[30], cur_vb[12:10], cur_vb[17:13]));
-                                    cur_vin.tex_v[2] <= cur_vb[9] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[12:10], dequant_shft(cur_va[30], cur_vb[12:10], cur_vb[17:13])) : 32'd0;
-                                end
-                                5'd16: begin
-                                    cur_vin.tex_u[3] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[21:19], dequant_shft(cur_va[30], cur_vb[21:19], cur_vb[26:22]));
-                                    cur_vin.tex_v[3] <= cur_vb[18] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[21:19], dequant_shft(cur_va[30], cur_vb[21:19], cur_vb[26:22])) : 32'd0;
-                                end
-                                5'd17: begin
-                                    cur_vin.tex_u[4] <= unpack_comp(abuf_aligned, 2'd0, cur_vb[30:28], dequant_shft(cur_va[30], cur_vb[30:28], cur_vc[4:0]));
-                                    cur_vin.tex_v[4] <= cur_vb[27] ? unpack_comp(abuf_aligned, 2'd1, cur_vb[30:28], dequant_shft(cur_va[30], cur_vb[30:28], cur_vc[4:0])) : 32'd0;
-                                end
-                                5'd18: begin
-                                    cur_vin.tex_u[5] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[8:6], dequant_shft(cur_va[30], cur_vc[8:6], cur_vc[13:9]));
-                                    cur_vin.tex_v[5] <= cur_vc[5] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[8:6], dequant_shft(cur_va[30], cur_vc[8:6], cur_vc[13:9])) : 32'd0;
-                                end
-                                5'd19: begin
-                                    cur_vin.tex_u[6] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[17:15], dequant_shft(cur_va[30], cur_vc[17:15], cur_vc[22:18]));
-                                    cur_vin.tex_v[6] <= cur_vc[14] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[17:15], dequant_shft(cur_va[30], cur_vc[17:15], cur_vc[22:18])) : 32'd0;
-                                end
-                                5'd20: begin
-                                    cur_vin.tex_u[7] <= unpack_comp(abuf_aligned, 2'd0, cur_vc[26:24], dequant_shft(cur_va[30], cur_vc[26:24], cur_vc[31:27]));
-                                    cur_vin.tex_v[7] <= cur_vc[23] ? unpack_comp(abuf_aligned, 2'd1, cur_vc[26:24], dequant_shft(cur_va[30], cur_vc[26:24], cur_vc[31:27])) : 32'd0;
-                                end
-                                default: ;
-                            endcase
+                            upk_nbytes <= (attr_nbytes > 6'd12) ? 6'd12 : attr_nbytes;
+                            pst_r      <= S_VTX_ALIGN;
+                        end else begin
+                            idx_bytes_rem  <= rem_n - {2'd0, take_b};
+                            idx_fetch_addr <= idx_fetch_addr + {21'd0, take_b};
+                            pst_r          <= S_VTX_VC_CHK;
+                        end
+                    end
+
+                    // ---- CP-1: Shared Attribute Align + 1-Component/Cycle Unpacker (176 -> 1 fixed16_to_fp32!) ----
+                    S_VTX_ALIGN: begin
+                        abuf_aligned = attr_buf << ((6'd12 - upk_nbytes) * 8);
+                        attr_buf <= abuf_aligned;
+                        if (attr_id == 5'd9 && attr_mode == 2'd1 && !xf_vp_loaded && cur_va[3:1] == 3'd3) begin
+                            cur_vin.pos_x         <= {{16{abuf_aligned[95]}}, abuf_aligned[95:80]};
+                            cur_vin.pos_y         <= {{16{abuf_aligned[79]}}, abuf_aligned[79:64]};
+                            cur_vin.pos_z         <= {8'd0, abuf_aligned[63:48], 8'd0};
+                            cur_vin.is_raw_screen <= 1'b1;
                             if (attr_rem_mask == 21'd0)
                                 pst_r <= xf_inflight ? S_VTX_WAIT_XF : S_VTX_SEND_XF;
                             else
                                 pst_r <= S_VTX_NEXT_ATTR;
                         end else begin
-                            idx_bytes_rem  <= rem_n - {2'd0, take_b};
-                            idx_fetch_addr <= idx_fetch_addr + {21'd0, take_b};
-                            pst_r          <= S_VTX_VC_CHK;
+                            upk_cidx <= 2'd0;
+                            case (attr_id)
+                                5'd9:  begin
+                                    upk_fmt   <= cur_va[3:1];
+                                    upk_shft  <= dequant_shft(cur_va[30], cur_va[3:1], cur_va[8:4]);
+                                    upk_ncomp <= cur_va[0] ? 2'd3 : 2'd2;
+                                end
+                                5'd10: begin
+                                    upk_fmt   <= cur_va[12:10];
+                                    upk_shft  <= (cur_va[12:10] == 3'd1) ? 5'd6 : (cur_va[12:10] == 3'd3) ? 5'd14 : 5'd0;
+                                    upk_ncomp <= 2'd3;
+                                end
+                                5'd11: begin upk_fmt <= cur_va[16:14]; upk_shft <= 5'd0; upk_ncomp <= 2'd1; end
+                                5'd12: begin upk_fmt <= cur_va[20:18]; upk_shft <= 5'd0; upk_ncomp <= 2'd1; end
+                                5'd13: begin
+                                    upk_fmt   <= cur_va[24:22];
+                                    upk_shft  <= dequant_shft(cur_va[30], cur_va[24:22], cur_va[29:25]);
+                                    upk_ncomp <= cur_va[21] ? 2'd2 : 2'd1;
+                                end
+                                5'd14: begin
+                                    upk_fmt   <= cur_vb[3:1];
+                                    upk_shft  <= dequant_shft(cur_va[30], cur_vb[3:1], cur_vb[8:4]);
+                                    upk_ncomp <= cur_vb[0] ? 2'd2 : 2'd1;
+                                end
+                                5'd15: begin
+                                    upk_fmt   <= cur_vb[12:10];
+                                    upk_shft  <= dequant_shft(cur_va[30], cur_vb[12:10], cur_vb[17:13]);
+                                    upk_ncomp <= cur_vb[9] ? 2'd2 : 2'd1;
+                                end
+                                5'd16: begin
+                                    upk_fmt   <= cur_vb[21:19];
+                                    upk_shft  <= dequant_shft(cur_va[30], cur_vb[21:19], cur_vb[26:22]);
+                                    upk_ncomp <= cur_vb[18] ? 2'd2 : 2'd1;
+                                end
+                                5'd17: begin
+                                    upk_fmt   <= cur_vb[30:28];
+                                    upk_shft  <= dequant_shft(cur_va[30], cur_vb[30:28], cur_vc[4:0]);
+                                    upk_ncomp <= cur_vb[27] ? 2'd2 : 2'd1;
+                                end
+                                5'd18: begin
+                                    upk_fmt   <= cur_vc[8:6];
+                                    upk_shft  <= dequant_shft(cur_va[30], cur_vc[8:6], cur_vc[13:9]);
+                                    upk_ncomp <= cur_vc[5] ? 2'd2 : 2'd1;
+                                end
+                                5'd19: begin
+                                    upk_fmt   <= cur_vc[17:15];
+                                    upk_shft  <= dequant_shft(cur_va[30], cur_vc[17:15], cur_vc[22:18]);
+                                    upk_ncomp <= cur_vc[14] ? 2'd2 : 2'd1;
+                                end
+                                default: begin
+                                    upk_fmt   <= cur_vc[26:24];
+                                    upk_shft  <= dequant_shft(cur_va[30], cur_vc[26:24], cur_vc[31:27]);
+                                    upk_ncomp <= cur_vc[23] ? 2'd2 : 2'd1;
+                                end
+                            endcase
+                            pst_r <= S_VTX_UNPACK;
+                        end
+                    end
+
+                    S_VTX_UNPACK: begin
+                        if (attr_id == 5'd11 || attr_id == 5'd12) begin
+                            dec_c0 = decode_color_bytes(upk_fmt, attr_buf[95:64]);
+                            if (attr_id == 5'd11) begin
+                                cur_vin.r <= dec_c0[31:24]; cur_vin.g <= dec_c0[23:16];
+                                cur_vin.b <= dec_c0[15:8];  cur_vin.a <= dec_c0[7:0];
+                            end else begin
+                                cur_vin.r1 <= dec_c0[31:24]; cur_vin.g1 <= dec_c0[23:16];
+                                cur_vin.b1 <= dec_c0[15:8];  cur_vin.a1 <= dec_c0[7:0];
+                            end
+                            if (attr_rem_mask == 21'd0)
+                                pst_r <= xf_inflight ? S_VTX_WAIT_XF : S_VTX_SEND_XF;
+                            else
+                                pst_r <= S_VTX_NEXT_ATTR;
+                        end else begin
+                            logic [15:0] upk_raw16;
+                            logic [31:0] upk_fp32;
+                            case (upk_fmt)
+                                3'd0:    upk_raw16 = {8'd0, attr_buf[95:88]};
+                                3'd1:    upk_raw16 = {{8{attr_buf[95]}}, attr_buf[95:88]};
+                                default: upk_raw16 = attr_buf[95:80];
+                            endcase
+                            upk_fp32 = (upk_fmt >= 3'd4) ? attr_buf[95:64] : fixed16_to_fp32(upk_raw16, upk_fmt[0], upk_shft);
+                            case (upk_fmt)
+                                3'd0, 3'd1: attr_buf <= {attr_buf[87:0], 8'd0};
+                                3'd2, 3'd3: attr_buf <= {attr_buf[79:0], 16'd0};
+                                default:    attr_buf <= {attr_buf[63:0], 32'd0};
+                            endcase
+                            case (attr_id)
+                                5'd9: begin
+                                    if (upk_cidx == 2'd0)      cur_vin.pos_x <= upk_fp32;
+                                    else if (upk_cidx == 2'd1) cur_vin.pos_y <= upk_fp32;
+                                    else                       cur_vin.pos_z <= upk_fp32;
+                                end
+                                5'd10: begin
+                                    if (upk_cidx == 2'd0)      cur_vin.nrm_x <= upk_fp32;
+                                    else if (upk_cidx == 2'd1) cur_vin.nrm_y <= upk_fp32;
+                                    else                       cur_vin.nrm_z <= upk_fp32;
+                                end
+                                5'd13, 5'd14, 5'd15, 5'd16, 5'd17, 5'd18, 5'd19, 5'd20: begin
+                                    logic [2:0] tc_k;
+                                    tc_k = 3'(attr_id - 5'd13);
+                                    if (upk_cidx == 2'd0) cur_vin.tex_u[tc_k] <= upk_fp32;
+                                    else                  cur_vin.tex_v[tc_k] <= upk_fp32;
+                                end
+                                default: ;
+                            endcase
+                            if (upk_cidx + 2'd1 >= upk_ncomp) begin
+                                if (attr_rem_mask == 21'd0)
+                                    pst_r <= xf_inflight ? S_VTX_WAIT_XF : S_VTX_SEND_XF;
+                                else
+                                    pst_r <= S_VTX_NEXT_ATTR;
+                            end else begin
+                                upk_cidx <= upk_cidx + 2'd1;
+                            end
                         end
                     end
 
@@ -2203,200 +2281,278 @@ module flipper_gx_cp
                         end
                     end
 
-                    // ---- Receive Transformed Vertex, Assemble Primitives & Near-Plane Clip ----
+                    // ---- CP-2: Receive Transformed Vertex into BRAM36 Vertex Pool & Assemble Primitives ----
                     S_VTX_WAIT_XF: begin
                         if (vtx_out_valid) begin
-                            vtx_out_ready <= 1'b1;
-                            xf_inflight   <= 1'b0;
-                            prim_vidx     <= prim_vidx + 16'd1;
-                            prim_tri_mod3 <= (prim_tri_mod3 == 2'd2) ? 2'd0 : (prim_tri_mod3 + 2'd1);
-                            // Default next state when no triangle emitted: immediately launch prefetched cur_vin!
-                            pst_r         <= (prim_fetch_rem != 16'd0) ? S_VTX_SEND_XF : S_OP;
-                            case (prim_type)
-                                GX_PRIM_TRIS: begin
-                                    if (prim_tri_mod3 == 2'd0)      v_prev2 <= vtx_out;
-                                    else if (prim_tri_mod3 == 2'd1) v_prev1 <= vtx_out;
-                                    else if (vtx_fast_in(v_prev2) && vtx_fast_in(v_prev1) && vtx_fast_in(vtx_out)) begin
-                                        cl_a <= v_prev2; cl_b <= v_prev1; cl_c <= vtx_out;
-                                        tri_push_beat <= 3'd0; tri_push_from_fan <= 1'b0;
-                                        pst_r <= S_TRI_PUSH;
-                                    end else if (v_prev2.clip_in || v_prev1.clip_in || vtx_out.clip_in) begin
-                                        cl_a <= v_prev2; cl_b <= v_prev1; cl_c <= vtx_out;
-                                        pst_r <= S_CLIP_EVAL;
-                                    end
-                                end
-                                GX_PRIM_TRISTRIP: begin
-                                    if (prim_vidx == 16'd0)      v_prev2 <= vtx_out;
-                                    else if (prim_vidx == 16'd1) v_prev1 <= vtx_out;
-                                    else begin
-                                        if (vtx_fast_in(v_prev2) && vtx_fast_in(v_prev1) && vtx_fast_in(vtx_out)) begin
-                                            cl_a <= (prim_vidx[0] == 1'b0) ? v_prev2 : v_prev1;
-                                            cl_b <= (prim_vidx[0] == 1'b0) ? v_prev1 : v_prev2;
-                                            cl_c <= vtx_out;
-                                            tri_push_beat <= 3'd0; tri_push_from_fan <= 1'b0;
-                                            pst_r <= S_TRI_PUSH;
-                                        end else if (v_prev2.clip_in || v_prev1.clip_in || vtx_out.clip_in) begin
-                                            cl_a <= (prim_vidx[0] == 1'b0) ? v_prev2 : v_prev1;
-                                            cl_b <= (prim_vidx[0] == 1'b0) ? v_prev1 : v_prev2;
-                                            cl_c <= vtx_out;
-                                            pst_r <= S_CLIP_EVAL;
-                                        end
-                                        v_prev2 <= v_prev1;
-                                        v_prev1 <= vtx_out;
-                                    end
-                                end
-                                GX_PRIM_TRIFAN: begin
-                                    if (prim_vidx == 16'd0)      v_first <= vtx_out;
-                                    else if (prim_vidx == 16'd1) v_prev1 <= vtx_out;
-                                    else begin
-                                        if (vtx_fast_in(v_first) && vtx_fast_in(v_prev1) && vtx_fast_in(vtx_out)) begin
-                                            cl_a <= v_first; cl_b <= v_prev1; cl_c <= vtx_out;
-                                            tri_push_beat <= 3'd0; tri_push_from_fan <= 1'b0;
-                                            pst_r <= S_TRI_PUSH;
-                                        end else if (v_first.clip_in || v_prev1.clip_in || vtx_out.clip_in) begin
-                                            cl_a <= v_first; cl_b <= v_prev1; cl_c <= vtx_out;
-                                            pst_r <= S_CLIP_EVAL;
-                                        end
-                                        v_prev1 <= vtx_out;
-                                    end
-                                end
-                                GX_PRIM_QUADS, GX_PRIM_QUADS2: begin
-                                    case (prim_vidx[1:0])
-                                        2'd0: v_first <= vtx_out;
-                                        2'd1: v_prev2 <= vtx_out;
-                                        2'd2: v_prev1 <= vtx_out;
-                                        2'd3: begin
-                                            q2_a    <= v_first; q2_b <= v_prev1; q2_c <= vtx_out;
-                                            q2_pend <= 1'b1;
-                                            if (vtx_fast_in(v_first) && vtx_fast_in(v_prev2) && vtx_fast_in(v_prev1)) begin
-                                                cl_a <= v_first; cl_b <= v_prev2; cl_c <= v_prev1;
+                            if (vpool_wbeat != 2'd2) begin
+                                vpool_wbeat <= vpool_wbeat + 2'd1;
+                            end else begin
+                                vpool_wbeat          <= 2'd0;
+                                vtx_out_ready        <= 1'b1;
+                                xf_inflight          <= 1'b0;
+                                vpool_fast_in[sp_wr] <= cur_vtx_fin_c;
+                                vpool_clip_in[sp_wr] <= vtx_out.clip_in;
+                                prim_vidx            <= prim_vidx + 16'd1;
+                                prim_tri_mod3        <= (prim_tri_mod3 == 2'd2) ? 2'd0 : (prim_tri_mod3 + 2'd1);
+                                pst_r                <= (prim_fetch_rem != 16'd0) ? S_VTX_SEND_XF : S_OP;
+                                case (prim_type)
+                                    GX_PRIM_TRIS: begin
+                                        if (prim_tri_mod3 == 2'd0) begin
+                                            sp_prev2 <= sp_wr;
+                                            sp_wr    <= 5'd1;
+                                        end else if (prim_tri_mod3 == 2'd1) begin
+                                            sp_prev1 <= sp_wr;
+                                            sp_wr    <= 5'd2;
+                                        end else begin
+                                            sp_wr <= 5'd0;
+                                            if (vpool_fast_in[sp_prev2] && vpool_fast_in[sp_prev1] && cur_vtx_fin_c) begin
+                                                tri_sa <= sp_prev2; tri_sb <= sp_prev1; tri_sc <= sp_wr;
                                                 tri_push_beat <= 3'd0; tri_push_from_fan <= 1'b0;
                                                 pst_r <= S_TRI_PUSH;
-                                            end else if (v_first.clip_in || v_prev2.clip_in || v_prev1.clip_in) begin
-                                                cl_a <= v_first; cl_b <= v_prev2; cl_c <= v_prev1;
+                                            end else if (vpool_clip_in[sp_prev2] || vpool_clip_in[sp_prev1] || vtx_out.clip_in) begin
+                                                tri_sa <= sp_prev2; tri_sb <= sp_prev1; tri_sc <= sp_wr;
                                                 pst_r <= S_CLIP_EVAL;
-                                            end else begin
-                                                pst_r <= S_TRI_EMIT; // Tri 1 culled behind near plane, still process q2!
                                             end
                                         end
-                                    endcase
-                                end
-                                default: ;
-                            endcase
-                        end
-                    end
-
-                    // ---- Push 6 x 268-bit Beats of (cl_a, cl_b, cl_c) into Depth-8 Tri FIFO ----
-                    S_TRI_PUSH: begin
-                        if (!tri_fifo_full && !be_cmd_full) begin
-                            if (tri_push_beat == 3'd5) begin
-                                tri_wr_ptr    <= tri_wr_ptr + 4'd1;
-                                be_cmd_we     <= 1'b1;
-                                be_cmd_wdata  <= {1'b1, 8'd0, 24'd0};
-                                if (tri_push_from_fan) begin
-                                    cl_b <= cl_c;
-                                    if (sh_idx + 4'd1 >= sh_in_cnt)
-                                        pst_r <= S_TRI_EMIT;
-                                    else begin
-                                        sh_idx <= sh_idx + 4'd1;
-                                        pst_r  <= S_CLIP_FAN_EMIT;
                                     end
-                                end else begin
-                                    pst_r <= S_TRI_EMIT;
-                                end
-                            end else begin
-                                tri_push_beat <= tri_push_beat + 3'd1;
+                                    GX_PRIM_TRISTRIP: begin
+                                        if (prim_vidx == 16'd0) begin
+                                            sp_prev2 <= sp_wr;
+                                            sp_wr    <= 5'd1;
+                                        end else if (prim_vidx == 16'd1) begin
+                                            sp_prev1 <= sp_wr;
+                                            sp_wr    <= 5'd2;
+                                        end else begin
+                                            if (vpool_fast_in[sp_prev2] && vpool_fast_in[sp_prev1] && cur_vtx_fin_c) begin
+                                                tri_sa <= (prim_vidx[0] == 1'b0) ? sp_prev2 : sp_prev1;
+                                                tri_sb <= (prim_vidx[0] == 1'b0) ? sp_prev1 : sp_prev2;
+                                                tri_sc <= sp_wr;
+                                                tri_push_beat <= 3'd0; tri_push_from_fan <= 1'b0;
+                                                pst_r <= S_TRI_PUSH;
+                                            end else if (vpool_clip_in[sp_prev2] || vpool_clip_in[sp_prev1] || vtx_out.clip_in) begin
+                                                tri_sa <= (prim_vidx[0] == 1'b0) ? sp_prev2 : sp_prev1;
+                                                tri_sb <= (prim_vidx[0] == 1'b0) ? sp_prev1 : sp_prev2;
+                                                tri_sc <= sp_wr;
+                                                pst_r <= S_CLIP_EVAL;
+                                            end
+                                            sp_prev2 <= sp_prev1;
+                                            sp_prev1 <= sp_wr;
+                                            sp_wr    <= sp_prev2;
+                                        end
+                                    end
+                                    GX_PRIM_TRIFAN: begin
+                                        if (prim_vidx == 16'd0) begin
+                                            sp_first <= sp_wr;
+                                            sp_wr    <= 5'd1;
+                                        end else if (prim_vidx == 16'd1) begin
+                                            sp_prev1 <= sp_wr;
+                                            sp_wr    <= 5'd2;
+                                        end else begin
+                                            if (vpool_fast_in[sp_first] && vpool_fast_in[sp_prev1] && cur_vtx_fin_c) begin
+                                                tri_sa <= sp_first; tri_sb <= sp_prev1; tri_sc <= sp_wr;
+                                                tri_push_beat <= 3'd0; tri_push_from_fan <= 1'b0;
+                                                pst_r <= S_TRI_PUSH;
+                                            end else if (vpool_clip_in[sp_first] || vpool_clip_in[sp_prev1] || vtx_out.clip_in) begin
+                                                tri_sa <= sp_first; tri_sb <= sp_prev1; tri_sc <= sp_wr;
+                                                pst_r <= S_CLIP_EVAL;
+                                            end
+                                            sp_prev1 <= sp_wr;
+                                            sp_wr    <= sp_prev1;
+                                        end
+                                    end
+                                    GX_PRIM_QUADS, GX_PRIM_QUADS2: begin
+                                        case (prim_vidx[1:0])
+                                            2'd0: begin sp_first <= sp_wr; sp_wr <= 5'd1; end
+                                            2'd1: begin sp_prev2 <= sp_wr; sp_wr <= 5'd2; end
+                                            2'd2: begin sp_prev1 <= sp_wr; sp_wr <= 5'd3; end
+                                            2'd3: begin
+                                                sp_wr   <= 5'd0;
+                                                q2_sa   <= sp_first; q2_sb <= sp_prev1; q2_sc <= sp_wr;
+                                                q2_pend <= 1'b1;
+                                                if (vpool_fast_in[sp_first] && vpool_fast_in[sp_prev2] && vpool_fast_in[sp_prev1]) begin
+                                                    tri_sa <= sp_first; tri_sb <= sp_prev2; tri_sc <= sp_prev1;
+                                                    tri_push_beat <= 3'd0; tri_push_from_fan <= 1'b0;
+                                                    pst_r <= S_TRI_PUSH;
+                                                end else if (vpool_clip_in[sp_first] || vpool_clip_in[sp_prev2] || vpool_clip_in[sp_prev1]) begin
+                                                    tri_sa <= sp_first; tri_sb <= sp_prev2; tri_sc <= sp_prev1;
+                                                    pst_r <= S_CLIP_EVAL;
+                                                end else begin
+                                                    pst_r <= S_TRI_EMIT; // Tri 1 culled behind near plane, still process q2!
+                                                end
+                                            end
+                                        endcase
+                                    end
+                                    default: ;
+                                endcase
                             end
                         end
                     end
 
-                    // ---- 5-Plane Homogeneous Guard-Band Sutherland-Hodgman Clipper ----
-                    S_CLIP_EVAL:  pst_r <= S_CLIP_INIT1;
-                    S_CLIP_INIT1: pst_r <= S_CLIP_INIT2;
-                    S_CLIP_INIT2: begin
-                        sh_bank    <= 1'b0;
-                        sh_in_cnt  <= 4'd3;
-                        sh_out_cnt <= 4'd0;
-                        sh_plane   <= 3'd0;
-                        sh_idx     <= 4'd0;
-                        pst_r      <= S_CLIP_LOAD_A;
+                    // ---- Stream 6 x 268-bit Beats from DOB_REG=1 u_vpool into Depth-8 Tri FIFO ----
+                    S_TRI_PUSH: begin
+                        if ((tri_push_beat == 3'd0) && (tri_fifo_full || be_cmd_full)) begin
+                            // Wait at beat 0 until both FIFOs have space for the full 6-beat triangle
+                        end else if (tri_push_beat == 3'd7) begin
+                            tri_wr_ptr   <= tri_wr_ptr + 4'd1;
+                            be_cmd_we    <= 1'b1;
+                            be_cmd_wdata <= {1'b1, 8'd0, 24'd0};
+                            if (tri_push_from_fan) begin
+                                if (sh_idx + 4'd1 >= sh_in_cnt)
+                                    pst_r <= S_TRI_EMIT;
+                                else begin
+                                    sh_idx <= sh_idx + 4'd1;
+                                    pst_r  <= S_CLIP_FAN_EMIT;
+                                end
+                            end else begin
+                                pst_r <= S_TRI_EMIT;
+                            end
+                        end else begin
+                            tri_push_beat <= tri_push_beat + 3'd1;
+                        end
+                    end
+
+                    // ---- 5-Plane Homogeneous Guard-Band S-H Clipper (Slot-Indexed BRAM36 Vertex Pool!) ----
+                    S_CLIP_EVAL: begin
+                        sh_poly[0][0]  <= tri_sa;
+                        sh_poly[0][1]  <= tri_sb;
+                        sh_poly[0][2]  <= tri_sc;
+                        sh_bank        <= 1'b0;
+                        sh_in_cnt      <= 4'd3;
+                        sh_out_cnt     <= 4'd0;
+                        sh_plane       <= 3'd0;
+                        sh_idx         <= 4'd0;
+                        sh_alloc       <= 5'd4;
+                        cl_need_load_a <= 1'b1;
+                        pst_r          <= S_CLIP_LOAD_A;
                     end
                     S_CLIP_LOAD_A: begin
-                        cl_a  <= sh_rdata;
-                        pst_r <= S_CLIP_LOAD_B;
+                        sh_slot_a <= sh_poly[sh_bank][sh_idx[2:0]];
+                        pst_r     <= S_CLIP_LOAD_B;
                     end
                     S_CLIP_LOAD_B: begin
-                        cl_b  <= sh_rdata;
-                        pst_r <= S_CLIP_EDGE;
+                        sh_slot_b <= sh_poly[sh_bank][sh_nxt_idx[2:0]];
+                        pst_r     <= S_CLIP_LOAD_W1;
+                    end
+                    S_CLIP_LOAD_W1: begin
+                        if (cl_need_load_a)
+                            cl_hdr_a <= vpool_rdata[128:0];
+                        pst_r <= S_CLIP_LOAD_W2;
+                    end
+                    S_CLIP_LOAD_W2: begin
+                        cl_hdr_b <= vpool_rdata[128:0];
+                        pst_r    <= S_CLIP_EDGE;
                     end
                     S_CLIP_EDGE: begin
                         if (sh_in_a && sh_in_b) begin
-                            if (sh_out_cnt < 4'd8) sh_out_cnt <= sh_out_cnt + 4'd1;
+                            if (sh_out_cnt < 4'd8) begin
+                                sh_poly[~sh_bank][sh_out_cnt[2:0]] <= sh_slot_b;
+                                sh_out_cnt                         <= sh_out_cnt + 4'd1;
+                            end
                             pst_r <= S_CLIP_NEXT;
                         end else if (sh_in_a && !sh_in_b) begin
-                            if (!xf_busy) begin
-                                clip_req_valid <= 1'b1;
-                                clip_plane     <= sh_plane;
-                                clip_v_in      <= cl_a;
-                                clip_v_out     <= cl_b;
-                                sh_emit_b      <= 1'b0;
-                                pst_r          <= S_CLIP_WAIT;
-                            end
+                            cl_in_slot  <= sh_slot_a;
+                            cl_out_slot <= sh_slot_b;
+                            cl_in_hdr   <= cl_hdr_a;
+                            cl_out_hdr  <= cl_hdr_b;
+                            sh_emit_b   <= 1'b0;
+                            cl_step     <= 3'd0;
+                            pst_r       <= S_CLIP_FETCH_AB;
                         end else if (!sh_in_a && sh_in_b) begin
-                            if (!xf_busy) begin
-                                clip_req_valid <= 1'b1;
-                                clip_plane     <= sh_plane;
-                                clip_v_in      <= cl_b;
-                                clip_v_out     <= cl_a;
-                                sh_emit_b      <= 1'b1;
-                                pst_r          <= S_CLIP_WAIT;
-                            end
+                            cl_in_slot  <= sh_slot_b;
+                            cl_out_slot <= sh_slot_a;
+                            cl_in_hdr   <= cl_hdr_b;
+                            cl_out_hdr  <= cl_hdr_a;
+                            sh_emit_b   <= 1'b1;
+                            cl_step     <= 3'd0;
+                            pst_r       <= S_CLIP_FETCH_AB;
                         end else begin
                             pst_r <= S_CLIP_NEXT;
                         end
                     end
+                    S_CLIP_FETCH_AB: begin
+                        case (cl_step)
+                            3'd0: cl_step <= 3'd1;
+                            3'd1: cl_step <= 3'd2;
+                            3'd2: begin
+                                vpool_b0_hold <= vpool_rdata;
+                                cl_step       <= 3'd3;
+                            end
+                            3'd3: begin
+                                clip_v_in <= unpack_vpool_vtx(vpool_b0_hold, vpool_rdata, cl_in_hdr);
+                                cl_step   <= 3'd4;
+                            end
+                            3'd4: begin
+                                vpool_b0_hold <= vpool_rdata;
+                                cl_step       <= 3'd5;
+                            end
+                            default: begin
+                                clip_v_out <= unpack_vpool_vtx(vpool_b0_hold, vpool_rdata, cl_out_hdr);
+                                pst_r      <= S_CLIP_REQ;
+                            end
+                        endcase
+                    end
+                    S_CLIP_REQ: begin
+                        if (!xf_busy) begin
+                            clip_req_valid <= 1'b1;
+                            clip_plane     <= sh_plane;
+                            pst_r          <= S_CLIP_WAIT;
+                        end
+                    end
                     S_CLIP_WAIT: begin
                         if (clip_resp_valid) begin
-                            if (sh_out_cnt < 4'd8) sh_out_cnt <= sh_out_cnt + 4'd1;
+                            vpool_wbeat <= 2'd0;
+                            pst_r       <= S_CLIP_WR_RES;
+                        end
+                    end
+                    S_CLIP_WR_RES: begin
+                        if (vpool_wbeat != 2'd2) begin
+                            vpool_wbeat <= vpool_wbeat + 2'd1;
+                        end else begin
+                            vpool_wbeat <= 2'd0;
+                            if (sh_out_cnt < 4'd8) begin
+                                sh_poly[~sh_bank][sh_out_cnt[2:0]] <= sh_alloc;
+                                sh_out_cnt                         <= sh_out_cnt + 4'd1;
+                            end
+                            if (sh_alloc < 5'd31)
+                                sh_alloc <= sh_alloc + 5'd1;
                             pst_r <= sh_emit_b ? S_CLIP_EMIT_B : S_CLIP_NEXT;
                         end
                     end
                     S_CLIP_EMIT_B: begin
-                        if (sh_out_cnt < 4'd8) sh_out_cnt <= sh_out_cnt + 4'd1;
+                        if (sh_out_cnt < 4'd8) begin
+                            sh_poly[~sh_bank][sh_out_cnt[2:0]] <= sh_slot_b;
+                            sh_out_cnt                         <= sh_out_cnt + 4'd1;
+                        end
                         pst_r <= S_CLIP_NEXT;
                     end
                     S_CLIP_NEXT: begin
                         if (sh_idx + 4'd1 < sh_in_cnt) begin
-                            sh_idx <= sh_idx + 4'd1;
-                            cl_a   <= cl_b;
-                            pst_r  <= S_CLIP_LOAD_B;
+                            sh_idx         <= sh_idx + 4'd1;
+                            sh_slot_a      <= sh_slot_b;
+                            cl_hdr_a       <= cl_hdr_b;
+                            cl_need_load_a <= 1'b0;
+                            pst_r          <= S_CLIP_LOAD_B;
                         end else if (sh_out_cnt < 4'd3) begin
                             pst_r <= S_TRI_EMIT;
                         end else if (sh_plane == 3'd4) begin
                             sh_bank   <= ~sh_bank;
                             sh_in_cnt <= sh_out_cnt;
                             sh_idx    <= 4'd2;
-                            pst_r     <= S_CLIP_FAN0;
+                            pst_r     <= S_CLIP_FAN_EMIT;
                         end else begin
-                            sh_bank    <= ~sh_bank;
-                            sh_in_cnt  <= sh_out_cnt;
-                            sh_out_cnt <= 4'd0;
-                            sh_idx     <= 4'd0;
-                            sh_plane   <= sh_plane + 3'd1;
-                            pst_r      <= S_CLIP_LOAD_A;
+                            sh_bank        <= ~sh_bank;
+                            sh_in_cnt      <= sh_out_cnt;
+                            sh_out_cnt     <= 4'd0;
+                            sh_idx         <= 4'd0;
+                            sh_plane       <= sh_plane + 3'd1;
+                            cl_need_load_a <= 1'b1;
+                            pst_r          <= S_CLIP_LOAD_A;
                         end
                     end
-                    S_CLIP_FAN0: begin
-                        cl_a  <= sh_rdata;
-                        pst_r <= S_CLIP_FAN1;
-                    end
-                    S_CLIP_FAN1: begin
-                        cl_b   <= sh_rdata;
-                        sh_idx <= 4'd2;
-                        pst_r  <= S_CLIP_FAN_EMIT;
-                    end
                     S_CLIP_FAN_EMIT: begin
-                        cl_c              <= sh_rdata;
+                        tri_sa            <= sh_poly[sh_bank][0];
+                        tri_sb            <= sh_poly[sh_bank][sh_idx[2:0] - 3'd1];
+                        tri_sc            <= sh_poly[sh_bank][sh_idx[2:0]];
                         tri_push_beat     <= 3'd0;
                         tri_push_from_fan <= 1'b1;
                         pst_r             <= S_TRI_PUSH;
@@ -2405,12 +2561,12 @@ module flipper_gx_cp
                     S_TRI_EMIT: begin
                         if (q2_pend) begin
                             q2_pend <= 1'b0;
-                            if (vtx_fast_in(q2_a) && vtx_fast_in(q2_b) && vtx_fast_in(q2_c)) begin
-                                cl_a <= q2_a; cl_b <= q2_b; cl_c <= q2_c;
+                            if (vpool_fast_in[q2_sa] && vpool_fast_in[q2_sb] && vpool_fast_in[q2_sc]) begin
+                                tri_sa <= q2_sa; tri_sb <= q2_sb; tri_sc <= q2_sc;
                                 tri_push_beat <= 3'd0; tri_push_from_fan <= 1'b0;
                                 pst_r <= S_TRI_PUSH;
-                            end else if (q2_a.clip_in || q2_b.clip_in || q2_c.clip_in) begin
-                                cl_a <= q2_a; cl_b <= q2_b; cl_c <= q2_c;
+                            end else if (vpool_clip_in[q2_sa] || vpool_clip_in[q2_sb] || vpool_clip_in[q2_sc]) begin
+                                tri_sa <= q2_sa; tri_sb <= q2_sb; tri_sc <= q2_sc;
                                 pst_r <= S_CLIP_EVAL;
                             end
                         end else if (prim_fetch_rem != 16'd0) begin

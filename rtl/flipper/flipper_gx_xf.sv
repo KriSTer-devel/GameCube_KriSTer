@@ -256,23 +256,20 @@ module gx_xf_rcp_rsq (
     logic [16:0] r_y0;
     logic [23:0] r_t;
 
-    // Reset-free DSP48E2 multiply registers (2 single-DSP48E2 25x18 ops!)
-    (* use_dsp = "yes" *) logic [40:0] p_reg;
-    (* use_dsp = "yes" *) logic [33:0] ysq_reg;
-    (* use_dsp = "yes" *) logic [40:0] y1_reg;
+    // XF-3: Single shared reset-free DSP48E2 multiply register (24b x 17b -> 41b; saves 2 DSP48E2s!)
+    (* use_dsp = "yes" *) logic [40:0] dsp_prod;
 
     wire [16:0] y0_sel = r_is_rsq ? rsq_y0_q : rcp_y0_q;
-    wire [16:0] ysq17  = 17'((ysq_reg + 34'h0_0001_0000) >> 17);
+    wire [16:0] ysq17  = 17'((dsp_prod[33:0] + 34'h0_0001_0000) >> 17);
 
     always_ff @(posedge clk) begin
         if (rst == R_MUL1) begin
-            if (r_is_rsq) ysq_reg <= y0_sel * y0_sel;
-            else          p_reg   <= r_mant * y0_sel;
+            if (r_is_rsq) dsp_prod <= {7'd0, y0_sel} * y0_sel;
+            else          dsp_prod <= r_mant * y0_sel;
         end else if (rst == R_RSQ_M) begin
-            p_reg <= r_mant * ysq17;
-        end
-        if (rst == R_MUL2) begin
-            y1_reg <= r_t * r_y0;
+            dsp_prod <= r_mant * ysq17;
+        end else if (rst == R_MUL2) begin
+            dsp_prod <= r_t * r_y0;
         end
     end
 
@@ -334,12 +331,12 @@ module gx_xf_rcp_rsq (
                 R_SUB: begin
                     if (r_is_rsq) begin
                         logic [23:0] p_half;
-                        p_half = r_odd ? 24'((p_reg + 41'h000_0001_0000) >> 17)
-                                       : 24'((p_reg + 41'h000_0002_0000) >> 18);
+                        p_half = r_odd ? 24'((dsp_prod + 41'h000_0001_0000) >> 17)
+                                       : 24'((dsp_prod + 41'h000_0002_0000) >> 18);
                         r_t <= 24'hC0_0000 - p_half;
                     end else begin
                         logic [23:0] p_q23;
-                        p_q23 = 24'((p_reg + 41'h000_0001_0000) >> 17);
+                        p_q23 = 24'((dsp_prod + 41'h000_0001_0000) >> 17);
                         r_t <= 24'h00_0000 - p_q23; // (2^24 - p_q23) mod 2^24 == exact 24-bit unsigned!
                     end
                     rst <= R_MUL2;
@@ -352,12 +349,12 @@ module gx_xf_rcp_rsq (
                 R_PACK: begin
                     logic [9:0]  ne;
                     logic [22:0] nm;
-                    if (y1_reg[40]) begin
-                        nm = 23'((y1_reg + 41'h000_0001_0000) >> 17);
+                    if (dsp_prod[40]) begin
+                        nm = 23'((dsp_prod + 41'h000_0001_0000) >> 17);
                         ne = r_is_rsq ? {1'b0, r_base_e} : (10'd254 - {2'b00, r_exp});
                     end else begin
                         logic [41:0] y1_r;
-                        y1_r = {1'b0, y1_reg} + 42'h000_0000_8000;
+                        y1_r = {1'b0, dsp_prod} + 42'h000_0000_8000;
                         if (y1_r[40]) begin
                             nm = 23'd0;
                             ne = r_is_rsq ? {1'b0, r_base_e} : (10'd254 - {2'b00, r_exp});
@@ -469,10 +466,17 @@ module flipper_gx_xf
     logic [7:0]  su_scale_valid;
     logic [15:0] su_ssize_m1 [0:7];
     logic [15:0] su_tsize_m1 [0:7];
-    logic [9:0]  bp_sc_off_x, bp_sc_off_y;
+    logic [31:0] neg_sc_off_x, neg_sc_off_y; // XF-1: Precomputed on BP 0x59 / 0xFF59 write!
     logic [7:0]  xf_map_dim_valid;
     logic [10:0] xf_map_w [0:7];
     logic [10:0] xf_map_h [0:7];
+
+    // Forward declarations for shared u16_to_fp32 (2 copies instead of 4!)
+    logic [31:0] u2f_out0, u2f_out1;
+    wire         sc_wr_xf = xf_we && !xf_ram_we && (xf_addr == 16'hFF59);
+    wire         sc_wr_bp = bp_we && (bp_reg == 8'h59);
+    wire [9:0]   sc_wr_x  = sc_wr_xf ? xf_wdata[9:0]   : bp_val[9:0];
+    wire [9:0]   sc_wr_y  = sc_wr_xf ? xf_wdata[19:10] : bp_val[19:10];
 
     integer i;
     always_ff @(posedge clk or negedge rst_n) begin
@@ -511,8 +515,8 @@ module flipper_gx_xf
             end
             su_scale_valid   <= 8'd0;
             xf_map_dim_valid <= 8'd0;
-            bp_sc_off_x      <= 10'd171;
-            bp_sc_off_y      <= 10'd171;
+            neg_sc_off_x     <= 32'hC3AB_0000; // -342.0f (default bp_sc_off = 171 * 2)
+            neg_sc_off_y     <= 32'hC3AB_0000;
             xf_vp_loaded     <= 1'b0;
         end else begin
             if (xf_we && !xf_ram_we) begin
@@ -524,9 +528,9 @@ module flipper_gx_xf
                         su_tsize_m1[xf_addr[3:1]] <= xf_wdata[15:0];
                     su_scale_valid[xf_addr[3:1]] <= 1'b1;
                 end else if (xf_addr == 16'hFF59) begin
-                    // CP->XF frontend sideband for BP 0x59 (SCISSOR_OFFSET)
-                    bp_sc_off_x <= xf_wdata[9:0];
-                    bp_sc_off_y <= xf_wdata[19:10];
+                    // CP->XF frontend sideband for BP 0x59 (SCISSOR_OFFSET, precomputed FP32!)
+                    neg_sc_off_x <= (xf_wdata[9:0]   == 10'd0) ? 32'd0 : {1'b1, u2f_out0[30:0]};
+                    neg_sc_off_y <= (xf_wdata[19:10] == 10'd0) ? 32'd0 : {1'b1, u2f_out1[30:0]};
                 end else if (xf_addr[15:3] == 13'h1FF0) begin
                     // CP->XF frontend sideband for BP 0x88..0x8B / 0xA8..0xAB (TexMap dims fallback)
                     xf_map_w[xf_addr[2:0]]        <= {1'b0, xf_wdata[9:0]}   + 11'd1;
@@ -579,8 +583,8 @@ module flipper_gx_xf
                     su_tsize_m1[bp_reg[3:1]] <= bp_val[15:0];
                 su_scale_valid[bp_reg[3:1]] <= 1'b1;
             end else if (bp_we && bp_reg == 8'h59) begin
-                bp_sc_off_x <= bp_val[9:0];
-                bp_sc_off_y <= bp_val[19:10];
+                neg_sc_off_x <= (bp_val[9:0]   == 10'd0) ? 32'd0 : {1'b1, u2f_out0[30:0]};
+                neg_sc_off_y <= (bp_val[19:10] == 10'd0) ? 32'd0 : {1'b1, u2f_out1[30:0]};
             end
         end
     end
@@ -772,23 +776,19 @@ module flipper_gx_xf
         end
     endfunction
 
-    function automatic logic [7:0] lerp8_q8(input logic [7:0] a, input logic [7:0] b, input logic [8:0] t);
-        logic [16:0] inv_t, p;
+    function automatic logic [7:0] lerp8_finish(input logic [7:0] a, input logic signed [18:0] diff_prod);
+        logic signed [18:0] p;
         begin
-            inv_t    = 17'd256 - {8'd0, t};
-            p        = ({9'd0, a} * inv_t) + ({9'd0, b} * {8'd0, t}) + 17'd128;
-            lerp8_q8 = p[15:8];
+            p = $signed({3'b000, a, 8'h80}) + diff_prod;
+            lerp8_finish = p[15:8];
         end
     endfunction
 
-    function automatic logic signed [23:0] lerps24_q8(input logic signed [23:0] a, input logic signed [23:0] b, input logic [8:0] t);
-        logic signed [24:0] d;
-        logic signed [34:0] prod, p;
+    function automatic logic signed [23:0] lerps24_finish(input logic signed [23:0] a, input logic signed [34:0] diff_prod);
+        logic signed [34:0] p;
         begin
-            d          = $signed({b[23], b}) - $signed({a[23], a});
-            prod       = d * $signed({1'b0, t});
-            p          = ($signed({{3{a[23]}}, a, 8'd0})) + prod + 35'sd128;
-            lerps24_q8 = p[31:8];
+            p = $signed({{3{a[23]}}, a, 8'h80}) + diff_prod;
+            lerps24_finish = p[31:8];
         end
     endfunction
 
@@ -819,23 +819,24 @@ module flipper_gx_xf
         X_TC_DIV_RCP, X_TC_DIV_MUL, X_TC_STORE,
         // Normal 3x3 (3 consecutive dot4 issues!)
         X_NRM0, X_NRM1, X_NRM2, X_NRM_WAIT,
-        // 4-Channel Priority-Encoded Lighting
+        // 4-Channel Priority-Encoded Lighting (split X_LGT_F2I -> X_LGT_ACCUM -> X_LGT_ACCUM2 for 135 MHz!)
         X_LGT_CHAN_INIT, X_LGT_NEXT, X_LGT_VEC, X_LGT_COL,
         X_LGT_SUB1, X_LGT_SUB_WAIT, X_LGT_DIST2, X_LGT_DIST2_WAIT,
         X_LGT_RSQ_WAIT, X_LGT_ATT_D, X_LGT_ATT_WAIT,
-        X_LGT_DOT_WAIT, X_LGT_DOT_M1, X_LGT_DOT_M2, X_LGT_ACCUM,
-        // Emit & SRTG
-        X_EMIT, X_EMIT_SRTG,
-        // 5-Plane Homogeneous Edge Clipping
+        X_LGT_DOT_WAIT, X_LGT_DOT_M1, X_LGT_DOT_M2,
+        X_LGT_F2I, X_LGT_ACCUM, X_LGT_ACCUM2,
+        // Emit & SRTG (shares 2x fp32_to_fixed & 4-lane DSP48E2!)
+        X_EMIT, X_EMIT2, X_EMIT3, X_EMIT_SRTG, X_EMIT_SRTG2,
+        // 5-Plane Homogeneous Edge Clipping (pipelined lerps24_q8 & shared vout_reg!)
         X_CL_DADB, X_CL_DEN, X_CL_RCP, X_CL_T,
         X_CL_DIFF1, X_CL_DIFF_WAIT, X_CL_MUL_WAIT,
         X_CL_ADD1, X_CL_ADD_WAIT, X_CL_RCP_W, X_CL_NDC_WAIT,
-        X_CL_EMIT, X_CL_EMIT_TC
+        X_CL_EMIT, X_CL_EMIT2, X_CL_EMIT3, X_CL_EMIT_TC
     } xf_st_t;
 
-    xf_st_t      xst;
+    (* MAX_FANOUT = 128 *) xf_st_t xst;
     gx_vtx_in_t  vin;
-    gx_vtx_out_t vout_reg;
+    gx_vtx_out_t vout_reg; // XF-4: Shared between vtx_out and clip_v_res (disjoint in time -> saves 665 FFs!)
     logic        vout_valid_reg;
 
     // 5-plane edge clip working regs
@@ -865,14 +866,11 @@ module flipper_gx_xf
     logic [1:0]  l_chan;
     logic [2:0]  l_idx;
     logic [7:0]  l_mask;
+    logic [8:0]  dot_clamped_r;
     logic [10:0] lit0_r, lit0_g, lit0_b, lit0_a, lit1_r, lit1_g, lit1_b, lit1_a;
     logic [7:0]  mat0_r, mat0_g, mat0_b, mat0_a;
     logic [7:0]  mat1_r, mat1_g, mat1_b, mat1_a;
 
-    wire [31:0] sc_off_x_fp  = u16_to_fp32({5'd0, bp_sc_off_x, 1'b0});
-    wire [31:0] sc_off_y_fp  = u16_to_fp32({5'd0, bp_sc_off_y, 1'b0});
-    wire [31:0] neg_sc_off_x = (bp_sc_off_x == 10'd0) ? 32'd0 : {1'b1, sc_off_x_fp[30:0]};
-    wire [31:0] neg_sc_off_y = (bp_sc_off_y == 10'd0) ? 32'd0 : {1'b1, sc_off_y_fp[30:0]};
     wire [31:0] cur_col_ctrl = (l_chan == 2'd0) ? xf_col0_ctrl :
                                (l_chan == 2'd1) ? xf_col1_ctrl :
                                (l_chan == 2'd2) ? xf_alp0_ctrl : xf_alp1_ctrl;
@@ -893,9 +891,117 @@ module flipper_gx_xf
     assign vtx_in_ready     = (xst == X_IDLE) && !vout_valid_reg;
     assign vtx_out_valid    = vout_valid_reg;
     assign vtx_out          = vout_reg;
+    assign clip_v_res       = vout_reg;
     assign xf_busy          = (xst != X_IDLE) || vout_valid_reg;
     assign dbg_xf_st        = {2'd0, xst};
     assign xf_vp_loaded_out = xf_vp_loaded;
+
+    // XF-1: Shared 2-Lane u16_to_fp32 (shared across BP 0x59/0xFF59 precompute & X_TC_START)
+    wire [15:0] u_sc_i_c = su_scale_valid[tc_idx]   ? (su_ssize_m1[tc_idx] + 16'd1) :
+                           xf_map_dim_valid[tc_idx] ? {5'd0, xf_map_w[tc_idx]} :
+                                                      {5'd0, map_width[tc_idx]};
+    wire [15:0] v_sc_i_c = su_scale_valid[tc_idx]   ? (su_tsize_m1[tc_idx] + 16'd1) :
+                           xf_map_dim_valid[tc_idx] ? {5'd0, xf_map_h[tc_idx]} :
+                                                      {5'd0, map_height[tc_idx]};
+    wire [15:0] u2f_in0  = (sc_wr_xf || sc_wr_bp) ? {5'd0, sc_wr_x, 1'b0} : u_sc_i_c;
+    wire [15:0] u2f_in1  = (sc_wr_xf || sc_wr_bp) ? {5'd0, sc_wr_y, 1'b0} : v_sc_i_c;
+    assign u2f_out0 = u16_to_fp32(u2f_in0);
+    assign u2f_out1 = u16_to_fp32(u2f_in1);
+
+    // XF-1: Shared 2-Lane fp32_to_fixed (collapses 10 copies -> 2 copies!)
+    logic [31:0] f2i_in0, f2i_in1;
+    logic [3:0]  f2i_frac0, f2i_frac1;
+    always_comb begin
+        f2i_in0   = sx_f; f2i_frac0 = 4'd0;
+        f2i_in1   = sy_f; f2i_frac1 = 4'd0;
+        case (xst)
+            X_TC_STORE:          begin f2i_in0 = m_res0;    f2i_frac0 = 4'd4; f2i_in1 = m_res1; f2i_frac1 = 4'd4; end
+            X_LGT_F2I:           begin f2i_in0 = l_dot_tmp; f2i_frac0 = 4'd8; end
+            X_CL_T:              begin f2i_in0 = m_res0;    f2i_frac0 = 4'd8; end
+            X_EMIT2, X_CL_EMIT2: begin f2i_in0 = sz_f;      f2i_frac0 = 4'd0; end
+            default:             begin f2i_in0 = sx_f;      f2i_frac0 = 4'd0; f2i_in1 = sy_f;   f2i_frac1 = 4'd0; end
+        endcase
+    end
+    wire signed [25:0] f2i_out0 = fp32_to_fixed(f2i_in0, f2i_frac0);
+    wire signed [25:0] f2i_out1 = fp32_to_fixed(f2i_in1, f2i_frac1);
+
+    // XF-2: Shared 4-Lane Reset-Free Pipelined DSP48E2 Unit (32 muls -> 4 DSP48E2s, PREG=1, 0 DPIR-2!)
+    // Serves X_LGT_ACCUM, X_EMIT/2, X_EMIT_SRTG, X_CL_EMIT/2/3, and X_CL_EMIT_TC!
+    logic signed [24:0] dsp_a0, dsp_a1, dsp_a2, dsp_a3;
+    logic signed [17:0] dsp_b0, dsp_b1, dsp_b2, dsp_b3;
+    (* use_dsp = "yes" *) logic signed [42:0] dsp_p0, dsp_p1, dsp_p2, dsp_p3;
+
+    always_comb begin
+        logic [8:0] fl_r, fl_g, fl_b, fl_a;
+        logic [2:0] cl_tc_n;
+        logic [7:0] srtg_r, srtg_g;
+        fl_r = 9'd0; fl_g = 9'd0; fl_b = 9'd0; fl_a = 9'd0;
+        cl_tc_n = 3'd0;
+        srtg_r = 8'd0; srtg_g = 8'd0;
+        dsp_a0 = 25'sd0; dsp_a1 = 25'sd0; dsp_a2 = 25'sd0; dsp_a3 = 25'sd0;
+        dsp_b0 = 18'sd0; dsp_b1 = 18'sd0; dsp_b2 = 18'sd0; dsp_b3 = 18'sd0;
+        case (xst)
+            X_LGT_ACCUM: begin
+                dsp_a0 = $signed({17'd0, l_col_r[31:24]}); dsp_b0 = $signed({9'd0, dot_clamped_r});
+                dsp_a1 = $signed({17'd0, l_col_r[23:16]}); dsp_b1 = $signed({9'd0, dot_clamped_r});
+                dsp_a2 = $signed({17'd0, l_col_r[15:8]});  dsp_b2 = $signed({9'd0, dot_clamped_r});
+                dsp_a3 = $signed({17'd0, l_col_r[7:0]});   dsp_b3 = $signed({9'd0, dot_clamped_r});
+            end
+            X_EMIT: begin
+                fl_r = (lit0_r > 11'd255) ? 9'd256 : ({1'b0, lit0_r[7:0]} + 9'd1);
+                fl_g = (lit0_g > 11'd255) ? 9'd256 : ({1'b0, lit0_g[7:0]} + 9'd1);
+                fl_b = (lit0_b > 11'd255) ? 9'd256 : ({1'b0, lit0_b[7:0]} + 9'd1);
+                fl_a = (lit0_a > 11'd255) ? 9'd256 : ({1'b0, lit0_a[7:0]} + 9'd1);
+                dsp_a0 = $signed({17'd0, mat0_r}); dsp_b0 = $signed({9'd0, fl_r});
+                dsp_a1 = $signed({17'd0, mat0_g}); dsp_b1 = $signed({9'd0, fl_g});
+                dsp_a2 = $signed({17'd0, mat0_b}); dsp_b2 = $signed({9'd0, fl_b});
+                dsp_a3 = $signed({17'd0, mat0_a}); dsp_b3 = $signed({9'd0, fl_a});
+            end
+            X_EMIT2: begin
+                fl_r = (lit1_r > 11'd255) ? 9'd256 : ({1'b0, lit1_r[7:0]} + 9'd1);
+                fl_g = (lit1_g > 11'd255) ? 9'd256 : ({1'b0, lit1_g[7:0]} + 9'd1);
+                fl_b = (lit1_b > 11'd255) ? 9'd256 : ({1'b0, lit1_b[7:0]} + 9'd1);
+                fl_a = (lit1_a > 11'd255) ? 9'd256 : ({1'b0, lit1_a[7:0]} + 9'd1);
+                dsp_a0 = $signed({17'd0, mat1_r}); dsp_b0 = $signed({9'd0, fl_r});
+                dsp_a1 = $signed({17'd0, mat1_g}); dsp_b1 = $signed({9'd0, fl_g});
+                dsp_a2 = $signed({17'd0, mat1_b}); dsp_b2 = $signed({9'd0, fl_b});
+                dsp_a3 = $signed({17'd0, mat1_a}); dsp_b3 = $signed({9'd0, fl_a});
+            end
+            X_EMIT_SRTG: begin
+                srtg_r = (xf_texmtx_info[tc_idx][6:4] == 3'd2) ? vout_reg.r : vout_reg.r1;
+                srtg_g = (xf_texmtx_info[tc_idx][6:4] == 3'd2) ? vout_reg.g : vout_reg.g1;
+                dsp_a0 = $signed({17'd0, srtg_r}); dsp_b0 = $signed({2'b00, u_sc_i_c});
+                dsp_a1 = $signed({17'd0, srtg_g}); dsp_b1 = $signed({2'b00, v_sc_i_c});
+            end
+            X_CL_EMIT: begin
+                dsp_a0 = $signed({17'd0, cl_b.r}) - $signed({17'd0, cl_a.r}); dsp_b0 = $signed({9'd0, cl_tq8});
+                dsp_a1 = $signed({17'd0, cl_b.g}) - $signed({17'd0, cl_a.g}); dsp_b1 = $signed({9'd0, cl_tq8});
+                dsp_a2 = $signed({17'd0, cl_b.b}) - $signed({17'd0, cl_a.b}); dsp_b2 = $signed({9'd0, cl_tq8});
+                dsp_a3 = $signed({17'd0, cl_b.a}) - $signed({17'd0, cl_a.a}); dsp_b3 = $signed({9'd0, cl_tq8});
+            end
+            X_CL_EMIT2: begin
+                dsp_a0 = $signed({17'd0, cl_b.r1}) - $signed({17'd0, cl_a.r1}); dsp_b0 = $signed({9'd0, cl_tq8});
+                dsp_a1 = $signed({17'd0, cl_b.g1}) - $signed({17'd0, cl_a.g1}); dsp_b1 = $signed({9'd0, cl_tq8});
+                dsp_a2 = $signed({17'd0, cl_b.b1}) - $signed({17'd0, cl_a.b1}); dsp_b2 = $signed({9'd0, cl_tq8});
+                dsp_a3 = $signed({17'd0, cl_b.a1}) - $signed({17'd0, cl_a.a1}); dsp_b3 = $signed({9'd0, cl_tq8});
+            end
+            X_CL_EMIT3, X_CL_EMIT_TC: begin
+                cl_tc_n = (xst == X_CL_EMIT3) ? 3'd0 : (tc_idx + 3'd1);
+                dsp_a0 = $signed({cl_b.u[cl_tc_n][23], cl_b.u[cl_tc_n]}) - $signed({cl_a.u[cl_tc_n][23], cl_a.u[cl_tc_n]});
+                dsp_a1 = $signed({cl_b.v[cl_tc_n][23], cl_b.v[cl_tc_n]}) - $signed({cl_a.v[cl_tc_n][23], cl_a.v[cl_tc_n]});
+                dsp_b0 = $signed({9'd0, cl_tq8});
+                dsp_b1 = $signed({9'd0, cl_tq8});
+            end
+            default: ;
+        endcase
+    end
+
+    always_ff @(posedge clk) begin
+        dsp_p0 <= dsp_a0 * dsp_b0;
+        dsp_p1 <= dsp_a1 * dsp_b1;
+        dsp_p2 <= dsp_a2 * dsp_b2;
+        dsp_p3 <= dsp_a3 * dsp_b3;
+    end
 
     // 4-Bank BRAM Lookahead Address Mux (1 cycle ahead of consumption!)
     always_comb begin
@@ -919,12 +1025,8 @@ module flipper_gx_xf
         endcase
     end
 
-    logic signed [25:0] fx_x, fx_y, fx_z, fx_u, fx_v, dot_q8;
-    logic [8:0]         dot_clamped;
-    logic [15:0]        u_sc_i, v_sc_i;
-    logic [3:0]         tc_src_sel;
-    logic [7:0]         l_cr, l_cg, l_cb, l_ca, fin_lr, fin_lg, fin_lb, fin_la;
-    integer             k_tc;
+    logic [3:0] tc_src_sel;
+    integer     k_tc;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -932,7 +1034,6 @@ module flipper_gx_xf
             vout_valid_reg  <= 1'b0;
             vout_reg        <= '0;
             clip_resp_valid <= 1'b0;
-            clip_v_res      <= '0;
             is_clip_mode    <= 1'b0;
             cl_plane        <= 3'd0;
             cl_a <= '0; cl_b <= '0; cl_da <= 32'd0; cl_db <= 32'd0; cl_t <= 32'd0; cl_tq8 <= 9'd0;
@@ -959,7 +1060,7 @@ module flipper_gx_xf
             l_dist2 <= 32'd0; l_rsq_y <= 32'h3F80_0000; l_atten <= 32'h3F80_0000;
             l_k0 <= 32'h3F80_0000; l_k1 <= 32'd0; l_k2 <= 32'd0; l_dot_tmp <= 32'd0;
             l_is_spec <= 1'b0; l_use_atten <= 1'b0; l_atten_pending <= 1'b0;
-            l_chan <= 2'd0; l_idx <= 3'd0; l_mask <= 8'd0;
+            l_chan <= 2'd0; l_idx <= 3'd0; l_mask <= 8'd0; dot_clamped_r <= 9'd0;
             lit0_r <= 11'd255; lit0_g <= 11'd255; lit0_b <= 11'd255; lit0_a <= 11'd255;
             lit1_r <= 11'd255; lit1_g <= 11'd255; lit1_b <= 11'd255; lit1_a <= 11'd255;
             mat0_r <= 8'hFF; mat0_g <= 8'hFF; mat0_b <= 8'hFF; mat0_a <= 8'hFF;
@@ -1203,14 +1304,8 @@ module flipper_gx_xf
                     tc_proj    <= xf_texmtx_info[tc_idx][1];
                     tc_dual    <= xf_dualtex_en && (xf_postmtx_info[tc_idx][5:0] != 6'd61);
                     tc_in_post <= 1'b0;
-                    u_sc_i      = su_scale_valid[tc_idx]   ? (su_ssize_m1[tc_idx] + 16'd1) :
-                                  xf_map_dim_valid[tc_idx] ? {5'd0, xf_map_w[tc_idx]} :
-                                                             {5'd0, map_width[tc_idx]};
-                    v_sc_i      = su_scale_valid[tc_idx]   ? (su_tsize_m1[tc_idx] + 16'd1) :
-                                  xf_map_dim_valid[tc_idx] ? {5'd0, xf_map_h[tc_idx]} :
-                                                             {5'd0, map_height[tc_idx]};
-                    u_scale_f  <= u16_to_fp32(u_sc_i);
-                    v_scale_f  <= u16_to_fp32(v_sc_i);
+                    u_scale_f  <= u2f_out0;
+                    v_scale_f  <= u2f_out1;
                     tc_src_sel  = xf_texmtx_info[tc_idx][10:7];
                     case (tc_src_sel)
                         4'd0: begin tc_src_u <= vin.pos_x; tc_src_v <= vin.pos_y; tc_src_z <= xf_texmtx_info[tc_idx][2] ? vin.pos_z : 32'h3F80_0000; end
@@ -1308,14 +1403,12 @@ module flipper_gx_xf
 
                 X_TC_STORE: begin
                     if (mul4_done) begin
-                        fx_u = fp32_to_fixed(m_res0, 4'd4);
-                        fx_v = fp32_to_fixed(m_res1, 4'd4);
-                        if (fx_u < -26'sd8388608)     vout_reg.u[tc_idx] <= 24'h80_0000;
-                        else if (fx_u > 26'sd8388607) vout_reg.u[tc_idx] <= 24'h7F_FFFF;
-                        else                          vout_reg.u[tc_idx] <= fx_u[23:0];
-                        if (fx_v < -26'sd8388608)     vout_reg.v[tc_idx] <= 24'h80_0000;
-                        else if (fx_v > 26'sd8388607) vout_reg.v[tc_idx] <= 24'h7F_FFFF;
-                        else                          vout_reg.v[tc_idx] <= fx_v[23:0];
+                        if (f2i_out0 < -26'sd8388608)     vout_reg.u[tc_idx] <= 24'h80_0000;
+                        else if (f2i_out0 > 26'sd8388607) vout_reg.u[tc_idx] <= 24'h7F_FFFF;
+                        else                              vout_reg.u[tc_idx] <= f2i_out0[23:0];
+                        if (f2i_out1 < -26'sd8388608)     vout_reg.v[tc_idx] <= 24'h80_0000;
+                        else if (f2i_out1 > 26'sd8388607) vout_reg.v[tc_idx] <= 24'h7F_FFFF;
+                        else                              vout_reg.v[tc_idx] <= f2i_out1[23:0];
                         if ({1'b0, tc_idx} + 4'd1 < active_texgens) begin
                             tc_idx <= tc_idx + 3'd1;
                             xst    <= X_TC_START;
@@ -1532,7 +1625,7 @@ module flipper_gx_xf
                             xst <= X_LGT_DOT_M2;
                         end else begin
                             l_dot_tmp <= m_res0;
-                            xst       <= X_LGT_ACCUM;
+                            xst       <= X_LGT_F2I;
                         end
                     end
                 end
@@ -1540,60 +1633,51 @@ module flipper_gx_xf
                 X_LGT_DOT_M2: begin
                     if (mul4_done) begin
                         l_dot_tmp <= m_res0;
-                        xst       <= X_LGT_ACCUM;
+                        xst       <= X_LGT_F2I;
                     end
                 end
 
+                // Split 25-level X_LGT_ACCUM into X_LGT_F2I -> X_LGT_ACCUM (DSP PREG) -> X_LGT_ACCUM2!
+                X_LGT_F2I: begin
+                    if (cur_col_ctrl[8:7] == 2'd0)       dot_clamped_r <= 9'd256;
+                    else if (f2i_out0 <= 26'sd0)         dot_clamped_r <= 9'd0;
+                    else if (f2i_out0 >= 26'sd256)       dot_clamped_r <= 9'd256;
+                    else                                 dot_clamped_r <= f2i_out0[8:0];
+                    xst <= X_LGT_ACCUM;
+                end
+
                 X_LGT_ACCUM: begin
-                    dot_q8 = fp32_to_fixed(l_dot_tmp, 4'd8);
-                    if (cur_col_ctrl[8:7] == 2'd0)       dot_clamped = 9'd256;
-                    else if (dot_q8 <= 26'sd0)           dot_clamped = 9'd0;
-                    else if (dot_q8 >= 26'sd256)         dot_clamped = 9'd256;
-                    else                                 dot_clamped = dot_q8[8:0];
-                    l_cr = l_col_r[31:24];
-                    l_cg = l_col_r[23:16];
-                    l_cb = l_col_r[15:8];
-                    l_ca = l_col_r[7:0];
+                    // Shared 4-lane DSP48E2 multiplies l_col_r[r,g,b,a] * dot_clamped_r on this edge!
+                    xst <= X_LGT_ACCUM2;
+                end
+
+                X_LGT_ACCUM2: begin
                     case (l_chan)
                         2'd0: begin
-                            lit0_r <= lit0_r + {3'd0, 8'((17'(l_cr) * 17'(dot_clamped)) >> 8)};
-                            lit0_g <= lit0_g + {3'd0, 8'((17'(l_cg) * 17'(dot_clamped)) >> 8)};
-                            lit0_b <= lit0_b + {3'd0, 8'((17'(l_cb) * 17'(dot_clamped)) >> 8)};
+                            lit0_r <= lit0_r + {3'd0, dsp_p0[15:8]};
+                            lit0_g <= lit0_g + {3'd0, dsp_p1[15:8]};
+                            lit0_b <= lit0_b + {3'd0, dsp_p2[15:8]};
                         end
                         2'd1: begin
-                            lit1_r <= lit1_r + {3'd0, 8'((17'(l_cr) * 17'(dot_clamped)) >> 8)};
-                            lit1_g <= lit1_g + {3'd0, 8'((17'(l_cg) * 17'(dot_clamped)) >> 8)};
-                            lit1_b <= lit1_b + {3'd0, 8'((17'(l_cb) * 17'(dot_clamped)) >> 8)};
+                            lit1_r <= lit1_r + {3'd0, dsp_p0[15:8]};
+                            lit1_g <= lit1_g + {3'd0, dsp_p1[15:8]};
+                            lit1_b <= lit1_b + {3'd0, dsp_p2[15:8]};
                         end
-                        2'd2: begin
-                            lit0_a <= lit0_a + {3'd0, 8'((17'(l_ca) * 17'(dot_clamped)) >> 8)};
-                        end
-                        default: begin
-                            lit1_a <= lit1_a + {3'd0, 8'((17'(l_ca) * 17'(dot_clamped)) >> 8)};
-                        end
+                        2'd2: lit0_a <= lit0_a + {3'd0, dsp_p3[15:8]};
+                        default: lit1_a <= lit1_a + {3'd0, dsp_p3[15:8]};
                     endcase
                     xst <= X_LGT_NEXT;
                 end
 
-                // ---- Emit Transformed Vertex ----
+                // ---- Emit Transformed Vertex (shares 2x fp32_to_fixed & 4-lane DSP48E2!) ----
                 X_EMIT: begin
-                    logic [7:0] out_r0, out_g0, out_b0, out_a0;
-                    logic [7:0] out_r1, out_g1, out_b1, out_a1;
-                    fx_x = fp32_to_fixed(sx_f, 4'd0);
-                    fx_y = fp32_to_fixed(sy_f, 4'd0);
-                    fx_z = fp32_to_fixed(sz_f, 4'd0);
+                    if (f2i_out0 < -26'sd8192)     vout_reg.x <= -16'sd8192;
+                    else if (f2i_out0 > 26'sd8191) vout_reg.x <=  16'sd8191;
+                    else                           vout_reg.x <= f2i_out0[15:0];
 
-                    if (fx_x < -26'sd8192)     vout_reg.x <= -16'sd8192;
-                    else if (fx_x > 26'sd8191) vout_reg.x <=  16'sd8191;
-                    else                       vout_reg.x <= fx_x[15:0];
-
-                    if (fx_y < -26'sd8192)     vout_reg.y <= -16'sd8192;
-                    else if (fx_y > 26'sd8191) vout_reg.y <=  16'sd8191;
-                    else                       vout_reg.y <= fx_y[15:0];
-
-                    if (fx_z < 26'sd0)              vout_reg.z <= 24'h00_0000;
-                    else if (fx_z > 26'sd16777215)  vout_reg.z <= 24'hFF_FFFF;
-                    else                            vout_reg.z <= fx_z[23:0];
+                    if (f2i_out1 < -26'sd8192)     vout_reg.y <= -16'sd8192;
+                    else if (f2i_out1 > 26'sd8191) vout_reg.y <=  16'sd8191;
+                    else                           vout_reg.y <= f2i_out1[15:0];
 
                     vout_reg.cx      <= cx;
                     vout_reg.cy      <= cy;
@@ -1601,27 +1685,24 @@ module flipper_gx_xf
                     vout_reg.cw      <= cw;
                     vout_reg.inv_w   <= inv_w;
                     vout_reg.clip_in <= clip_in_reg;
+                    // Shared 4-lane DSP48E2 multiplies mat0 * (lit0 + 1) on this edge!
+                    xst <= X_EMIT2;
+                end
 
-                    fin_lr   = (lit0_r > 11'd255) ? 8'd255 : lit0_r[7:0];
-                    fin_lg   = (lit0_g > 11'd255) ? 8'd255 : lit0_g[7:0];
-                    fin_lb   = (lit0_b > 11'd255) ? 8'd255 : lit0_b[7:0];
-                    fin_la   = (lit0_a > 11'd255) ? 8'd255 : lit0_a[7:0];
-                    out_r0   = 8'((16'(mat0_r) * (16'(fin_lr) + 16'd1)) >> 8);
-                    out_g0   = 8'((16'(mat0_g) * (16'(fin_lg) + 16'd1)) >> 8);
-                    out_b0   = 8'((16'(mat0_b) * (16'(fin_lb) + 16'd1)) >> 8);
-                    out_a0   = 8'((16'(mat0_a) * (16'(fin_la) + 16'd1)) >> 8);
-                    vout_reg.r <= out_r0; vout_reg.g <= out_g0; vout_reg.b <= out_b0; vout_reg.a <= out_a0;
+                X_EMIT2: begin
+                    if (f2i_out0 < 26'sd0)             vout_reg.z <= 24'h00_0000;
+                    else if (f2i_out0 > 26'sd16777215) vout_reg.z <= 24'hFF_FFFF;
+                    else                               vout_reg.z <= f2i_out0[23:0];
 
-                    fin_lr   = (lit1_r > 11'd255) ? 8'd255 : lit1_r[7:0];
-                    fin_lg   = (lit1_g > 11'd255) ? 8'd255 : lit1_g[7:0];
-                    fin_lb   = (lit1_b > 11'd255) ? 8'd255 : lit1_b[7:0];
-                    fin_la   = (lit1_a > 11'd255) ? 8'd255 : lit1_a[7:0];
-                    out_r1   = 8'((16'(mat1_r) * (16'(fin_lr) + 16'd1)) >> 8);
-                    out_g1   = 8'((16'(mat1_g) * (16'(fin_lg) + 16'd1)) >> 8);
-                    out_b1   = 8'((16'(mat1_b) * (16'(fin_lb) + 16'd1)) >> 8);
-                    out_a1   = 8'((16'(mat1_a) * (16'(fin_la) + 16'd1)) >> 8);
-                    vout_reg.r1 <= out_r1; vout_reg.g1 <= out_g1; vout_reg.b1 <= out_b1; vout_reg.a1 <= out_a1;
+                    vout_reg.r <= dsp_p0[15:8]; vout_reg.g <= dsp_p1[15:8];
+                    vout_reg.b <= dsp_p2[15:8]; vout_reg.a <= dsp_p3[15:8];
+                    // Shared 4-lane DSP48E2 multiplies mat1 * (lit1 + 1) on this edge!
+                    xst <= X_EMIT3;
+                end
 
+                X_EMIT3: begin
+                    vout_reg.r1 <= dsp_p0[15:8]; vout_reg.g1 <= dsp_p1[15:8];
+                    vout_reg.b1 <= dsp_p2[15:8]; vout_reg.a1 <= dsp_p3[15:8];
                     if (any_srtg) begin
                         tc_idx <= 3'd0;
                         xst    <= X_EMIT_SRTG;
@@ -1632,28 +1713,26 @@ module flipper_gx_xf
                 end
 
                 X_EMIT_SRTG: begin
-                    logic [15:0] su_k, sv_k;
-                    logic [7:0]  sr_c, sg_c;
-                    logic [23:0] srtg_u, srtg_v;
                     if (xf_texmtx_info[tc_idx][6:4] == 3'd2 || xf_texmtx_info[tc_idx][6:4] == 3'd3) begin
-                        su_k = su_scale_valid[tc_idx]   ? (su_ssize_m1[tc_idx] + 16'd1) :
-                               xf_map_dim_valid[tc_idx] ? {5'd0, xf_map_w[tc_idx]} :
-                                                          {5'd0, map_width[tc_idx]};
-                        sv_k = su_scale_valid[tc_idx]   ? (su_tsize_m1[tc_idx] + 16'd1) :
-                               xf_map_dim_valid[tc_idx] ? {5'd0, xf_map_h[tc_idx]} :
-                                                          {5'd0, map_height[tc_idx]};
-                        sr_c = (xf_texmtx_info[tc_idx][6:4] == 3'd2) ? vout_reg.r : vout_reg.r1;
-                        sg_c = (xf_texmtx_info[tc_idx][6:4] == 3'd2) ? vout_reg.g : vout_reg.g1;
-                        srtg_u = (24'(sr_c) * 24'(su_k)) >> 4;
-                        srtg_v = (24'(sg_c) * 24'(sv_k)) >> 4;
-                        vout_reg.u[tc_idx] <= srtg_u;
-                        vout_reg.v[tc_idx] <= srtg_v;
+                        // Shared DSP48E2 lanes 0..1 compute srtg_r * u_sc_i_c and srtg_g * v_sc_i_c!
+                        xst <= X_EMIT_SRTG2;
+                    end else if (tc_idx == 3'd7) begin
+                        vout_valid_reg <= 1'b1;
+                        xst            <= X_IDLE;
+                    end else begin
+                        tc_idx <= tc_idx + 3'd1;
                     end
+                end
+
+                X_EMIT_SRTG2: begin
+                    vout_reg.u[tc_idx] <= dsp_p0[27:4];
+                    vout_reg.v[tc_idx] <= dsp_p1[27:4];
                     if (tc_idx == 3'd7) begin
                         vout_valid_reg <= 1'b1;
                         xst            <= X_IDLE;
                     end else begin
                         tc_idx <= tc_idx + 3'd1;
+                        xst    <= X_EMIT_SRTG;
                     end
                 end
 
@@ -1692,8 +1771,7 @@ module flipper_gx_xf
                         if (m_res0[31])                        cl_t <= 32'h0000_0000;
                         else if (m_res0[30:0] > 31'h3F80_0000) cl_t <= 32'h3F80_0000;
                         else                                   cl_t <= m_res0;
-                        dot_q8 = fp32_to_fixed(m_res0, 4'd8);
-                        cl_tq8 <= (dot_q8 <= 26'sd0) ? 9'd0 : (dot_q8 >= 26'sd256) ? 9'd256 : dot_q8[8:0];
+                        cl_tq8 <= (f2i_out0 <= 26'sd0) ? 9'd0 : (f2i_out0 >= 26'sd256) ? 9'd256 : f2i_out0[8:0];
                         v_add_en <= 1'b1; v_add_tag <= PT_CDIFF0;
                         v_aa0 <= cl_b.cx; v_ab0 <= {~cl_a.cx[31], cl_a.cx[30:0]};
                         v_aa1 <= cl_b.cy; v_ab1 <= {~cl_a.cy[31], cl_a.cy[30:0]};
@@ -1776,49 +1854,56 @@ module flipper_gx_xf
                 end
 
                 X_CL_EMIT: begin
-                    fx_x = fp32_to_fixed(sx_f, 4'd0);
-                    fx_y = fp32_to_fixed(sy_f, 4'd0);
-                    fx_z = fp32_to_fixed(sz_f, 4'd0);
+                    if (f2i_out0 < -26'sd8192)     vout_reg.x <= -16'sd8192;
+                    else if (f2i_out0 > 26'sd8191) vout_reg.x <=  16'sd8191;
+                    else                           vout_reg.x <= f2i_out0[15:0];
 
-                    if (fx_x < -26'sd8192)     clip_v_res.x <= -16'sd8192;
-                    else if (fx_x > 26'sd8191) clip_v_res.x <=  16'sd8191;
-                    else                       clip_v_res.x <= fx_x[15:0];
+                    if (f2i_out1 < -26'sd8192)     vout_reg.y <= -16'sd8192;
+                    else if (f2i_out1 > 26'sd8191) vout_reg.y <=  16'sd8191;
+                    else                           vout_reg.y <= f2i_out1[15:0];
 
-                    if (fx_y < -26'sd8192)     clip_v_res.y <= -16'sd8192;
-                    else if (fx_y > 26'sd8191) clip_v_res.y <=  16'sd8191;
-                    else                       clip_v_res.y <= fx_y[15:0];
+                    vout_reg.cx      <= cx;
+                    vout_reg.cy      <= cy;
+                    vout_reg.cz      <= cz;
+                    vout_reg.cw      <= cw;
+                    vout_reg.inv_w   <= inv_w;
+                    vout_reg.clip_in <= 1'b1;
+                    // Shared 4-lane DSP48E2 computes COLOR0 lerp products on this edge!
+                    xst <= X_CL_EMIT2;
+                end
 
-                    if (fx_z < 26'sd0)              clip_v_res.z <= 24'h00_0000;
-                    else if (fx_z > 26'sd16777215)  clip_v_res.z <= 24'hFF_FFFF;
-                    else                            clip_v_res.z <= fx_z[23:0];
+                X_CL_EMIT2: begin
+                    if (f2i_out0 < 26'sd0)             vout_reg.z <= 24'h00_0000;
+                    else if (f2i_out0 > 26'sd16777215) vout_reg.z <= 24'hFF_FFFF;
+                    else                               vout_reg.z <= f2i_out0[23:0];
 
-                    clip_v_res.cx      <= cx;
-                    clip_v_res.cy      <= cy;
-                    clip_v_res.cz      <= cz;
-                    clip_v_res.cw      <= cw;
-                    clip_v_res.inv_w   <= inv_w;
-                    clip_v_res.clip_in <= 1'b1;
+                    vout_reg.r <= lerp8_finish(cl_a.r, dsp_p0[18:0]);
+                    vout_reg.g <= lerp8_finish(cl_a.g, dsp_p1[18:0]);
+                    vout_reg.b <= lerp8_finish(cl_a.b, dsp_p2[18:0]);
+                    vout_reg.a <= lerp8_finish(cl_a.a, dsp_p3[18:0]);
+                    tc_idx     <= 3'd0;
+                    // Shared 4-lane DSP48E2 computes COLOR1 lerp products on this edge!
+                    xst <= X_CL_EMIT3;
+                end
 
-                    clip_v_res.r  <= lerp8_q8(cl_a.r,  cl_b.r,  cl_tq8);
-                    clip_v_res.g  <= lerp8_q8(cl_a.g,  cl_b.g,  cl_tq8);
-                    clip_v_res.b  <= lerp8_q8(cl_a.b,  cl_b.b,  cl_tq8);
-                    clip_v_res.a  <= lerp8_q8(cl_a.a,  cl_b.a,  cl_tq8);
-                    clip_v_res.r1 <= lerp8_q8(cl_a.r1, cl_b.r1, cl_tq8);
-                    clip_v_res.g1 <= lerp8_q8(cl_a.g1, cl_b.g1, cl_tq8);
-                    clip_v_res.b1 <= lerp8_q8(cl_a.b1, cl_b.b1, cl_tq8);
-                    clip_v_res.a1 <= lerp8_q8(cl_a.a1, cl_b.a1, cl_tq8);
-                    tc_idx        <= 3'd0;
-                    xst           <= X_CL_EMIT_TC;
+                X_CL_EMIT3: begin
+                    vout_reg.r1 <= lerp8_finish(cl_a.r1, dsp_p0[18:0]);
+                    vout_reg.g1 <= lerp8_finish(cl_a.g1, dsp_p1[18:0]);
+                    vout_reg.b1 <= lerp8_finish(cl_a.b1, dsp_p2[18:0]);
+                    vout_reg.a1 <= lerp8_finish(cl_a.a1, dsp_p3[18:0]);
+                    // Shared DSP48E2 lanes 0..1 compute TC 0 lerps24 products on this edge!
+                    xst <= X_CL_EMIT_TC;
                 end
 
                 X_CL_EMIT_TC: begin
-                    clip_v_res.u[tc_idx] <= lerps24_q8(cl_a.u[tc_idx], cl_b.u[tc_idx], cl_tq8);
-                    clip_v_res.v[tc_idx] <= lerps24_q8(cl_a.v[tc_idx], cl_b.v[tc_idx], cl_tq8);
+                    vout_reg.u[tc_idx] <= lerps24_finish(cl_a.u[tc_idx], dsp_p0[34:0]);
+                    vout_reg.v[tc_idx] <= lerps24_finish(cl_a.v[tc_idx], dsp_p1[34:0]);
                     if (tc_idx == 3'd7) begin
                         clip_resp_valid <= 1'b1;
                         is_clip_mode    <= 1'b0;
                         xst             <= X_IDLE;
                     end else begin
+                        // Shared DSP48E2 lanes 0..1 pipeline TC (tc_idx + 1) on this edge!
                         tc_idx <= tc_idx + 3'd1;
                     end
                 end

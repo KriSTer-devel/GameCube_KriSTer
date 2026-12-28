@@ -8,7 +8,141 @@
 //     with DSP48E2 2x3 matrix multiply + scale perturbation for Wind Waker ocean waves & heat shimmer
 //   - Hardware GX Fog (BP 0xEE..0xF2: linear/exp/exp2/bexp/bexp2, perspective & orthographic)
 //   - Q12.4 sub-texel coordinates forwarded to flipper_gx_tex for 2x2 bilinear filtering
+// Wave 3 upgrades:
+//   - TEV-1: Moved 256x24 rcp256_lut + 2048x8 fog_apply_curve to 2x synchronous RAMB18E2 ROMs (0 extra cycles)
+//   - TEV-2/4: Single-mul exact fog_blend8, +8'h80 fold in tev_blend_raw, BP 0xF1 precomputed fog_c_q8
+//   - Pure-PL stage bypass: skips TEV_MUL on zero-bterm/pass-through/compare stages & skips TEV_FINAL when unfogged PREV
+//   - Reset-free datapath FFs (~876 FFs stripped of async reset)
 `timescale 1ns / 1ps
+
+// TEV-1a: 256x24 Synchronous Reciprocal ROM (1 x RAMB18E2)
+module tev_rcp256_rom (
+    input  logic        clk,
+    input  logic        en,
+    input  logic [7:0]  addr,
+    output logic [23:0] rdata
+);
+    (* rom_style = "block", ram_style = "block" *) logic [23:0] rom [0:255];
+    initial begin
+        rom[  0]=24'hFFFFFE; rom[  1]=24'hFF01FD; rom[  2]=24'hFE04FB; rom[  3]=24'hFD09F9; rom[  4]=24'hFC10F7; rom[  5]=24'hFB19F6; rom[  6]=24'hFA23F3; rom[  7]=24'hF930F2;
+        rom[  8]=24'hF83EF0; rom[  9]=24'hF74EEE; rom[ 10]=24'hF660EC; rom[ 11]=24'hF574EA; rom[ 12]=24'hF48AE9; rom[ 13]=24'hF3A1E7; rom[ 14]=24'hF2BAE5; rom[ 15]=24'hF1D5E4;
+        rom[ 16]=24'hF0F1E2; rom[ 17]=24'hF00FE0; rom[ 18]=24'hEF2FDF; rom[ 19]=24'hEE50DD; rom[ 20]=24'hED73DB; rom[ 21]=24'hEC98DA; rom[ 22]=24'hEBBED9; rom[ 23]=24'hEAE5D6;
+        rom[ 24]=24'hEA0FD6; rom[ 25]=24'hE939D3; rom[ 26]=24'hE866D3; rom[ 27]=24'hE793D0; rom[ 28]=24'hE6C3D0; rom[ 29]=24'hE5F3CD; rom[ 30]=24'hE526CD; rom[ 31]=24'hE459CB;
+        rom[ 32]=24'hE38EC9; rom[ 33]=24'hE2C5C9; rom[ 34]=24'hE1FCC6; rom[ 35]=24'hE136C6; rom[ 36]=24'hE070C4; rom[ 37]=24'hDFACC3; rom[ 38]=24'hDEE9C1; rom[ 39]=24'hDE28C0;
+        rom[ 40]=24'hDD68BF; rom[ 41]=24'hDCA9BE; rom[ 42]=24'hDBEBBC; rom[ 43]=24'hDB2FBB; rom[ 44]=24'hDA74BA; rom[ 45]=24'hD9BAB8; rom[ 46]=24'hD902B8; rom[ 47]=24'hD84AB6;
+        rom[ 48]=24'hD794B5; rom[ 49]=24'hD6DFB3; rom[ 50]=24'hD62CB3; rom[ 51]=24'hD579B2; rom[ 52]=24'hD4C7B0; rom[ 53]=24'hD417AF; rom[ 54]=24'hD368AE; rom[ 55]=24'hD2BAAD;
+        rom[ 56]=24'hD20DAC; rom[ 57]=24'hD161AA; rom[ 58]=24'hD0B7AA; rom[ 59]=24'hD00DA9; rom[ 60]=24'hCF64A7; rom[ 61]=24'hCEBDA6; rom[ 62]=24'hCE17A6; rom[ 63]=24'hCD71A4;
+        rom[ 64]=24'hCCCDA4; rom[ 65]=24'hCC29A2; rom[ 66]=24'hCB87A1; rom[ 67]=24'hCAE6A0; rom[ 68]=24'hCA46A0; rom[ 69]=24'hC9A69E; rom[ 70]=24'hC9089E; rom[ 71]=24'hC86A9C;
+        rom[ 72]=24'hC7CE9B; rom[ 73]=24'hC7339B; rom[ 74]=24'hC6989A; rom[ 75]=24'hC5FE98; rom[ 76]=24'hC56698; rom[ 77]=24'hC4CE97; rom[ 78]=24'hC43796; rom[ 79]=24'hC3A195;
+        rom[ 80]=24'hC30C94; rom[ 81]=24'hC27893; rom[ 82]=24'hC1E593; rom[ 83]=24'hC15291; rom[ 84]=24'hC0C191; rom[ 85]=24'hC03090; rom[ 86]=24'hBFA08F; rom[ 87]=24'hBF118E;
+        rom[ 88]=24'hBE838D; rom[ 89]=24'hBDF68D; rom[ 90]=24'hBD698C; rom[ 91]=24'hBCDD8B; rom[ 92]=24'hBC528A; rom[ 93]=24'hBBC889; rom[ 94]=24'hBB3F89; rom[ 95]=24'hBAB687;
+        rom[ 96]=24'hBA2F87; rom[ 97]=24'hB9A887; rom[ 98]=24'hB92185; rom[ 99]=24'hB89C85; rom[100]=24'hB81784; rom[101]=24'hB79383; rom[102]=24'hB71083; rom[103]=24'hB68D82;
+        rom[104]=24'hB60B81; rom[105]=24'hB58A80; rom[106]=24'hB50A80; rom[107]=24'hB48A7F; rom[108]=24'hB40B7E; rom[109]=24'hB38D7E; rom[110]=24'hB30F7D; rom[111]=24'hB2927C;
+        rom[112]=24'hB2167B; rom[113]=24'hB19B7B; rom[114]=24'hB1207A; rom[115]=24'hB0A67A; rom[116]=24'hB02C79; rom[117]=24'hAFB378; rom[118]=24'hAF3B78; rom[119]=24'hAEC377;
+        rom[120]=24'hAE4C76; rom[121]=24'hADD676; rom[122]=24'hAD6075; rom[123]=24'hACEB74; rom[124]=24'hAC7774; rom[125]=24'hAC0374; rom[126]=24'hAB8F72; rom[127]=24'hAB1D72;
+        rom[128]=24'hAAAB72; rom[129]=24'hAA3971; rom[130]=24'hA9C870; rom[131]=24'hA95870; rom[132]=24'hA8E86F; rom[133]=24'hA8796E; rom[134]=24'hA80B6F; rom[135]=24'hA79C6D;
+        rom[136]=24'hA72F6D; rom[137]=24'hA6C26C; rom[138]=24'hA6566C; rom[139]=24'hA5EA6B; rom[140]=24'hA57F6B; rom[141]=24'hA5146A; rom[142]=24'hA4AA6A; rom[143]=24'hA44069;
+        rom[144]=24'hA3D769; rom[145]=24'hA36E68; rom[146]=24'hA30667; rom[147]=24'hA29F67; rom[148]=24'hA23867; rom[149]=24'hA1D166; rom[150]=24'hA16B65; rom[151]=24'hA10665;
+        rom[152]=24'hA0A165; rom[153]=24'hA03C64; rom[154]=24'h9FD864; rom[155]=24'h9F7463; rom[156]=24'h9F1162; rom[157]=24'h9EAF62; rom[158]=24'h9E4D62; rom[159]=24'h9DEB61;
+        rom[160]=24'h9D8A61; rom[161]=24'h9D2960; rom[162]=24'h9CC960; rom[163]=24'h9C695F; rom[164]=24'h9C0A5F; rom[165]=24'h9BAB5F; rom[166]=24'h9B4C5E; rom[167]=24'h9AEE5D;
+        rom[168]=24'h9A915D; rom[169]=24'h9A345D; rom[170]=24'h99D75C; rom[171]=24'h997B5C; rom[172]=24'h991F5B; rom[173]=24'h98C45B; rom[174]=24'h98695B; rom[175]=24'h980E5A;
+        rom[176]=24'h97B45A; rom[177]=24'h975A59; rom[178]=24'h970159; rom[179]=24'h96A858; rom[180]=24'h965058; rom[181]=24'h95F858; rom[182]=24'h95A057; rom[183]=24'h954957;
+        rom[184]=24'h94F256; rom[185]=24'h949C56; rom[186]=24'h944656; rom[187]=24'h93F055; rom[188]=24'h939B55; rom[189]=24'h934655; rom[190]=24'h92F154; rom[191]=24'h929D54;
+        rom[192]=24'h924953; rom[193]=24'h91F653; rom[194]=24'h91A353; rom[195]=24'h915052; rom[196]=24'h90FE52; rom[197]=24'h90AC52; rom[198]=24'h905A51; rom[199]=24'h900951;
+        rom[200]=24'h8FB850; rom[201]=24'h8F6851; rom[202]=24'h8F174F; rom[203]=24'h8EC850; rom[204]=24'h8E784F; rom[205]=24'h8E294F; rom[206]=24'h8DDA4E; rom[207]=24'h8D8C4E;
+        rom[208]=24'h8D3E4E; rom[209]=24'h8CF04D; rom[210]=24'h8CA34D; rom[211]=24'h8C564D; rom[212]=24'h8C094D; rom[213]=24'h8BBC4C; rom[214]=24'h8B704C; rom[215]=24'h8B244B;
+        rom[216]=24'h8AD94B; rom[217]=24'h8A8E4B; rom[218]=24'h8A434B; rom[219]=24'h89F84A; rom[220]=24'h89AE4A; rom[221]=24'h896449; rom[222]=24'h891B49; rom[223]=24'h88D249;
+        rom[224]=24'h888949; rom[225]=24'h884048; rom[226]=24'h87F849; rom[227]=24'h87AF47; rom[228]=24'h876848; rom[229]=24'h872047; rom[230]=24'h86D947; rom[231]=24'h869246;
+        rom[232]=24'h864C47; rom[233]=24'h860546; rom[234]=24'h85BF46; rom[235]=24'h857945; rom[236]=24'h853445; rom[237]=24'h84EF45; rom[238]=24'h84AA45; rom[239]=24'h846544;
+        rom[240]=24'h842144; rom[241]=24'h83DD44; rom[242]=24'h839943; rom[243]=24'h835644; rom[244]=24'h831243; rom[245]=24'h82CF42; rom[246]=24'h828D43; rom[247]=24'h824A42;
+        rom[248]=24'h820842; rom[249]=24'h81C641; rom[250]=24'h818542; rom[251]=24'h814341; rom[252]=24'h810241; rom[253]=24'h80C140; rom[254]=24'h808141; rom[255]=24'h804040;
+    end
+    always_ff @(posedge clk) begin
+        if (en) rdata <= rom[addr];
+    end
+endmodule
+
+// TEV-1b: 2048x8 Synchronous GX Fog Curve ROM (1 x RAMB18E2, addr={fsel[2:0], ze[7:0]})
+module tev_fog_curve_rom (
+    input  logic        clk,
+    input  logic        en,
+    input  logic [10:0] addr,
+    output logic [7:0]  rdata
+);
+    (* rom_style = "block", ram_style = "block" *) logic [7:0] rom [0:2047];
+    integer i;
+    initial begin
+        for (i = 0; i < 2048; i = i + 1) rom[i] = 8'h00;
+        for (i = 0; i < 256;  i = i + 1) rom[512 + i] = i[7:0];
+        rom[1024]=8'h00; rom[1025]=8'h05; rom[1026]=8'h0B; rom[1027]=8'h10; rom[1028]=8'h15; rom[1029]=8'h1A; rom[1030]=8'h1F; rom[1031]=8'h24; rom[1032]=8'h29; rom[1033]=8'h2D; rom[1034]=8'h32; rom[1035]=8'h36; rom[1036]=8'h3A; rom[1037]=8'h3F; rom[1038]=8'h43; rom[1039]=8'h47;
+        rom[1040]=8'h4B; rom[1041]=8'h4F; rom[1042]=8'h52; rom[1043]=8'h56; rom[1044]=8'h5A; rom[1045]=8'h5D; rom[1046]=8'h61; rom[1047]=8'h64; rom[1048]=8'h67; rom[1049]=8'h6B; rom[1050]=8'h6E; rom[1051]=8'h71; rom[1052]=8'h74; rom[1053]=8'h77; rom[1054]=8'h7A; rom[1055]=8'h7D;
+        rom[1056]=8'h80; rom[1057]=8'h82; rom[1058]=8'h85; rom[1059]=8'h88; rom[1060]=8'h8A; rom[1061]=8'h8D; rom[1062]=8'h8F; rom[1063]=8'h92; rom[1064]=8'h94; rom[1065]=8'h96; rom[1066]=8'h99; rom[1067]=8'h9B; rom[1068]=8'h9D; rom[1069]=8'h9F; rom[1070]=8'hA1; rom[1071]=8'hA3;
+        rom[1072]=8'hA5; rom[1073]=8'hA7; rom[1074]=8'hA9; rom[1075]=8'hAB; rom[1076]=8'hAD; rom[1077]=8'hAE; rom[1078]=8'hB0; rom[1079]=8'hB2; rom[1080]=8'hB3; rom[1081]=8'hB5; rom[1082]=8'hB7; rom[1083]=8'hB8; rom[1084]=8'hBA; rom[1085]=8'hBB; rom[1086]=8'hBD; rom[1087]=8'hBE;
+        rom[1088]=8'hC0; rom[1089]=8'hC1; rom[1090]=8'hC2; rom[1091]=8'hC4; rom[1092]=8'hC5; rom[1093]=8'hC6; rom[1094]=8'hC7; rom[1095]=8'hC9; rom[1096]=8'hCA; rom[1097]=8'hCB; rom[1098]=8'hCC; rom[1099]=8'hCD; rom[1100]=8'hCE; rom[1101]=8'hCF; rom[1102]=8'hD0; rom[1103]=8'hD1;
+        rom[1104]=8'hD2; rom[1105]=8'hD3; rom[1106]=8'hD4; rom[1107]=8'hD5; rom[1108]=8'hD6; rom[1109]=8'hD7; rom[1110]=8'hD8; rom[1111]=8'hD9; rom[1112]=8'hD9; rom[1113]=8'hDA; rom[1114]=8'hDB; rom[1115]=8'hDC; rom[1116]=8'hDD; rom[1117]=8'hDD; rom[1118]=8'hDE; rom[1119]=8'hDF;
+        rom[1120]=8'hE0; rom[1121]=8'hE0; rom[1122]=8'hE1; rom[1123]=8'hE2; rom[1124]=8'hE2; rom[1125]=8'hE3; rom[1126]=8'hE3; rom[1127]=8'hE4; rom[1128]=8'hE5; rom[1129]=8'hE5; rom[1130]=8'hE6; rom[1131]=8'hE6; rom[1132]=8'hE7; rom[1133]=8'hE7; rom[1134]=8'hE8; rom[1135]=8'hE8;
+        rom[1136]=8'hE9; rom[1137]=8'hE9; rom[1138]=8'hEA; rom[1139]=8'hEA; rom[1140]=8'hEB; rom[1141]=8'hEB; rom[1142]=8'hEC; rom[1143]=8'hEC; rom[1144]=8'hEC; rom[1145]=8'hED; rom[1146]=8'hED; rom[1147]=8'hEE; rom[1148]=8'hEE; rom[1149]=8'hEE; rom[1150]=8'hEF; rom[1151]=8'hEF;
+        rom[1152]=8'hF0; rom[1153]=8'hF0; rom[1154]=8'hF0; rom[1155]=8'hF1; rom[1156]=8'hF1; rom[1157]=8'hF1; rom[1158]=8'hF1; rom[1159]=8'hF2; rom[1160]=8'hF2; rom[1161]=8'hF2; rom[1162]=8'hF3; rom[1163]=8'hF3; rom[1164]=8'hF3; rom[1165]=8'hF3; rom[1166]=8'hF4; rom[1167]=8'hF4;
+        rom[1168]=8'hF4; rom[1169]=8'hF4; rom[1170]=8'hF5; rom[1171]=8'hF5; rom[1172]=8'hF5; rom[1173]=8'hF5; rom[1174]=8'hF6; rom[1175]=8'hF6; rom[1176]=8'hF6; rom[1177]=8'hF6; rom[1178]=8'hF6; rom[1179]=8'hF7; rom[1180]=8'hF7; rom[1181]=8'hF7; rom[1182]=8'hF7; rom[1183]=8'hF7;
+        rom[1184]=8'hF8; rom[1185]=8'hF8; rom[1186]=8'hF8; rom[1187]=8'hF8; rom[1188]=8'hF8; rom[1189]=8'hF8; rom[1190]=8'hF8; rom[1191]=8'hF9; rom[1192]=8'hF9; rom[1193]=8'hF9; rom[1194]=8'hF9; rom[1195]=8'hF9; rom[1196]=8'hF9; rom[1197]=8'hF9; rom[1198]=8'hFA; rom[1199]=8'hFA;
+        rom[1200]=8'hFA; rom[1201]=8'hFA; rom[1202]=8'hFA; rom[1203]=8'hFA; rom[1204]=8'hFA; rom[1205]=8'hFA; rom[1206]=8'hFB; rom[1207]=8'hFB; rom[1208]=8'hFB; rom[1209]=8'hFB; rom[1210]=8'hFB; rom[1211]=8'hFB; rom[1212]=8'hFB; rom[1213]=8'hFB; rom[1214]=8'hFB; rom[1215]=8'hFB;
+        rom[1216]=8'hFC; rom[1217]=8'hFC; rom[1218]=8'hFC; rom[1219]=8'hFC; rom[1220]=8'hFC; rom[1221]=8'hFC; rom[1222]=8'hFC; rom[1223]=8'hFC; rom[1224]=8'hFC; rom[1225]=8'hFC; rom[1226]=8'hFC; rom[1227]=8'hFC; rom[1228]=8'hFC; rom[1229]=8'hFC; rom[1230]=8'hFD; rom[1231]=8'hFD;
+        rom[1232]=8'hFD; rom[1233]=8'hFD; rom[1234]=8'hFD; rom[1235]=8'hFD; rom[1236]=8'hFD; rom[1237]=8'hFD; rom[1238]=8'hFD; rom[1239]=8'hFD; rom[1240]=8'hFD; rom[1241]=8'hFD; rom[1242]=8'hFD; rom[1243]=8'hFD; rom[1244]=8'hFD; rom[1245]=8'hFD; rom[1246]=8'hFD; rom[1247]=8'hFD;
+        rom[1248]=8'hFE; rom[1249]=8'hFE; rom[1250]=8'hFE; rom[1251]=8'hFE; rom[1252]=8'hFE; rom[1253]=8'hFE; rom[1254]=8'hFE; rom[1255]=8'hFE; rom[1256]=8'hFE; rom[1257]=8'hFE; rom[1258]=8'hFE; rom[1259]=8'hFE; rom[1260]=8'hFE; rom[1261]=8'hFE; rom[1262]=8'hFE; rom[1263]=8'hFE;
+        rom[1264]=8'hFE; rom[1265]=8'hFE; rom[1266]=8'hFE; rom[1267]=8'hFE; rom[1268]=8'hFE; rom[1269]=8'hFE; rom[1270]=8'hFE; rom[1271]=8'hFE; rom[1272]=8'hFE; rom[1273]=8'hFE; rom[1274]=8'hFE; rom[1275]=8'hFE; rom[1276]=8'hFE; rom[1277]=8'hFE; rom[1278]=8'hFE; rom[1279]=8'hFE;
+        rom[1280]=8'h00; rom[1281]=8'h00; rom[1282]=8'h00; rom[1283]=8'h00; rom[1284]=8'h00; rom[1285]=8'h00; rom[1286]=8'h00; rom[1287]=8'h00; rom[1288]=8'h00; rom[1289]=8'h00; rom[1290]=8'h00; rom[1291]=8'h00; rom[1292]=8'h05; rom[1293]=8'h05; rom[1294]=8'h05; rom[1295]=8'h05;
+        rom[1296]=8'h05; rom[1297]=8'h05; rom[1298]=8'h05; rom[1299]=8'h05; rom[1300]=8'h0B; rom[1301]=8'h0B; rom[1302]=8'h0B; rom[1303]=8'h0B; rom[1304]=8'h0B; rom[1305]=8'h0B; rom[1306]=8'h10; rom[1307]=8'h10; rom[1308]=8'h10; rom[1309]=8'h10; rom[1310]=8'h15; rom[1311]=8'h15;
+        rom[1312]=8'h15; rom[1313]=8'h15; rom[1314]=8'h1A; rom[1315]=8'h1A; rom[1316]=8'h1A; rom[1317]=8'h1A; rom[1318]=8'h1F; rom[1319]=8'h1F; rom[1320]=8'h1F; rom[1321]=8'h24; rom[1322]=8'h24; rom[1323]=8'h24; rom[1324]=8'h29; rom[1325]=8'h29; rom[1326]=8'h29; rom[1327]=8'h2D;
+        rom[1328]=8'h2D; rom[1329]=8'h2D; rom[1330]=8'h32; rom[1331]=8'h32; rom[1332]=8'h36; rom[1333]=8'h36; rom[1334]=8'h36; rom[1335]=8'h3A; rom[1336]=8'h3A; rom[1337]=8'h3F; rom[1338]=8'h3F; rom[1339]=8'h43; rom[1340]=8'h43; rom[1341]=8'h47; rom[1342]=8'h47; rom[1343]=8'h4B;
+        rom[1344]=8'h4B; rom[1345]=8'h4F; rom[1346]=8'h4F; rom[1347]=8'h52; rom[1348]=8'h52; rom[1349]=8'h56; rom[1350]=8'h56; rom[1351]=8'h5A; rom[1352]=8'h5A; rom[1353]=8'h5D; rom[1354]=8'h5D; rom[1355]=8'h61; rom[1356]=8'h64; rom[1357]=8'h64; rom[1358]=8'h67; rom[1359]=8'h67;
+        rom[1360]=8'h6B; rom[1361]=8'h6E; rom[1362]=8'h6E; rom[1363]=8'h71; rom[1364]=8'h74; rom[1365]=8'h74; rom[1366]=8'h77; rom[1367]=8'h7A; rom[1368]=8'h7A; rom[1369]=8'h7D; rom[1370]=8'h80; rom[1371]=8'h80; rom[1372]=8'h82; rom[1373]=8'h85; rom[1374]=8'h88; rom[1375]=8'h88;
+        rom[1376]=8'h8A; rom[1377]=8'h8D; rom[1378]=8'h8F; rom[1379]=8'h8F; rom[1380]=8'h92; rom[1381]=8'h94; rom[1382]=8'h96; rom[1383]=8'h96; rom[1384]=8'h99; rom[1385]=8'h9B; rom[1386]=8'h9D; rom[1387]=8'h9F; rom[1388]=8'hA1; rom[1389]=8'hA1; rom[1390]=8'hA3; rom[1391]=8'hA5;
+        rom[1392]=8'hA7; rom[1393]=8'hA9; rom[1394]=8'hAB; rom[1395]=8'hAD; rom[1396]=8'hAE; rom[1397]=8'hAE; rom[1398]=8'hB0; rom[1399]=8'hB2; rom[1400]=8'hB3; rom[1401]=8'hB5; rom[1402]=8'hB7; rom[1403]=8'hB8; rom[1404]=8'hBA; rom[1405]=8'hBB; rom[1406]=8'hBD; rom[1407]=8'hBE;
+        rom[1408]=8'hC0; rom[1409]=8'hC1; rom[1410]=8'hC2; rom[1411]=8'hC4; rom[1412]=8'hC5; rom[1413]=8'hC6; rom[1414]=8'hC7; rom[1415]=8'hC9; rom[1416]=8'hCA; rom[1417]=8'hCB; rom[1418]=8'hCC; rom[1419]=8'hCD; rom[1420]=8'hCF; rom[1421]=8'hD0; rom[1422]=8'hD1; rom[1423]=8'hD2;
+        rom[1424]=8'hD3; rom[1425]=8'hD4; rom[1426]=8'hD5; rom[1427]=8'hD6; rom[1428]=8'hD8; rom[1429]=8'hD9; rom[1430]=8'hD9; rom[1431]=8'hDA; rom[1432]=8'hDB; rom[1433]=8'hDC; rom[1434]=8'hDD; rom[1435]=8'hDE; rom[1436]=8'hDF; rom[1437]=8'hE0; rom[1438]=8'hE1; rom[1439]=8'hE2;
+        rom[1440]=8'hE2; rom[1441]=8'hE3; rom[1442]=8'hE4; rom[1443]=8'hE5; rom[1444]=8'hE5; rom[1445]=8'hE6; rom[1446]=8'hE7; rom[1447]=8'hE7; rom[1448]=8'hE8; rom[1449]=8'hE9; rom[1450]=8'hE9; rom[1451]=8'hEA; rom[1452]=8'hEB; rom[1453]=8'hEB; rom[1454]=8'hEC; rom[1455]=8'hEC;
+        rom[1456]=8'hED; rom[1457]=8'hED; rom[1458]=8'hEE; rom[1459]=8'hEE; rom[1460]=8'hEF; rom[1461]=8'hF0; rom[1462]=8'hF0; rom[1463]=8'hF1; rom[1464]=8'hF1; rom[1465]=8'hF1; rom[1466]=8'hF2; rom[1467]=8'hF2; rom[1468]=8'hF3; rom[1469]=8'hF3; rom[1470]=8'hF3; rom[1471]=8'hF4;
+        rom[1472]=8'hF4; rom[1473]=8'hF5; rom[1474]=8'hF5; rom[1475]=8'hF5; rom[1476]=8'hF6; rom[1477]=8'hF6; rom[1478]=8'hF6; rom[1479]=8'hF7; rom[1480]=8'hF7; rom[1481]=8'hF7; rom[1482]=8'hF7; rom[1483]=8'hF8; rom[1484]=8'hF8; rom[1485]=8'hF8; rom[1486]=8'hF8; rom[1487]=8'hF9;
+        rom[1488]=8'hF9; rom[1489]=8'hF9; rom[1490]=8'hF9; rom[1491]=8'hFA; rom[1492]=8'hFA; rom[1493]=8'hFA; rom[1494]=8'hFA; rom[1495]=8'hFA; rom[1496]=8'hFB; rom[1497]=8'hFB; rom[1498]=8'hFB; rom[1499]=8'hFB; rom[1500]=8'hFB; rom[1501]=8'hFB; rom[1502]=8'hFC; rom[1503]=8'hFC;
+        rom[1504]=8'hFC; rom[1505]=8'hFC; rom[1506]=8'hFC; rom[1507]=8'hFC; rom[1508]=8'hFC; rom[1509]=8'hFC; rom[1510]=8'hFD; rom[1511]=8'hFD; rom[1512]=8'hFD; rom[1513]=8'hFD; rom[1514]=8'hFD; rom[1515]=8'hFD; rom[1516]=8'hFD; rom[1517]=8'hFD; rom[1518]=8'hFD; rom[1519]=8'hFD;
+        rom[1520]=8'hFE; rom[1521]=8'hFE; rom[1522]=8'hFE; rom[1523]=8'hFE; rom[1524]=8'hFE; rom[1525]=8'hFE; rom[1526]=8'hFE; rom[1527]=8'hFE; rom[1528]=8'hFE; rom[1529]=8'hFE; rom[1530]=8'hFE; rom[1531]=8'hFE; rom[1532]=8'hFE; rom[1533]=8'hFE; rom[1534]=8'hFE; rom[1535]=8'hFE;
+        rom[1536]=8'h01; rom[1537]=8'h01; rom[1538]=8'h01; rom[1539]=8'h01; rom[1540]=8'h01; rom[1541]=8'h01; rom[1542]=8'h01; rom[1543]=8'h01; rom[1544]=8'h01; rom[1545]=8'h01; rom[1546]=8'h01; rom[1547]=8'h01; rom[1548]=8'h01; rom[1549]=8'h01; rom[1550]=8'h01; rom[1551]=8'h01;
+        rom[1552]=8'h01; rom[1553]=8'h01; rom[1554]=8'h01; rom[1555]=8'h01; rom[1556]=8'h01; rom[1557]=8'h01; rom[1558]=8'h01; rom[1559]=8'h01; rom[1560]=8'h01; rom[1561]=8'h01; rom[1562]=8'h01; rom[1563]=8'h01; rom[1564]=8'h01; rom[1565]=8'h01; rom[1566]=8'h01; rom[1567]=8'h01;
+        rom[1568]=8'h01; rom[1569]=8'h02; rom[1570]=8'h02; rom[1571]=8'h02; rom[1572]=8'h02; rom[1573]=8'h02; rom[1574]=8'h02; rom[1575]=8'h02; rom[1576]=8'h02; rom[1577]=8'h02; rom[1578]=8'h02; rom[1579]=8'h02; rom[1580]=8'h02; rom[1581]=8'h02; rom[1582]=8'h02; rom[1583]=8'h02;
+        rom[1584]=8'h02; rom[1585]=8'h02; rom[1586]=8'h02; rom[1587]=8'h03; rom[1588]=8'h03; rom[1589]=8'h03; rom[1590]=8'h03; rom[1591]=8'h03; rom[1592]=8'h03; rom[1593]=8'h03; rom[1594]=8'h03; rom[1595]=8'h03; rom[1596]=8'h03; rom[1597]=8'h03; rom[1598]=8'h03; rom[1599]=8'h03;
+        rom[1600]=8'h03; rom[1601]=8'h04; rom[1602]=8'h04; rom[1603]=8'h04; rom[1604]=8'h04; rom[1605]=8'h04; rom[1606]=8'h04; rom[1607]=8'h04; rom[1608]=8'h04; rom[1609]=8'h04; rom[1610]=8'h04; rom[1611]=8'h05; rom[1612]=8'h05; rom[1613]=8'h05; rom[1614]=8'h05; rom[1615]=8'h05;
+        rom[1616]=8'h05; rom[1617]=8'h05; rom[1618]=8'h05; rom[1619]=8'h06; rom[1620]=8'h06; rom[1621]=8'h06; rom[1622]=8'h06; rom[1623]=8'h06; rom[1624]=8'h06; rom[1625]=8'h06; rom[1626]=8'h07; rom[1627]=8'h07; rom[1628]=8'h07; rom[1629]=8'h07; rom[1630]=8'h07; rom[1631]=8'h07;
+        rom[1632]=8'h07; rom[1633]=8'h08; rom[1634]=8'h08; rom[1635]=8'h08; rom[1636]=8'h08; rom[1637]=8'h08; rom[1638]=8'h09; rom[1639]=8'h09; rom[1640]=8'h09; rom[1641]=8'h09; rom[1642]=8'h09; rom[1643]=8'h0A; rom[1644]=8'h0A; rom[1645]=8'h0A; rom[1646]=8'h0A; rom[1647]=8'h0B;
+        rom[1648]=8'h0B; rom[1649]=8'h0B; rom[1650]=8'h0B; rom[1651]=8'h0C; rom[1652]=8'h0C; rom[1653]=8'h0C; rom[1654]=8'h0C; rom[1655]=8'h0D; rom[1656]=8'h0D; rom[1657]=8'h0D; rom[1658]=8'h0E; rom[1659]=8'h0E; rom[1660]=8'h0E; rom[1661]=8'h0E; rom[1662]=8'h0F; rom[1663]=8'h0F;
+        rom[1664]=8'h0F; rom[1665]=8'h10; rom[1666]=8'h10; rom[1667]=8'h11; rom[1668]=8'h11; rom[1669]=8'h11; rom[1670]=8'h12; rom[1671]=8'h12; rom[1672]=8'h13; rom[1673]=8'h13; rom[1674]=8'h13; rom[1675]=8'h14; rom[1676]=8'h14; rom[1677]=8'h15; rom[1678]=8'h15; rom[1679]=8'h16;
+        rom[1680]=8'h16; rom[1681]=8'h17; rom[1682]=8'h17; rom[1683]=8'h18; rom[1684]=8'h18; rom[1685]=8'h19; rom[1686]=8'h19; rom[1687]=8'h1A; rom[1688]=8'h1A; rom[1689]=8'h1B; rom[1690]=8'h1C; rom[1691]=8'h1C; rom[1692]=8'h1D; rom[1693]=8'h1D; rom[1694]=8'h1E; rom[1695]=8'h1F;
+        rom[1696]=8'h1F; rom[1697]=8'h20; rom[1698]=8'h21; rom[1699]=8'h22; rom[1700]=8'h22; rom[1701]=8'h23; rom[1702]=8'h24; rom[1703]=8'h25; rom[1704]=8'h26; rom[1705]=8'h26; rom[1706]=8'h27; rom[1707]=8'h28; rom[1708]=8'h29; rom[1709]=8'h2A; rom[1710]=8'h2B; rom[1711]=8'h2C;
+        rom[1712]=8'h2D; rom[1713]=8'h2E; rom[1714]=8'h2F; rom[1715]=8'h30; rom[1716]=8'h31; rom[1717]=8'h32; rom[1718]=8'h33; rom[1719]=8'h34; rom[1720]=8'h35; rom[1721]=8'h36; rom[1722]=8'h38; rom[1723]=8'h39; rom[1724]=8'h3A; rom[1725]=8'h3B; rom[1726]=8'h3D; rom[1727]=8'h3E;
+        rom[1728]=8'h3F; rom[1729]=8'h41; rom[1730]=8'h42; rom[1731]=8'h44; rom[1732]=8'h45; rom[1733]=8'h47; rom[1734]=8'h48; rom[1735]=8'h4A; rom[1736]=8'h4C; rom[1737]=8'h4D; rom[1738]=8'h4F; rom[1739]=8'h51; rom[1740]=8'h52; rom[1741]=8'h54; rom[1742]=8'h56; rom[1743]=8'h58;
+        rom[1744]=8'h5A; rom[1745]=8'h5C; rom[1746]=8'h5E; rom[1747]=8'h60; rom[1748]=8'h62; rom[1749]=8'h64; rom[1750]=8'h66; rom[1751]=8'h69; rom[1752]=8'h6B; rom[1753]=8'h6D; rom[1754]=8'h70; rom[1755]=8'h72; rom[1756]=8'h75; rom[1757]=8'h77; rom[1758]=8'h7A; rom[1759]=8'h7D;
+        rom[1760]=8'h7F; rom[1761]=8'h82; rom[1762]=8'h85; rom[1763]=8'h88; rom[1764]=8'h8B; rom[1765]=8'h8E; rom[1766]=8'h91; rom[1767]=8'h94; rom[1768]=8'h98; rom[1769]=8'h9B; rom[1770]=8'h9E; rom[1771]=8'hA2; rom[1772]=8'hA5; rom[1773]=8'hA9; rom[1774]=8'hAD; rom[1775]=8'hB0;
+        rom[1776]=8'hB4; rom[1777]=8'hB8; rom[1778]=8'hBC; rom[1779]=8'hC0; rom[1780]=8'hC5; rom[1781]=8'hC9; rom[1782]=8'hCD; rom[1783]=8'hD2; rom[1784]=8'hD6; rom[1785]=8'hDB; rom[1786]=8'hE0; rom[1787]=8'hE5; rom[1788]=8'hEA; rom[1789]=8'hEF; rom[1790]=8'hF4; rom[1791]=8'hFA;
+        rom[1792]=8'h01; rom[1793]=8'h01; rom[1794]=8'h01; rom[1795]=8'h01; rom[1796]=8'h01; rom[1797]=8'h01; rom[1798]=8'h01; rom[1799]=8'h01; rom[1800]=8'h01; rom[1801]=8'h01; rom[1802]=8'h01; rom[1803]=8'h01; rom[1804]=8'h01; rom[1805]=8'h01; rom[1806]=8'h01; rom[1807]=8'h01;
+        rom[1808]=8'h01; rom[1809]=8'h02; rom[1810]=8'h02; rom[1811]=8'h02; rom[1812]=8'h02; rom[1813]=8'h02; rom[1814]=8'h02; rom[1815]=8'h02; rom[1816]=8'h02; rom[1817]=8'h02; rom[1818]=8'h02; rom[1819]=8'h03; rom[1820]=8'h03; rom[1821]=8'h03; rom[1822]=8'h03; rom[1823]=8'h03;
+        rom[1824]=8'h03; rom[1825]=8'h03; rom[1826]=8'h03; rom[1827]=8'h04; rom[1828]=8'h04; rom[1829]=8'h04; rom[1830]=8'h04; rom[1831]=8'h04; rom[1832]=8'h04; rom[1833]=8'h05; rom[1834]=8'h05; rom[1835]=8'h05; rom[1836]=8'h05; rom[1837]=8'h05; rom[1838]=8'h06; rom[1839]=8'h06;
+        rom[1840]=8'h06; rom[1841]=8'h06; rom[1842]=8'h07; rom[1843]=8'h07; rom[1844]=8'h07; rom[1845]=8'h07; rom[1846]=8'h08; rom[1847]=8'h08; rom[1848]=8'h08; rom[1849]=8'h08; rom[1850]=8'h09; rom[1851]=8'h09; rom[1852]=8'h09; rom[1853]=8'h0A; rom[1854]=8'h0A; rom[1855]=8'h0A;
+        rom[1856]=8'h0B; rom[1857]=8'h0B; rom[1858]=8'h0C; rom[1859]=8'h0C; rom[1860]=8'h0C; rom[1861]=8'h0D; rom[1862]=8'h0D; rom[1863]=8'h0E; rom[1864]=8'h0E; rom[1865]=8'h0E; rom[1866]=8'h0F; rom[1867]=8'h0F; rom[1868]=8'h10; rom[1869]=8'h11; rom[1870]=8'h11; rom[1871]=8'h12;
+        rom[1872]=8'h12; rom[1873]=8'h13; rom[1874]=8'h13; rom[1875]=8'h14; rom[1876]=8'h14; rom[1877]=8'h15; rom[1878]=8'h16; rom[1879]=8'h16; rom[1880]=8'h17; rom[1881]=8'h18; rom[1882]=8'h18; rom[1883]=8'h19; rom[1884]=8'h1A; rom[1885]=8'h1A; rom[1886]=8'h1B; rom[1887]=8'h1C;
+        rom[1888]=8'h1D; rom[1889]=8'h1D; rom[1890]=8'h1E; rom[1891]=8'h1F; rom[1892]=8'h20; rom[1893]=8'h21; rom[1894]=8'h22; rom[1895]=8'h23; rom[1896]=8'h24; rom[1897]=8'h25; rom[1898]=8'h26; rom[1899]=8'h26; rom[1900]=8'h27; rom[1901]=8'h29; rom[1902]=8'h2A; rom[1903]=8'h2B;
+        rom[1904]=8'h2C; rom[1905]=8'h2D; rom[1906]=8'h2E; rom[1907]=8'h2F; rom[1908]=8'h30; rom[1909]=8'h32; rom[1910]=8'h33; rom[1911]=8'h34; rom[1912]=8'h35; rom[1913]=8'h36; rom[1914]=8'h38; rom[1915]=8'h39; rom[1916]=8'h3A; rom[1917]=8'h3B; rom[1918]=8'h3D; rom[1919]=8'h3E;
+        rom[1920]=8'h3F; rom[1921]=8'h41; rom[1922]=8'h42; rom[1923]=8'h44; rom[1924]=8'h45; rom[1925]=8'h47; rom[1926]=8'h48; rom[1927]=8'h4A; rom[1928]=8'h4C; rom[1929]=8'h4D; rom[1930]=8'h4F; rom[1931]=8'h51; rom[1932]=8'h51; rom[1933]=8'h52; rom[1934]=8'h54; rom[1935]=8'h56;
+        rom[1936]=8'h58; rom[1937]=8'h5A; rom[1938]=8'h5C; rom[1939]=8'h5E; rom[1940]=8'h5E; rom[1941]=8'h60; rom[1942]=8'h62; rom[1943]=8'h64; rom[1944]=8'h66; rom[1945]=8'h69; rom[1946]=8'h69; rom[1947]=8'h6B; rom[1948]=8'h6D; rom[1949]=8'h70; rom[1950]=8'h70; rom[1951]=8'h72;
+        rom[1952]=8'h75; rom[1953]=8'h77; rom[1954]=8'h77; rom[1955]=8'h7A; rom[1956]=8'h7D; rom[1957]=8'h7F; rom[1958]=8'h7F; rom[1959]=8'h82; rom[1960]=8'h85; rom[1961]=8'h85; rom[1962]=8'h88; rom[1963]=8'h8B; rom[1964]=8'h8B; rom[1965]=8'h8E; rom[1966]=8'h91; rom[1967]=8'h91;
+        rom[1968]=8'h94; rom[1969]=8'h98; rom[1970]=8'h98; rom[1971]=8'h9B; rom[1972]=8'h9B; rom[1973]=8'h9E; rom[1974]=8'hA2; rom[1975]=8'hA2; rom[1976]=8'hA5; rom[1977]=8'hA5; rom[1978]=8'hA9; rom[1979]=8'hA9; rom[1980]=8'hAD; rom[1981]=8'hAD; rom[1982]=8'hB0; rom[1983]=8'hB0;
+        rom[1984]=8'hB4; rom[1985]=8'hB4; rom[1986]=8'hB8; rom[1987]=8'hB8; rom[1988]=8'hBC; rom[1989]=8'hBC; rom[1990]=8'hC0; rom[1991]=8'hC0; rom[1992]=8'hC5; rom[1993]=8'hC5; rom[1994]=8'hC9; rom[1995]=8'hC9; rom[1996]=8'hC9; rom[1997]=8'hCD; rom[1998]=8'hCD; rom[1999]=8'hD2;
+        rom[2000]=8'hD2; rom[2001]=8'hD2; rom[2002]=8'hD6; rom[2003]=8'hD6; rom[2004]=8'hD6; rom[2005]=8'hDB; rom[2006]=8'hDB; rom[2007]=8'hDB; rom[2008]=8'hE0; rom[2009]=8'hE0; rom[2010]=8'hE0; rom[2011]=8'hE5; rom[2012]=8'hE5; rom[2013]=8'hE5; rom[2014]=8'hE5; rom[2015]=8'hEA;
+        rom[2016]=8'hEA; rom[2017]=8'hEA; rom[2018]=8'hEA; rom[2019]=8'hEF; rom[2020]=8'hEF; rom[2021]=8'hEF; rom[2022]=8'hEF; rom[2023]=8'hF4; rom[2024]=8'hF4; rom[2025]=8'hF4; rom[2026]=8'hF4; rom[2027]=8'hF4; rom[2028]=8'hF4; rom[2029]=8'hFA; rom[2030]=8'hFA; rom[2031]=8'hFA;
+        rom[2032]=8'hFA; rom[2033]=8'hFA; rom[2034]=8'hFA; rom[2035]=8'hFA; rom[2036]=8'hFA; rom[2037]=8'hFF; rom[2038]=8'hFF; rom[2039]=8'hFF; rom[2040]=8'hFF; rom[2041]=8'hFF; rom[2042]=8'hFF; rom[2043]=8'hFF; rom[2044]=8'hFF; rom[2045]=8'hFF; rom[2046]=8'hFF; rom[2047]=8'hFF;
+    end
+    always_ff @(posedge clk) begin
+        if (en) rdata <= rom[addr];
+    end
+endmodule
 
 module flipper_gx_tev (
     input  logic        clk,
@@ -72,6 +206,27 @@ module flipper_gx_tev (
     logic [23:0] bp_fog_p2; // 0xF0: B_shift ([4:0])
     logic [23:0] bp_fog_p3; // 0xF1: C (20-bit float), [20]=proj (0=persp,1=ortho), [23:21]=fsel
     logic [23:0] bp_fog_col;// 0xF2: {R[23:16], G[15:8], B[7:0]}
+    logic signed [15:0] fog_c_q8; // TEV-4: Precomputed on BP 0xF1 write
+
+    // Fog helper: convert 20-bit Flipper float {sign[19], exp[18:11], mant[10:0]} * 2^8 to signed Q8
+    function automatic logic signed [15:0] fog_c_to_q8(input logic [19:0] f20);
+        logic [11:0] m;
+        logic signed [9:0] sh;
+        logic [15:0] mag;
+        begin
+            if (f20[18:11] == 8'd0) begin
+                fog_c_to_q8 = 16'sd0;
+            end else begin
+                m  = {1'b1, f20[10:0]};
+                sh = $signed({2'b00, f20[18:11]}) - 10'sd130;
+                if (sh >= 10'sd0)
+                    mag = (sh > 10'sd4) ? 16'd32767 : ({4'd0, m} << sh[3:0]);
+                else
+                    mag = ((-sh) > 10'sd12) ? 16'd0 : ({4'd0, m} >> (-sh));
+                fog_c_to_q8 = f20[19] ? -$signed(mag) : $signed(mag);
+            end
+        end
+    endfunction
 
     // 4 TEV Color Registers (CPrev=0, C0=1, C1=2, C2=3) + 4 Konst Colors (K0..K3)
     logic signed [11:0] creg_init_r [0:3], creg_init_g [0:3], creg_init_b [0:3], creg_init_a [0:3];
@@ -108,6 +263,7 @@ module flipper_gx_tev (
             bp_fog_p2     <= 24'd1;
             bp_fog_p3     <= 24'd0; // fsel=0 (GX_FOG_NONE)
             bp_fog_col    <= 24'd0;
+            fog_c_q8      <= 16'sd0;
             bp_alpha_test <= 24'h3F0000;
             bp_ztex0      <= 24'd0;
             bp_ztex_type  <= 2'd0;
@@ -178,6 +334,7 @@ module flipper_gx_tev (
                 bp_fog_p2 <= bp_val;
             end else if (bp_reg == 8'hF1) begin
                 bp_fog_p3 <= bp_val;
+                fog_c_q8  <= fog_c_to_q8(bp_val[19:0]);
             end else if (bp_reg == 8'hF2) begin
                 bp_fog_col <= bp_val;
             end else if (bp_reg == 8'hF3) begin
@@ -201,33 +358,18 @@ module flipper_gx_tev (
         else                   clamp8_s12 = v[7:0];
     endfunction
 
-    // Exact 2^(-8 * x / 256) = 2^(-x[7:5]) * 2^(-x[4:0]/32) scaled to [0..255]
-    function automatic logic [7:0] exp2_neg8(input logic [7:0] x);
-        logic [8:0] frac;
-        begin
-            case (x[4:0])
-                5'd0:  frac = 9'd255; 5'd1:  frac = 9'd250; 5'd2:  frac = 9'd244; 5'd3:  frac = 9'd239;
-                5'd4:  frac = 9'd234; 5'd5:  frac = 9'd229; 5'd6:  frac = 9'd224; 5'd7:  frac = 9'd219;
-                5'd8:  frac = 9'd214; 5'd9:  frac = 9'd210; 5'd10: frac = 9'd205; 5'd11: frac = 9'd201;
-                5'd12: frac = 9'd197; 5'd13: frac = 9'd192; 5'd14: frac = 9'd188; 5'd15: frac = 9'd184;
-                5'd16: frac = 9'd180; 5'd17: frac = 9'd176; 5'd18: frac = 9'd173; 5'd19: frac = 9'd169;
-                5'd20: frac = 9'd165; 5'd21: frac = 9'd162; 5'd22: frac = 9'd158; 5'd23: frac = 9'd155;
-                5'd24: frac = 9'd152; 5'd25: frac = 9'd148; 5'd26: frac = 9'd145; 5'd27: frac = 9'd142;
-                5'd28: frac = 9'd139; 5'd29: frac = 9'd136; 5'd30: frac = 9'd133; 5'd31: frac = 9'd130;
-            endcase
-            exp2_neg8 = 8'(frac >> x[7:5]);
-        end
-    endfunction
-
+    // TEV-2: Single-multiply bit-exact fog blend: c + ((fc - c) * f + 128) >> 8
     function automatic logic [7:0] fog_blend8(input logic [7:0] c, input logic [7:0] fc, input logic [7:0] f);
-        logic [16:0] res;
+        logic signed [17:0] diff, prod, res;
         begin
-            res = ({9'd0, c} * (17'd256 - {9'd0, f})) + ({9'd0, fc} * {9'd0, f}) + 17'd128;
+            diff = $signed({10'd0, fc}) - $signed({10'd0, c});
+            prod = diff * $signed({10'd0, f});
+            res  = $signed({2'b00, c, 8'h80}) + prod;
             fog_blend8 = res[15:8];
         end
     endfunction
 
-    // Stage 1 helper: pure DSP48E2 blend multiply-add (registered into PREG in TEV_MUL!)
+    // Stage 1 helper: pure DSP48E2 blend multiply-add (+128 folded into 8'h80, registered into PREG in TEV_MUL!)
     function automatic logic signed [18:0] tev_blend_raw(
         input logic [7:0] a,
         input logic [7:0] b,
@@ -240,7 +382,7 @@ module flipper_gx_tev (
             c256          = {1'b0, c} + {8'd0, c[7]};
             ba_diff       = $signed({2'b00, b}) - $signed({2'b00, a});
             blend_mul     = $signed({1'b0, c256}) * ba_diff;
-            tev_blend_raw = $signed({3'b000, a, 8'd0}) + blend_mul + 19'sd128;
+            tev_blend_raw = $signed({3'b000, a, 8'h80}) + blend_mul;
         end
     endfunction
 
@@ -338,11 +480,10 @@ module flipper_gx_tev (
     logic [1:0]         fog_special;   // 0=normal, 1=denom<=0(ze=255), 2=a_exp==0
     logic [4:0]         fog_lz;
     logic [7:0]         fog_d_frac;
-    logic [23:0]        fog_lut_q;     // Registered {y0[15:0], dy[7:0]} (reset-free for DSP/LUT timing)
+    wire  [23:0]        fog_lut_q;     // TEV-1a: Registered RAMB18E2 ROM output {y0[15:0], dy[7:0]}
     logic [15:0]        fog_rcp16_r;   // Registered interpolated 16-bit reciprocal (reset-free DSP input!)
-    logic signed [15:0] fog_c_q8;
     logic [7:0]         fog_ze_r;
-    logic [7:0]         fog_factor_q8;
+    wire  [7:0]         fog_factor_q8; // TEV-1b: Registered RAMB18E2 Fog Curve ROM output
     (* use_dsp = "yes" *) logic [35:0] fog_ortho_prod;
     (* use_dsp = "yes" *) logic [27:0] fog_persp_prod;
 
@@ -363,81 +504,27 @@ module flipper_gx_tev (
         end
     endfunction
 
-    // 256-entry Piecewise-Linear Reciprocal LUT: {y0[15:0], dy[7:0]} for 65536 / (1 + x/256)
-    function automatic logic [23:0] rcp256_lut(input logic [7:0] idx);
-        case (idx)
-            8'd  0: rcp256_lut = 24'hFFFFFE; 8'd  1: rcp256_lut = 24'hFF01FD; 8'd  2: rcp256_lut = 24'hFE04FB; 8'd  3: rcp256_lut = 24'hFD09F9;
-            8'd  4: rcp256_lut = 24'hFC10F7; 8'd  5: rcp256_lut = 24'hFB19F6; 8'd  6: rcp256_lut = 24'hFA23F3; 8'd  7: rcp256_lut = 24'hF930F2;
-            8'd  8: rcp256_lut = 24'hF83EF0; 8'd  9: rcp256_lut = 24'hF74EEE; 8'd 10: rcp256_lut = 24'hF660EC; 8'd 11: rcp256_lut = 24'hF574EA;
-            8'd 12: rcp256_lut = 24'hF48AE9; 8'd 13: rcp256_lut = 24'hF3A1E7; 8'd 14: rcp256_lut = 24'hF2BAE5; 8'd 15: rcp256_lut = 24'hF1D5E4;
-            8'd 16: rcp256_lut = 24'hF0F1E2; 8'd 17: rcp256_lut = 24'hF00FE0; 8'd 18: rcp256_lut = 24'hEF2FDF; 8'd 19: rcp256_lut = 24'hEE50DD;
-            8'd 20: rcp256_lut = 24'hED73DB; 8'd 21: rcp256_lut = 24'hEC98DA; 8'd 22: rcp256_lut = 24'hEBBED9; 8'd 23: rcp256_lut = 24'hEAE5D6;
-            8'd 24: rcp256_lut = 24'hEA0FD6; 8'd 25: rcp256_lut = 24'hE939D3; 8'd 26: rcp256_lut = 24'hE866D3; 8'd 27: rcp256_lut = 24'hE793D0;
-            8'd 28: rcp256_lut = 24'hE6C3D0; 8'd 29: rcp256_lut = 24'hE5F3CD; 8'd 30: rcp256_lut = 24'hE526CD; 8'd 31: rcp256_lut = 24'hE459CB;
-            8'd 32: rcp256_lut = 24'hE38EC9; 8'd 33: rcp256_lut = 24'hE2C5C9; 8'd 34: rcp256_lut = 24'hE1FCC6; 8'd 35: rcp256_lut = 24'hE136C6;
-            8'd 36: rcp256_lut = 24'hE070C4; 8'd 37: rcp256_lut = 24'hDFACC3; 8'd 38: rcp256_lut = 24'hDEE9C1; 8'd 39: rcp256_lut = 24'hDE28C0;
-            8'd 40: rcp256_lut = 24'hDD68BF; 8'd 41: rcp256_lut = 24'hDCA9BE; 8'd 42: rcp256_lut = 24'hDBEBBC; 8'd 43: rcp256_lut = 24'hDB2FBB;
-            8'd 44: rcp256_lut = 24'hDA74BA; 8'd 45: rcp256_lut = 24'hD9BAB8; 8'd 46: rcp256_lut = 24'hD902B8; 8'd 47: rcp256_lut = 24'hD84AB6;
-            8'd 48: rcp256_lut = 24'hD794B5; 8'd 49: rcp256_lut = 24'hD6DFB3; 8'd 50: rcp256_lut = 24'hD62CB3; 8'd 51: rcp256_lut = 24'hD579B2;
-            8'd 52: rcp256_lut = 24'hD4C7B0; 8'd 53: rcp256_lut = 24'hD417AF; 8'd 54: rcp256_lut = 24'hD368AE; 8'd 55: rcp256_lut = 24'hD2BAAD;
-            8'd 56: rcp256_lut = 24'hD20DAC; 8'd 57: rcp256_lut = 24'hD161AA; 8'd 58: rcp256_lut = 24'hD0B7AA; 8'd 59: rcp256_lut = 24'hD00DA9;
-            8'd 60: rcp256_lut = 24'hCF64A7; 8'd 61: rcp256_lut = 24'hCEBDA6; 8'd 62: rcp256_lut = 24'hCE17A6; 8'd 63: rcp256_lut = 24'hCD71A4;
-            8'd 64: rcp256_lut = 24'hCCCDA4; 8'd 65: rcp256_lut = 24'hCC29A2; 8'd 66: rcp256_lut = 24'hCB87A1; 8'd 67: rcp256_lut = 24'hCAE6A0;
-            8'd 68: rcp256_lut = 24'hCA46A0; 8'd 69: rcp256_lut = 24'hC9A69E; 8'd 70: rcp256_lut = 24'hC9089E; 8'd 71: rcp256_lut = 24'hC86A9C;
-            8'd 72: rcp256_lut = 24'hC7CE9B; 8'd 73: rcp256_lut = 24'hC7339B; 8'd 74: rcp256_lut = 24'hC6989A; 8'd 75: rcp256_lut = 24'hC5FE98;
-            8'd 76: rcp256_lut = 24'hC56698; 8'd 77: rcp256_lut = 24'hC4CE97; 8'd 78: rcp256_lut = 24'hC43796; 8'd 79: rcp256_lut = 24'hC3A195;
-            8'd 80: rcp256_lut = 24'hC30C94; 8'd 81: rcp256_lut = 24'hC27893; 8'd 82: rcp256_lut = 24'hC1E593; 8'd 83: rcp256_lut = 24'hC15291;
-            8'd 84: rcp256_lut = 24'hC0C191; 8'd 85: rcp256_lut = 24'hC03090; 8'd 86: rcp256_lut = 24'hBFA08F; 8'd 87: rcp256_lut = 24'hBF118E;
-            8'd 88: rcp256_lut = 24'hBE838D; 8'd 89: rcp256_lut = 24'hBDF68D; 8'd 90: rcp256_lut = 24'hBD698C; 8'd 91: rcp256_lut = 24'hBCDD8B;
-            8'd 92: rcp256_lut = 24'hBC528A; 8'd 93: rcp256_lut = 24'hBBC889; 8'd 94: rcp256_lut = 24'hBB3F89; 8'd 95: rcp256_lut = 24'hBAB687;
-            8'd 96: rcp256_lut = 24'hBA2F87; 8'd 97: rcp256_lut = 24'hB9A887; 8'd 98: rcp256_lut = 24'hB92185; 8'd 99: rcp256_lut = 24'hB89C85;
-            8'd100: rcp256_lut = 24'hB81784; 8'd101: rcp256_lut = 24'hB79383; 8'd102: rcp256_lut = 24'hB71083; 8'd103: rcp256_lut = 24'hB68D82;
-            8'd104: rcp256_lut = 24'hB60B81; 8'd105: rcp256_lut = 24'hB58A80; 8'd106: rcp256_lut = 24'hB50A80; 8'd107: rcp256_lut = 24'hB48A7F;
-            8'd108: rcp256_lut = 24'hB40B7E; 8'd109: rcp256_lut = 24'hB38D7E; 8'd110: rcp256_lut = 24'hB30F7D; 8'd111: rcp256_lut = 24'hB2927C;
-            8'd112: rcp256_lut = 24'hB2167B; 8'd113: rcp256_lut = 24'hB19B7B; 8'd114: rcp256_lut = 24'hB1207A; 8'd115: rcp256_lut = 24'hB0A67A;
-            8'd116: rcp256_lut = 24'hB02C79; 8'd117: rcp256_lut = 24'hAFB378; 8'd118: rcp256_lut = 24'hAF3B78; 8'd119: rcp256_lut = 24'hAEC377;
-            8'd120: rcp256_lut = 24'hAE4C76; 8'd121: rcp256_lut = 24'hADD676; 8'd122: rcp256_lut = 24'hAD6075; 8'd123: rcp256_lut = 24'hACEB74;
-            8'd124: rcp256_lut = 24'hAC7774; 8'd125: rcp256_lut = 24'hAC0374; 8'd126: rcp256_lut = 24'hAB8F72; 8'd127: rcp256_lut = 24'hAB1D72;
-            8'd128: rcp256_lut = 24'hAAAB72; 8'd129: rcp256_lut = 24'hAA3971; 8'd130: rcp256_lut = 24'hA9C870; 8'd131: rcp256_lut = 24'hA95870;
-            8'd132: rcp256_lut = 24'hA8E86F; 8'd133: rcp256_lut = 24'hA8796E; 8'd134: rcp256_lut = 24'hA80B6F; 8'd135: rcp256_lut = 24'hA79C6D;
-            8'd136: rcp256_lut = 24'hA72F6D; 8'd137: rcp256_lut = 24'hA6C26C; 8'd138: rcp256_lut = 24'hA6566C; 8'd139: rcp256_lut = 24'hA5EA6B;
-            8'd140: rcp256_lut = 24'hA57F6B; 8'd141: rcp256_lut = 24'hA5146A; 8'd142: rcp256_lut = 24'hA4AA6A; 8'd143: rcp256_lut = 24'hA44069;
-            8'd144: rcp256_lut = 24'hA3D769; 8'd145: rcp256_lut = 24'hA36E68; 8'd146: rcp256_lut = 24'hA30667; 8'd147: rcp256_lut = 24'hA29F67;
-            8'd148: rcp256_lut = 24'hA23867; 8'd149: rcp256_lut = 24'hA1D166; 8'd150: rcp256_lut = 24'hA16B65; 8'd151: rcp256_lut = 24'hA10665;
-            8'd152: rcp256_lut = 24'hA0A165; 8'd153: rcp256_lut = 24'hA03C64; 8'd154: rcp256_lut = 24'h9FD864; 8'd155: rcp256_lut = 24'h9F7463;
-            8'd156: rcp256_lut = 24'h9F1162; 8'd157: rcp256_lut = 24'h9EAF62; 8'd158: rcp256_lut = 24'h9E4D62; 8'd159: rcp256_lut = 24'h9DEB61;
-            8'd160: rcp256_lut = 24'h9D8A61; 8'd161: rcp256_lut = 24'h9D2960; 8'd162: rcp256_lut = 24'h9CC960; 8'd163: rcp256_lut = 24'h9C695F;
-            8'd164: rcp256_lut = 24'h9C0A5F; 8'd165: rcp256_lut = 24'h9BAB5F; 8'd166: rcp256_lut = 24'h9B4C5E; 8'd167: rcp256_lut = 24'h9AEE5D;
-            8'd168: rcp256_lut = 24'h9A915D; 8'd169: rcp256_lut = 24'h9A345D; 8'd170: rcp256_lut = 24'h99D75C; 8'd171: rcp256_lut = 24'h997B5C;
-            8'd172: rcp256_lut = 24'h991F5B; 8'd173: rcp256_lut = 24'h98C45B; 8'd174: rcp256_lut = 24'h98695B; 8'd175: rcp256_lut = 24'h980E5A;
-            8'd176: rcp256_lut = 24'h97B45A; 8'd177: rcp256_lut = 24'h975A59; 8'd178: rcp256_lut = 24'h970159; 8'd179: rcp256_lut = 24'h96A858;
-            8'd180: rcp256_lut = 24'h965058; 8'd181: rcp256_lut = 24'h95F858; 8'd182: rcp256_lut = 24'h95A057; 8'd183: rcp256_lut = 24'h954957;
-            8'd184: rcp256_lut = 24'h94F256; 8'd185: rcp256_lut = 24'h949C56; 8'd186: rcp256_lut = 24'h944656; 8'd187: rcp256_lut = 24'h93F055;
-            8'd188: rcp256_lut = 24'h939B55; 8'd189: rcp256_lut = 24'h934655; 8'd190: rcp256_lut = 24'h92F154; 8'd191: rcp256_lut = 24'h929D54;
-            8'd192: rcp256_lut = 24'h924953; 8'd193: rcp256_lut = 24'h91F653; 8'd194: rcp256_lut = 24'h91A353; 8'd195: rcp256_lut = 24'h915052;
-            8'd196: rcp256_lut = 24'h90FE52; 8'd197: rcp256_lut = 24'h90AC52; 8'd198: rcp256_lut = 24'h905A51; 8'd199: rcp256_lut = 24'h900951;
-            8'd200: rcp256_lut = 24'h8FB850; 8'd201: rcp256_lut = 24'h8F6851; 8'd202: rcp256_lut = 24'h8F174F; 8'd203: rcp256_lut = 24'h8EC850;
-            8'd204: rcp256_lut = 24'h8E784F; 8'd205: rcp256_lut = 24'h8E294F; 8'd206: rcp256_lut = 24'h8DDA4E; 8'd207: rcp256_lut = 24'h8D8C4E;
-            8'd208: rcp256_lut = 24'h8D3E4E; 8'd209: rcp256_lut = 24'h8CF04D; 8'd210: rcp256_lut = 24'h8CA34D; 8'd211: rcp256_lut = 24'h8C564D;
-            8'd212: rcp256_lut = 24'h8C094D; 8'd213: rcp256_lut = 24'h8BBC4C; 8'd214: rcp256_lut = 24'h8B704C; 8'd215: rcp256_lut = 24'h8B244B;
-            8'd216: rcp256_lut = 24'h8AD94B; 8'd217: rcp256_lut = 24'h8A8E4B; 8'd218: rcp256_lut = 24'h8A434B; 8'd219: rcp256_lut = 24'h89F84A;
-            8'd220: rcp256_lut = 24'h89AE4A; 8'd221: rcp256_lut = 24'h896449; 8'd222: rcp256_lut = 24'h891B49; 8'd223: rcp256_lut = 24'h88D249;
-            8'd224: rcp256_lut = 24'h888949; 8'd225: rcp256_lut = 24'h884048; 8'd226: rcp256_lut = 24'h87F849; 8'd227: rcp256_lut = 24'h87AF47;
-            8'd228: rcp256_lut = 24'h876848; 8'd229: rcp256_lut = 24'h872047; 8'd230: rcp256_lut = 24'h86D947; 8'd231: rcp256_lut = 24'h869246;
-            8'd232: rcp256_lut = 24'h864C47; 8'd233: rcp256_lut = 24'h860546; 8'd234: rcp256_lut = 24'h85BF46; 8'd235: rcp256_lut = 24'h857945;
-            8'd236: rcp256_lut = 24'h853445; 8'd237: rcp256_lut = 24'h84EF45; 8'd238: rcp256_lut = 24'h84AA45; 8'd239: rcp256_lut = 24'h846544;
-            8'd240: rcp256_lut = 24'h842144; 8'd241: rcp256_lut = 24'h83DD44; 8'd242: rcp256_lut = 24'h839943; 8'd243: rcp256_lut = 24'h835644;
-            8'd244: rcp256_lut = 24'h831243; 8'd245: rcp256_lut = 24'h82CF42; 8'd246: rcp256_lut = 24'h828D43; 8'd247: rcp256_lut = 24'h824A42;
-            8'd248: rcp256_lut = 24'h820842; 8'd249: rcp256_lut = 24'h81C641; 8'd250: rcp256_lut = 24'h818542; 8'd251: rcp256_lut = 24'h814341;
-            8'd252: rcp256_lut = 24'h810241; 8'd253: rcp256_lut = 24'h80C140; 8'd254: rcp256_lut = 24'h808141; 8'd255: rcp256_lut = 24'h804040;
-        endcase
-    endfunction
-
-    // Combinational Fog Stage-0 pre-decode (feeds reset-free fog_lut_q / fog_d_frac registers)
+    // Combinational Fog Stage-0 pre-decode (feeds RAMB18E2 ROM & reset-free fog_d_frac register)
     wire [23:0]        fog_z_shifted_c = pix_z >> bp_fog_p2[4:0];
     wire signed [25:0] fog_denom_s_c   = $signed({2'b00, bp_fog_p1}) - $signed({2'b00, fog_z_shifted_c});
     wire [4:0]         fog_lz_c        = clz24(fog_denom_s_c[23:0]);
     wire [23:0]        fog_d_norm_c    = fog_denom_s_c[23:0] << fog_lz_c;
+
+    // TEV-1a: 256x24 Reciprocal ROM (1 x RAMB18E2, 0 extra cycles!)
+    tev_rcp256_rom u_tev_rcp256_rom (
+        .clk   (clk),
+        .en    (tst == TEV_IDLE && pix_valid),
+        .addr  (fog_d_norm_c[22:15]),
+        .rdata (fog_lut_q)
+    );
+
+    // TEV-1b: 2048x8 Fog Curve ROM (1 x RAMB18E2, 0 extra cycles!)
+    tev_fog_curve_rom u_tev_fog_curve_rom (
+        .clk   (clk),
+        .en    (fog_pipe_st == 3'd4),
+        .addr  ({bp_fog_p3[23:21], fog_ze_r}),
+        .rdata (fog_factor_q8)
+    );
 
     // Reset-free DSP48E2 fog multiplier pipeline (packs AREG/BREG + PREG cleanly for >162 MHz!)
     always_ff @(posedge clk) begin
@@ -446,7 +533,6 @@ module flipper_gx_tev (
                 fog_ortho_prod <= {1'b1, bp_fog_p0[10:0]} * pix_z;
             end else if ((fog_denom_s_c > 26'sd0) && (bp_fog_p0[18:11] != 8'd0)) begin
                 fog_d_frac <= fog_d_norm_c[14:7];
-                fog_lut_q  <= rcp256_lut(fog_d_norm_c[22:15]);
             end
         end
         if (fog_pipe_st == 3'd1 && !fog_is_ortho) begin
@@ -662,6 +748,14 @@ module flipper_gx_tev (
         end
     endfunction
 
+    // Pure-PL Stage-Mul Bypass: detect when blend multiply output is guaranteed 0 (pass-through/decal) or compare mode
+    wire stg_c_no_mul = (cenv[17:16] == 2'd3) ||
+                        ((cenv[15:12] == 4'd15) && ((cenv[11:8] == 4'd15) || (cenv[7:4] == 4'd15)));
+    wire stg_a_no_mul = (aenv[17:16] == 2'd3) ||
+                        ((aenv[15:13] == 3'd7)  && ((aenv[12:10] == 3'd7) || (aenv[9:7] == 3'd7)));
+    wire stg_skip_mul = stg_c_no_mul && stg_a_no_mul;
+    logic bterm_zero_r;
+
     // Reset-free TEV combiner input registers (no negedge rst_n on DSP48E2 inputs!)
     wire tev_ind_active     = (num_ind_stages != 3'd0) && ({1'b0, ind_bt} < num_ind_stages) &&
                               (ind_mid != 4'd0 || cur_ind_cmd[8:7] != 2'd0);
@@ -674,11 +768,12 @@ module flipper_gx_tev (
 
     always_ff @(posedge clk) begin
         if (tev_load_inputs) begin
-            ca_rgb_r <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
-            cd_r_r   <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
-            aa_r     <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
-            ad_s_r   <= ad_s;
-            cenv_r   <= cenv;   aenv_r   <= aenv;
+            ca_rgb_r     <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
+            cd_r_r       <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
+            aa_r         <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
+            ad_s_r       <= ad_s;
+            cenv_r       <= cenv;   aenv_r   <= aenv;
+            bterm_zero_r <= stg_skip_mul;
         end
     end
 
@@ -693,15 +788,20 @@ module flipper_gx_tev (
         end
     end
 
+    wire [7:0] bt_r = bterm_zero_r ? 8'd0 : bterm_r_raw[15:8];
+    wire [7:0] bt_g = bterm_zero_r ? 8'd0 : bterm_g_raw[15:8];
+    wire [7:0] bt_b = bterm_zero_r ? 8'd0 : bterm_b_raw[15:8];
+    wire [7:0] bt_a = bterm_zero_r ? 8'd0 : bterm_a_raw[15:8];
+
     // Compare mode (bias==3) bypasses bterm_*_raw and uses tev_cmp_clamp with cmp_res_r/g/b & cmp_a_res
     wire signed [11:0] next_r = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_r_r, cc_rgb_r[23:16], cmp_res_r, cenv_r[19])
-                                                       : tev_stage_finish(bterm_r_raw[15:8], cd_r_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+                                                       : tev_stage_finish(bt_r, cd_r_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
     wire signed [11:0] next_g = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_g_r, cc_rgb_r[15:8],  cmp_res_g, cenv_r[19])
-                                                       : tev_stage_finish(bterm_g_raw[15:8], cd_g_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+                                                       : tev_stage_finish(bt_g, cd_g_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
     wire signed [11:0] next_b = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_b_r, cc_rgb_r[7:0],   cmp_res_b, cenv_r[19])
-                                                       : tev_stage_finish(bterm_b_raw[15:8], cd_b_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
+                                                       : tev_stage_finish(bt_b, cd_b_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
     wire signed [11:0] next_a = (aenv_r[17:16] == 2'd3) ? tev_cmp_clamp(ad_s_r, ac_r,            cmp_a_res, aenv_r[19])
-                                                       : tev_stage_finish(bterm_a_raw[15:8], ad_s_r, aenv_r[18], aenv_r[17:16], aenv_r[21:20], aenv_r[19]);
+                                                       : tev_stage_finish(bt_a, ad_s_r, aenv_r[18], aenv_r[17:16], aenv_r[21:20], aenv_r[19]);
 
     // INDTEX 2x3 Matrix Multiply (reset-free DSP48E2 PREG pipeline -> eliminates 6x DPOP-3 combinational DSPs!)
     wire [1:0] ind_m = (ind_mid[1:0] == 2'd0) ? 2'd0 : (ind_mid[1:0] - 2'd1);
@@ -753,167 +853,57 @@ module flipper_gx_tev (
         end
     end
 
-    // Fog helper: convert 20-bit Flipper float {sign[19], exp[18:11], mant[10:0]} * 2^8 to signed Q8
-    function automatic logic signed [15:0] fog_c_to_q8(input logic [19:0] f20);
-        logic [11:0] m;
-        logic signed [9:0] sh;
-        logic [15:0] mag;
-        begin
-            if (f20[18:11] == 8'd0) begin
-                fog_c_to_q8 = 16'sd0;
-            end else begin
-                m  = {1'b1, f20[10:0]};
-                sh = $signed({2'b00, f20[18:11]}) - 10'sd130;
-                if (sh >= 10'sd0)
-                    mag = (sh > 10'sd4) ? 16'd32767 : ({4'd0, m} << sh[3:0]);
-                else
-                    mag = ((-sh) > 10'sd12) ? 16'd0 : ({4'd0, m} >> (-sh));
-                fog_c_to_q8 = f20[19] ? -$signed(mag) : $signed(mag);
-            end
-        end
-    endfunction
+    // Shared output ZTex + Alpha-Test wires (used by both TEV_EXEC no-fog fast-exit and TEV_FINAL!)
+    wire tev_fast_exit_c = (bp_fog_p3[23:21] == 3'd0) && (cenv_r[23:22] == 2'd0) && (aenv_r[23:22] == 2'd0);
+    wire [23:0] out_ztex_c = (bp_ztex_type == 2'd0) ? ({16'd0, l_tex_a} + bp_ztex0) :
+                             (bp_ztex_type == 2'd1) ? ({8'd0,  l_tex_a, l_tex_r} + bp_ztex0) :
+                                                      ({l_tex_a, l_tex_r, l_tex_g} + bp_ztex0);
+    wire [7:0] alpha_test_in_c = (tst == TEV_EXEC) ? clamp8_s12(next_a) : clamp8_s12(ca[0]);
+    wire       ac0_c = alpha_cmp(bp_alpha_test[18:16], alpha_test_in_c, bp_alpha_test[7:0]);
+    wire       ac1_c = alpha_cmp(bp_alpha_test[21:19], alpha_test_in_c, bp_alpha_test[15:8]);
+    wire       apass_c = (bp_alpha_test[23:22] == 2'd0) ? (ac0_c & ac1_c) :
+                         (bp_alpha_test[23:22] == 2'd1) ? (ac0_c | ac1_c) :
+                         (bp_alpha_test[23:22] == 2'd2) ? (ac0_c ^ ac1_c) :
+                                                          ~(ac0_c ^ ac1_c);
 
-    function automatic logic [7:0] fog_apply_curve(input logic [2:0] fsel, input logic [7:0] ze);
-        logic [16:0] sq;
-        logic [7:0]  inv_ze;
-        begin
-            // ze is Q0.8 (scaled by 256); 1 - ze/256 = (256 - ze)/256 clamped to [1..255]
-            inv_ze = (ze == 8'd0) ? 8'd255 : 8'(9'd256 - {1'b0, ze});
-            case (fsel)
-                3'd2: fog_apply_curve = ze;                                   // GX_FOG_LIN
-                3'd4: fog_apply_curve = 8'd255 - exp2_neg8(ze);               // GX_FOG_EXP
-                3'd5: begin
-                    sq = {9'd0, ze} * {9'd0, ze} + 17'd128;
-                    fog_apply_curve = 8'd255 - exp2_neg8(sq[15:8]);
-                end // GX_FOG_EXP2
-                3'd6: fog_apply_curve = exp2_neg8(inv_ze);                    // GX_FOG_BEXP
-                3'd7: begin
-                    sq = {9'd0, inv_ze} * {9'd0, inv_ze} + 17'd128;
-                    fog_apply_curve = exp2_neg8(sq[15:8]);
-                end // GX_FOG_BEXP2
-                default: fog_apply_curve = 8'd0;
-            endcase
-        end
-    endfunction
-
-    integer     idx2;
-    logic [7:0] fin_r, fin_g, fin_b, fin_a;
-    logic       ac0, ac1, apass;
-    logic [2:0] iref_map, iref_tc;
-    logic [3:0] iref_ss, iref_ts;
-    logic signed [23:0] cur_du, cur_dv;
-    logic signed [9:0] f_sh;
-    logic signed [15:0] az_q8, ze_s;
-
+    // Block 1: Control / FSM / Valid / Texture Latch Registers (async reset)
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             tst            <= TEV_IDLE;
             stg            <= 4'd0;
             out_valid      <= 1'b0;
             out_alpha_pass <= 1'b1;
-            out_r <= 8'd0; out_g <= 8'd0; out_b <= 8'd0; out_a <= 8'd255;
-            out_ztex <= 24'd0;
-            l_ras0_r <= 0; l_ras0_g <= 0; l_ras0_b <= 0; l_ras0_a <= 0;
-            l_ras1_r <= 0; l_ras1_g <= 0; l_ras1_b <= 0; l_ras1_a <= 0;
             l_tex_r <= 8'hFF; l_tex_g <= 8'hFF; l_tex_b <= 8'hFF; l_tex_a <= 8'hFF;
-            l_u <= '0; l_v <= '0; l_lod <= '0; l_z <= 24'd0;
-            tex_req_valid <= 1'b0;
-            tex_req_map   <= 3'd0;
-            tex_req_u     <= 24'sd0;
-            tex_req_v     <= 24'sd0;
-            tex_req_lod   <= 4'd0;
-            tex_valid_cur <= 1'b0;
-            tex_map_cur   <= 3'd0;
-            tex_coord_cur <= 3'd0;
-            tex_was_ind   <= 1'b0;
-            ind_du_prev <= 24'sd0; ind_dv_prev <= 24'sd0; ind_bump_a <= 8'd0;
-            fog_pipe_st <= 3'd0; fog_is_ortho <= 1'b0; fog_special <= 2'd0;
-            fog_lz <= 5'd0; fog_c_q8 <= 16'sd0; fog_ze_r <= 8'd0;
-            fog_factor_q8 <= 8'd0;
-            for (idx2 = 0; idx2 < 4; idx2 = idx2 + 1) begin
-                cr[idx2] <= 0; cg[idx2] <= 0; cb[idx2] <= 0; ca[idx2] <= 0;
-            end
+            tex_req_valid  <= 1'b0;
+            tex_valid_cur  <= 1'b0;
+            tex_map_cur    <= 3'd0;
+            tex_coord_cur  <= 3'd0;
+            tex_was_ind    <= 1'b0;
+            fog_pipe_st    <= 3'd0;
+            fog_is_ortho   <= 1'b0;
+            fog_special    <= 2'd0;
         end else begin
             out_valid     <= 1'b0;
             tex_req_valid <= 1'b0;
 
-            // ---- Concurrent Pipelined LUT + DSP48E2 GX Fog Engine (runs in parallel with TEV!) ----
+            // ---- Concurrent Fog Pipeline Control (runs in parallel with TEV!) ----
             if (fog_pipe_st == 3'd1) begin
-                if (fog_is_ortho) begin
-                    if (fog_special == 2'd2) begin
-                        az_q8 = 16'sd0;
-                    end else begin
-                        f_sh = $signed({2'b00, bp_fog_p0[18:11]}) - 10'sd134;
-                        if (f_sh >= 10'sd0)
-                            az_q8 = (f_sh > 10'sd10) ? 16'sd32767 : $signed(16'(fog_ortho_prod[35:20] << f_sh[3:0]));
-                        else
-                            az_q8 = ((-f_sh) > 10'sd16) ? 16'sd0 : $signed(16'(fog_ortho_prod[35:20] >> (-f_sh)));
-                        if (bp_fog_p0[19]) az_q8 = -az_q8;
-                    end
-                    ze_s        = az_q8 - fog_c_q8;
-                    fog_ze_r   <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
-                    fog_pipe_st <= 3'd4;
-                end else begin
-                    // Perspective S1: reset-free fog_rcp16_r completes in sync block above
-                    fog_pipe_st <= 3'd2;
-                end
+                fog_pipe_st <= fog_is_ortho ? 3'd4 : 3'd2;
             end else if (fog_pipe_st == 3'd2) begin
-                // Perspective S2: reset-free DSP48E2 PREG fog_persp_prod completes in sync block above
                 fog_pipe_st <= 3'd3;
             end else if (fog_pipe_st == 3'd3) begin
-                // Perspective S3: shift + subtract C + clamp to 8-bit fog_ze_r
-                if (fog_special == 2'd2) begin
-                    ze_s = -fog_c_q8;
-                end else begin
-                    f_sh = $signed({2'b00, bp_fog_p0[18:11]}) + $signed({5'b00000, fog_lz}) - 10'sd145;
-                    if (f_sh >= 10'sd0) begin
-                        if (f_sh > 10'sd15 || (({4'd0, fog_persp_prod} << f_sh[3:0]) >= 32'd32767))
-                            az_q8 = 16'sd32767;
-                        else
-                            az_q8 = $signed(16'(fog_persp_prod << f_sh[3:0]));
-                    end else begin
-                        if ((-f_sh) > 10'sd28)
-                            az_q8 = 16'sd0;
-                        else if ((fog_persp_prod >> (-f_sh)) >= 28'd32767)
-                            az_q8 = 16'sd32767;
-                        else
-                            az_q8 = $signed(16'(fog_persp_prod >> (-f_sh)));
-                    end
-                    if (bp_fog_p0[19]) az_q8 = -az_q8;
-                    ze_s = az_q8 - fog_c_q8;
-                end
-                fog_ze_r    <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
                 fog_pipe_st <= 3'd4;
             end else if (fog_pipe_st == 3'd4) begin
-                // S4 (shared ortho & perspective): apply fog curve LUT
-                fog_factor_q8 <= fog_apply_curve(bp_fog_p3[23:21], fog_ze_r);
-                fog_pipe_st   <= 3'd5;
+                // TEV-1b: u_tev_fog_curve_rom reads fog_factor_q8 synchronously on this edge!
+                fog_pipe_st <= 3'd5;
             end
 
             case (tst)
                 TEV_IDLE: begin
                     if (pix_valid) begin
-                        l_ras0_r <= ras_r;  l_ras0_g <= ras_g;  l_ras0_b <= ras_b;  l_ras0_a <= ras_a;
-                        l_ras1_r <= ras1_r; l_ras1_g <= ras1_g; l_ras1_b <= ras1_b; l_ras1_a <= ras1_a;
-                        l_u      <= pix_u_texel;
-                        l_v      <= pix_v_texel;
-                        l_lod    <= pix_lod;
-                        l_z      <= pix_z;
                         tex_valid_cur <= 1'b0;
                         tex_was_ind   <= 1'b0;
-                        ind_du_prev   <= 24'sd0;
-                        ind_dv_prev   <= 24'sd0;
-                        ind_bump_a    <= 8'd0;
-                        fog_factor_q8 <= 8'd0;
-                        for (idx2 = 0; idx2 < 4; idx2 = idx2 + 1) begin
-                            cr[idx2] <= creg_init_r[idx2];
-                            cg[idx2] <= creg_init_g[idx2];
-                            cb[idx2] <= creg_init_b[idx2];
-                            ca[idx2] <= creg_init_a[idx2];
-                        end
-                        // Launch concurrent Fog Stage 0 immediately on pix_valid!
                         if (bp_fog_p3[23:21] != 3'd0) begin
-                            fog_c_q8     <= fog_c_to_q8(bp_fog_p3[19:0]);
                             fog_is_ortho <= bp_fog_p3[20];
                             if (bp_fog_p3[20]) begin
                                 fog_special <= (bp_fog_p0[18:11] == 8'd0) ? 2'd2 : 2'd0;
@@ -921,13 +911,11 @@ module flipper_gx_tev (
                             end else begin
                                 if (fog_denom_s_c <= 26'sd0) begin
                                     fog_special <= 2'd1;
-                                    fog_ze_r    <= 8'd255;
                                     fog_pipe_st <= 3'd4;
                                 end else if (bp_fog_p0[18:11] == 8'd0) begin
                                     fog_special <= 2'd2;
                                     fog_pipe_st <= 3'd3;
                                 end else begin
-                                    fog_lz      <= fog_lz_c;
                                     fog_special <= 2'd0;
                                     fog_pipe_st <= 3'd1;
                                 end
@@ -940,80 +928,43 @@ module flipper_gx_tev (
                     end
                 end
 
-                // Collapsed Check-Tex + Load-In: skips TEV_LOAD_IN whenever no texture fetch is required!
+                // Collapsed Check-Tex + Load-In + Zero-Bterm Skip
                 TEV_CHECK_TEX: begin
                     if (stg_tex_en) begin
                         if (tev_ind_active) begin
-                            case (ind_bt)
-                                2'd0: begin iref_map = ras1_iref[2:0];   iref_tc = ras1_iref[5:3];   iref_ss = ras1_ss0[3:0];   iref_ts = ras1_ss0[7:4];   end
-                                2'd1: begin iref_map = ras1_iref[8:6];   iref_tc = ras1_iref[11:9];  iref_ss = ras1_ss0[11:8];  iref_ts = ras1_ss0[15:12]; end
-                                2'd2: begin iref_map = ras1_iref[14:12]; iref_tc = ras1_iref[17:15]; iref_ss = ras1_ss1[3:0];   iref_ts = ras1_ss1[7:4];   end
-                                2'd3: begin iref_map = ras1_iref[20:18]; iref_tc = ras1_iref[23:21]; iref_ss = ras1_ss1[11:8];  iref_ts = ras1_ss1[15:12]; end
-                            endcase
                             tex_req_valid <= 1'b1;
-                            tex_req_map   <= iref_map;
-                            tex_req_u     <= $signed(l_u[iref_tc]) >>> iref_ss;
-                            tex_req_v     <= $signed(l_v[iref_tc]) >>> iref_ts;
-                            tex_req_lod   <= 4'd0;
                             tst           <= TEV_WAIT_IND;
                         end else if ((num_ind_stages != 3'd0) && cur_ind_cmd[20]) begin
                             tex_req_valid <= 1'b1;
-                            tex_req_map   <= stg_tex_map;
-                            tex_req_u     <= $signed(l_u[stg_tex_tc]) + ind_du_prev;
-                            tex_req_v     <= $signed(l_v[stg_tex_tc]) + ind_dv_prev;
-                            tex_req_lod   <= l_lod[stg_tex_tc];
                             tex_map_cur   <= stg_tex_map;
                             tex_coord_cur <= stg_tex_tc;
                             tex_was_ind   <= 1'b1;
                             tst           <= TEV_WAIT_TEX;
                         end else if (!tex_valid_cur || (tex_map_cur != stg_tex_map) || (tex_coord_cur != stg_tex_tc) || tex_was_ind) begin
                             tex_req_valid <= 1'b1;
-                            tex_req_map   <= stg_tex_map;
-                            tex_req_u     <= $signed(l_u[stg_tex_tc]);
-                            tex_req_v     <= $signed(l_v[stg_tex_tc]);
-                            tex_req_lod   <= l_lod[stg_tex_tc];
                             tex_map_cur   <= stg_tex_map;
                             tex_coord_cur <= stg_tex_tc;
                             tex_was_ind   <= 1'b0;
                             tst           <= TEV_WAIT_TEX;
                         end else begin
-                            // Cached texel hit: reset-free block latches combiner inputs -> straight to TEV_MUL!
-                            tst <= TEV_MUL;
+                            tst <= stg_skip_mul ? TEV_EXEC : TEV_MUL;
                         end
                     end else begin
-                        // Untextured stage: reset-free block latches combiner inputs -> straight to TEV_MUL!
-                        tst <= TEV_MUL;
+                        tst <= stg_skip_mul ? TEV_EXEC : TEV_MUL;
                     end
                 end
 
                 TEV_WAIT_IND: begin
-                    if (tex_resp_valid) begin
-                        // Reset-free block latches ind_s/t/u_val on this edge!
-                        case (cur_ind_cmd[8:7])
-                            2'd1: ind_bump_a <= tex_resp_a;
-                            2'd2: ind_bump_a <= tex_resp_b;
-                            2'd3: ind_bump_a <= tex_resp_g;
-                            default: ind_bump_a <= 8'd0;
-                        endcase
+                    if (tex_resp_valid)
                         tst <= TEV_IND_MUL;
-                    end
                 end
 
                 TEV_IND_MUL: begin
-                    // Reset-free DSP48E2 PREG block latches all 6 INDTEX matrix products on this edge!
                     tst <= TEV_IND_CALC;
                 end
 
                 TEV_IND_CALC: begin
-                    cur_du = ind_du_c + (cur_ind_cmd[20] ? ind_du_prev : 24'sd0);
-                    cur_dv = ind_dv_c + (cur_ind_cmd[20] ? ind_dv_prev : 24'sd0);
-                    ind_du_prev   <= cur_du;
-                    ind_dv_prev   <= cur_dv;
                     tex_req_valid <= 1'b1;
-                    tex_req_map   <= stg_tex_map;
-                    tex_req_u     <= $signed(l_u[stg_tex_tc]) + cur_du;
-                    tex_req_v     <= $signed(l_v[stg_tex_tc]) + cur_dv;
-                    tex_req_lod   <= l_lod[stg_tex_tc];
                     tex_map_cur   <= stg_tex_map;
                     tex_coord_cur <= stg_tex_tc;
                     tex_was_ind   <= 1'b1;
@@ -1032,27 +983,26 @@ module flipper_gx_tev (
                 end
 
                 TEV_LOAD_IN: begin
-                    // Reset-free block latches combiner inputs on this edge!
-                    tst <= TEV_MUL;
+                    tst <= stg_skip_mul ? TEV_EXEC : TEV_MUL;
                 end
 
                 TEV_MUL: begin
-                    // Reset-free DSP48E2 PREG block latches bterm_*_raw on this edge!
                     tst <= TEV_EXEC;
                 end
 
                 TEV_EXEC: begin
-                    cr[cenv_r[23:22]] <= next_r;
-                    cg[cenv_r[23:22]] <= next_g;
-                    cb[cenv_r[23:22]] <= next_b;
-                    ca[aenv_r[23:22]] <= next_a;
-
                     if (stg == num_stages_m1) begin
-                        // Fog runs concurrently: fog_pipe_st==4 completes fog_factor_q8 on this edge, ==5 already done!
-                        if (fog_pipe_st >= 3'd4)
+                        if (tev_fast_exit_c) begin
+                            // Unfogged final PREV stage: emit directly from TEV_EXEC (-1 cycle/pixel!)
+                            fog_pipe_st    <= 3'd0;
+                            out_alpha_pass <= apass_c;
+                            out_valid      <= 1'b1;
+                            tst            <= TEV_IDLE;
+                        end else if (fog_pipe_st >= 3'd4) begin
                             tst <= TEV_FINAL;
-                        else
+                        end else begin
                             tst <= TEV_FOG_WAIT;
+                        end
                     end else begin
                         stg <= stg + 4'd1;
                         tst <= TEV_CHECK_TEX;
@@ -1065,43 +1015,173 @@ module flipper_gx_tev (
                 end
 
                 TEV_FINAL: begin
-                    fog_pipe_st <= 3'd0;
-                    fin_r = clamp8_s12(cr[0]);
-                    fin_g = clamp8_s12(cg[0]);
-                    fin_b = clamp8_s12(cb[0]);
-                    fin_a = clamp8_s12(ca[0]);
-                    if (bp_fog_p3[23:21] != 3'd0) begin
-                        out_r <= fog_blend8(fin_r, bp_fog_col[23:16], fog_factor_q8);
-                        out_g <= fog_blend8(fin_g, bp_fog_col[15:8],  fog_factor_q8);
-                        out_b <= fog_blend8(fin_b, bp_fog_col[7:0],   fog_factor_q8);
-                    end else begin
-                        out_r <= fin_r;
-                        out_g <= fin_g;
-                        out_b <= fin_b;
-                    end
-                    out_a <= fin_a;
-
-                    case (bp_ztex_type)
-                        2'd0:   out_ztex <= {16'd0, l_tex_a} + bp_ztex0;
-                        2'd1:   out_ztex <= {8'd0,  l_tex_a, l_tex_r} + bp_ztex0;
-                        default: out_ztex <= {l_tex_a, l_tex_r, l_tex_g} + bp_ztex0;
-                    endcase
-
-                    ac0 = alpha_cmp(bp_alpha_test[18:16], fin_a, bp_alpha_test[7:0]);
-                    ac1 = alpha_cmp(bp_alpha_test[21:19], fin_a, bp_alpha_test[15:8]);
-                    case (bp_alpha_test[23:22])
-                        2'd0: apass = ac0 & ac1;
-                        2'd1: apass = ac0 | ac1;
-                        2'd2: apass = ac0 ^ ac1;
-                        2'd3: apass = ~(ac0 ^ ac1);
-                    endcase
-                    out_alpha_pass <= apass;
+                    fog_pipe_st    <= 3'd0;
+                    out_alpha_pass <= apass_c;
                     out_valid      <= 1'b1;
                     tst            <= TEV_IDLE;
                 end
                 default: tst <= TEV_IDLE;
             endcase
         end
+    end
+
+    // Block 2: Reset-Free Datapath Registers (~876 FFs stripped of async reset!)
+    always_ff @(posedge clk) begin
+        integer             idx2;
+        logic [7:0]         fin_r, fin_g, fin_b, fin_a;
+        logic [2:0]         iref_map, iref_tc;
+        logic [3:0]         iref_ss, iref_ts;
+        logic signed [23:0] cur_du, cur_dv;
+        logic signed [9:0]  f_sh;
+        logic signed [15:0] az_q8, ze_s;
+
+        // ---- Concurrent Fog Datapath ----
+        if (fog_pipe_st == 3'd1 && fog_is_ortho) begin
+            if (fog_special == 2'd2) begin
+                az_q8 = 16'sd0;
+            end else begin
+                f_sh = $signed({2'b00, bp_fog_p0[18:11]}) - 10'sd134;
+                if (f_sh >= 10'sd0)
+                    az_q8 = (f_sh > 10'sd10) ? 16'sd32767 : $signed(16'(fog_ortho_prod[35:20] << f_sh[3:0]));
+                else
+                    az_q8 = ((-f_sh) > 10'sd16) ? 16'sd0 : $signed(16'(fog_ortho_prod[35:20] >> (-f_sh)));
+                if (bp_fog_p0[19]) az_q8 = -az_q8;
+            end
+            ze_s      = az_q8 - fog_c_q8;
+            fog_ze_r <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
+        end else if (fog_pipe_st == 3'd3) begin
+            if (fog_special == 2'd2) begin
+                ze_s = -fog_c_q8;
+            end else begin
+                f_sh = $signed({2'b00, bp_fog_p0[18:11]}) + $signed({5'b00000, fog_lz}) - 10'sd145;
+                if (f_sh >= 10'sd0) begin
+                    if (f_sh > 10'sd15 || (({4'd0, fog_persp_prod} << f_sh[3:0]) >= 32'd32767))
+                        az_q8 = 16'sd32767;
+                    else
+                        az_q8 = $signed(16'(fog_persp_prod << f_sh[3:0]));
+                end else begin
+                    if ((-f_sh) > 10'sd28)
+                        az_q8 = 16'sd0;
+                    else if ((fog_persp_prod >> (-f_sh)) >= 28'd32767)
+                        az_q8 = 16'sd32767;
+                    else
+                        az_q8 = $signed(16'(fog_persp_prod >> (-f_sh)));
+                end
+                if (bp_fog_p0[19]) az_q8 = -az_q8;
+                ze_s = az_q8 - fog_c_q8;
+            end
+            fog_ze_r <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
+        end
+
+        case (tst)
+            TEV_IDLE: begin
+                if (pix_valid) begin
+                    l_ras0_r <= ras_r;  l_ras0_g <= ras_g;  l_ras0_b <= ras_b;  l_ras0_a <= ras_a;
+                    l_ras1_r <= ras1_r; l_ras1_g <= ras1_g; l_ras1_b <= ras1_b; l_ras1_a <= ras1_a;
+                    l_u      <= pix_u_texel;
+                    l_v      <= pix_v_texel;
+                    l_lod    <= pix_lod;
+                    l_z      <= pix_z;
+                    ind_du_prev <= 24'sd0;
+                    ind_dv_prev <= 24'sd0;
+                    ind_bump_a  <= 8'd0;
+                    for (idx2 = 0; idx2 < 4; idx2 = idx2 + 1) begin
+                        cr[idx2] <= creg_init_r[idx2];
+                        cg[idx2] <= creg_init_g[idx2];
+                        cb[idx2] <= creg_init_b[idx2];
+                        ca[idx2] <= creg_init_a[idx2];
+                    end
+                    if (bp_fog_p3[23:21] != 3'd0 && !bp_fog_p3[20]) begin
+                        if (fog_denom_s_c <= 26'sd0)
+                            fog_ze_r <= 8'd255;
+                        else if (bp_fog_p0[18:11] != 8'd0)
+                            fog_lz <= fog_lz_c;
+                    end
+                end
+            end
+
+            TEV_CHECK_TEX: begin
+                if (stg_tex_en) begin
+                    if (tev_ind_active) begin
+                        case (ind_bt)
+                            2'd0: begin iref_map = ras1_iref[2:0];   iref_tc = ras1_iref[5:3];   iref_ss = ras1_ss0[3:0];   iref_ts = ras1_ss0[7:4];   end
+                            2'd1: begin iref_map = ras1_iref[8:6];   iref_tc = ras1_iref[11:9];  iref_ss = ras1_ss0[11:8];  iref_ts = ras1_ss0[15:12]; end
+                            2'd2: begin iref_map = ras1_iref[14:12]; iref_tc = ras1_iref[17:15]; iref_ss = ras1_ss1[3:0];   iref_ts = ras1_ss1[7:4];   end
+                            2'd3: begin iref_map = ras1_iref[20:18]; iref_tc = ras1_iref[23:21]; iref_ss = ras1_ss1[11:8];  iref_ts = ras1_ss1[15:12]; end
+                        endcase
+                        tex_req_map <= iref_map;
+                        tex_req_u   <= $signed(l_u[iref_tc]) >>> iref_ss;
+                        tex_req_v   <= $signed(l_v[iref_tc]) >>> iref_ts;
+                        tex_req_lod <= 4'd0;
+                    end else if ((num_ind_stages != 3'd0) && cur_ind_cmd[20]) begin
+                        tex_req_map <= stg_tex_map;
+                        tex_req_u   <= $signed(l_u[stg_tex_tc]) + ind_du_prev;
+                        tex_req_v   <= $signed(l_v[stg_tex_tc]) + ind_dv_prev;
+                        tex_req_lod <= l_lod[stg_tex_tc];
+                    end else if (!tex_valid_cur || (tex_map_cur != stg_tex_map) || (tex_coord_cur != stg_tex_tc) || tex_was_ind) begin
+                        tex_req_map <= stg_tex_map;
+                        tex_req_u   <= $signed(l_u[stg_tex_tc]);
+                        tex_req_v   <= $signed(l_v[stg_tex_tc]);
+                        tex_req_lod <= l_lod[stg_tex_tc];
+                    end
+                end
+            end
+
+            TEV_WAIT_IND: begin
+                if (tex_resp_valid) begin
+                    case (cur_ind_cmd[8:7])
+                        2'd1: ind_bump_a <= tex_resp_a;
+                        2'd2: ind_bump_a <= tex_resp_b;
+                        2'd3: ind_bump_a <= tex_resp_g;
+                        default: ind_bump_a <= 8'd0;
+                    endcase
+                end
+            end
+
+            TEV_IND_CALC: begin
+                cur_du = ind_du_c + (cur_ind_cmd[20] ? ind_du_prev : 24'sd0);
+                cur_dv = ind_dv_c + (cur_ind_cmd[20] ? ind_dv_prev : 24'sd0);
+                ind_du_prev <= cur_du;
+                ind_dv_prev <= cur_dv;
+                tex_req_map <= stg_tex_map;
+                tex_req_u   <= $signed(l_u[stg_tex_tc]) + cur_du;
+                tex_req_v   <= $signed(l_v[stg_tex_tc]) + cur_dv;
+                tex_req_lod <= l_lod[stg_tex_tc];
+            end
+
+            TEV_EXEC: begin
+                cr[cenv_r[23:22]] <= next_r;
+                cg[cenv_r[23:22]] <= next_g;
+                cb[cenv_r[23:22]] <= next_b;
+                ca[aenv_r[23:22]] <= next_a;
+                if ((stg == num_stages_m1) && tev_fast_exit_c) begin
+                    out_r    <= clamp8_s12(next_r);
+                    out_g    <= clamp8_s12(next_g);
+                    out_b    <= clamp8_s12(next_b);
+                    out_a    <= clamp8_s12(next_a);
+                    out_ztex <= out_ztex_c;
+                end
+            end
+
+            TEV_FINAL: begin
+                fin_r = clamp8_s12(cr[0]);
+                fin_g = clamp8_s12(cg[0]);
+                fin_b = clamp8_s12(cb[0]);
+                fin_a = clamp8_s12(ca[0]);
+                if (bp_fog_p3[23:21] != 3'd0) begin
+                    out_r <= fog_blend8(fin_r, bp_fog_col[23:16], fog_factor_q8);
+                    out_g <= fog_blend8(fin_g, bp_fog_col[15:8],  fog_factor_q8);
+                    out_b <= fog_blend8(fin_b, bp_fog_col[7:0],   fog_factor_q8);
+                end else begin
+                    out_r <= fin_r;
+                    out_g <= fin_g;
+                    out_b <= fin_b;
+                end
+                out_a    <= fin_a;
+                out_ztex <= out_ztex_c;
+            end
+            default: ;
+        endcase
     end
 
     assign dbg_tev_st = tst;
