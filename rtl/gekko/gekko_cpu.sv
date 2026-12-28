@@ -639,6 +639,9 @@ module gekko_cpu
         end else if (dc_dirty_re) begin
             dc_dirty_byp_v0 <= dc_dirty_we_en && dc_dirty_we[0] && (dc_dirty_waddr == dc_dirty_raddr);
             dc_dirty_byp_v1 <= dc_dirty_we_en && dc_dirty_we[1] && (dc_dirty_waddr == dc_dirty_raddr);
+        end else if (dc_dirty_we_en && (dc_dirty_waddr == dc_dirty_rd_addr_q)) begin
+            if (dc_dirty_we[0]) dc_dirty_byp_v0 <= 1'b1;
+            if (dc_dirty_we[1]) dc_dirty_byp_v1 <= 1'b1;
         end
     end
     always_ff @(posedge clk) begin
@@ -646,6 +649,9 @@ module gekko_cpu
             dc_dirty_rd_addr_q <= dc_dirty_raddr;
             dc_dirty_byp_d0    <= dc_dirty_wdata[7:0];
             dc_dirty_byp_d1    <= dc_dirty_wdata[15:8];
+        end else if (dc_dirty_we_en && (dc_dirty_waddr == dc_dirty_rd_addr_q)) begin
+            if (dc_dirty_we[0]) dc_dirty_byp_d0 <= dc_dirty_wdata[7:0];
+            if (dc_dirty_we[1]) dc_dirty_byp_d1 <= dc_dirty_wdata[15:8];
         end
     end
 
@@ -2202,7 +2208,7 @@ module gekko_cpu
                               ((ex_spr_n >= 10'd528 && ex_spr_n <= 10'd535) ||
                                (ex_spr_n == 10'd1008 && ex_val_rs[11])));
     assign ic_clear_all    = btb_inval_all;
-    assign dc_clear_all    = cache_inval_all;
+    assign dc_clear_all    = 1'b0; // WB L1 D$ must NEVER flash-drop dirty lines on L2 snoop overflow (Port B snoops 1/cyc)
     assign btb_upd_valid   = ex_fire && !ex_fp_trap && ((ex_cls == CLS_BR) || ex_smc_mispred);
     assign btb_upd_is_br   = (ex_cls == CLS_BR);
     assign btb_upd_is_call = ex_br_is_call;

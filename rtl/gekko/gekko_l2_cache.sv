@@ -286,8 +286,9 @@ module gekko_l2_cache #(
     // prior tags become invalid in 1 cycle; scrubs BRAM only on 15->1 wrap).
     logic [3:0]  l2_epoch = 4'd0;
     logic        rst_bump_pend;
+    logic        l2_epoch_bump_ovf;
     always_ff @(posedge clk) begin
-        if (rst_n && rst_bump_pend) begin
+        if (rst_n && (rst_bump_pend || l2_epoch_bump_ovf)) begin
             if (l2_epoch == 4'd15) l2_epoch <= 4'd1;
             else                   l2_epoch <= l2_epoch + 4'd1;
         end
@@ -327,6 +328,8 @@ module gekko_l2_cache #(
     // =========================================================================
     wire inv32_pending = !inv32_empty || inv32_ovf_sweep || cpu_inval_en;
     wire sweep_pending = di_inv_pend || snoop_ovf_sweep || di_inval_req;
+    assign l2_epoch_bump_ovf = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !l2_upd_pend &&
+                               !inv32_pending && !di_inv_pend && snoop_ovf_sweep;
     wire idle_clear_for_cpu = (st == L2_IDLE) && !rst_bump_pend && !inv32_pending && !sweep_pending;
 
     // Pop 1 entry from inv32_fifo (after PW drain and pipeline idle)
@@ -690,14 +693,22 @@ module gekko_l2_cache #(
                     end else if (!snoop_chk_pend && !l2_upd_pend && !inv32_pending && (di_inv_pend || snoop_ovf_sweep)) begin
                         if (!di_inv_pend && snoop_ovf_sweep) begin
                             snoop_ovf_sweep <= 1'b0;
-                            di_inv_pa       <= 20'd0;
-                            di_inv_rem      <= 20'd8192;
-                            di_inv_all_r    <= 1'b1;
-                            di_inv_is_di    <= 1'b0;
-                            di_inv_pend     <= 1'b1;
+                            snoop_cnt       <= 6'd0;
+                            snoop_rptr      <= snoop_push ? (snoop_wptr + 5'd1) : snoop_wptr;
                             di_ic_inval_all <= 1'b1;
+                            if (l2_epoch == 4'd15) begin
+                                di_inv_pa    <= 20'd0;
+                                di_inv_rem   <= 20'd8192;
+                                di_inv_all_r <= 1'b1;
+                                di_inv_is_di <= 1'b0;
+                                di_inv_pend  <= 1'b1;
+                                st           <= L2_DI_INVAL;
+                            end else begin
+                                st           <= L2_IDLE;
+                            end
+                        end else begin
+                            st <= L2_DI_INVAL;
                         end
-                        st <= L2_DI_INVAL;
                     end else begin
                         if (snoop_pop) begin
                             snoop_chk_pend <= 1'b1;
