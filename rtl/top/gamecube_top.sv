@@ -427,7 +427,7 @@ module gamecube_top
         (mmio_addr16[15:10] == 6'b0110_10) || // EXI
         (mmio_addr16[15:10] == 6'b0110_11)    // AI
     );
-    wire mmio_posted_ok = !mmio_is_dma_kick || !l2_wr_posted;
+    wire mmio_posted_ok = !mmio_is_dma_kick || (!l2_wr_posted && !mi_gx_wr_outstanding);
 
     // Drive sub-block requests cleanly (1 cycle for 32-bit/16-bit native; 2 cycles for 32-bit on 16-bit block)
     always_comb begin

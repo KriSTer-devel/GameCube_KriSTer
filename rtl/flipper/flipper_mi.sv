@@ -379,7 +379,11 @@ module flipper_mi #(
     //   - Pipelined AXI4 Writes (up to 8 outstanding BVALIDs -> 1 store / 2 cyc!)
     //   - 32-Byte ARLEN=3 Cache-Line Burst Reads (4 x 64-bit beats -> 5x faster refills!)
     // =========================================================================
-    axi_st_t     cpu_st;
+    // Cross-port AXI4 BVALID write-ordering signals (prevent cross-port RAW/WAW before BVALID!)
+    axi_st_t     cpu_st, gx_st, dma_st;
+    logic [3:0]  gx_b_cnt;  // Up to 8 outstanding posted writes on HP2!
+    logic [3:0]  gx_snoop_pend_cnt;
+    wire         dma_wr_outstanding = (dma_st == A_AW_W) || (dma_st == A_B);
     logic [24:0] cpu_lat_addr;
     logic [2:0]  cpu_lat_size;
     logic [31:0] cpu_lat_wdata;
@@ -464,7 +468,7 @@ module flipper_mi #(
                         is_split_w = ({1'b0, cpu_addr[2:0]} + {1'b0, cpu_size}) > 4'd8;
                         if (cpu_we) begin
                             // Pipelined write accept: allow up to 8 outstanding BVALIDs (7 if split)
-                            if (cpu_b_cnt < (is_split_w ? 4'd7 : 4'd8)) begin
+                            if ((cpu_b_cnt < (is_split_w ? 4'd7 : 4'd8)) && !gx_wr_outstanding && !dma_wr_outstanding) begin
                                 cpu_lat_addr  <= cpu_addr;
                                 cpu_lat_size  <= cpu_size;
                                 cpu_lat_wdata <= cpu_wdata;
@@ -482,7 +486,7 @@ module flipper_mi #(
                             end
                         end else begin
                             // Address-CAM RAW hazard check: only wait if read overlaps an outstanding HP0 write line!
-                            if (!cpu_raw_hazard) begin
+                            if (!cpu_raw_hazard && !gx_wr_outstanding && !dma_wr_outstanding) begin
                                 cpu_lat_addr  <= cpu_addr;
                                 cpu_lat_size  <= cpu_size;
                                 cpu_lat_split <= is_split_w;
@@ -614,7 +618,6 @@ module flipper_mi #(
         end
     endfunction
 
-    axi_st_t      gx_st;
     logic [1:0]   gx_master; // 0=VI, 1=GX_COPY/WGP, 2=GX_RD
     logic [24:0]  gx_lat_addr;
     logic [2:0]   gx_lat_size;
@@ -626,7 +629,6 @@ module flipper_mi #(
     logic         gx_lat_split, gx_beat2;
     logic [63:0]  gx_beat1_rdata;
     logic         gx_aw_done, gx_w_done;
-    logic [3:0]   gx_b_cnt; // Up to 8 outstanding posted writes on HP2!
     logic [127:0] gx_w128;
     logic [15:0]  gx_s16;
     logic [31:0]  gx_rd_final;
@@ -636,7 +638,6 @@ module flipper_mi #(
     logic        gx_b_meta_burst [0:7];
     logic [21:0] gx_b_meta_addr  [0:7]; // PA[24:3] (8-byte slot base)
     logic [2:0]  gx_b_wptr, gx_b_sptr;
-    logic [3:0]  gx_snoop_pend_cnt;     // Committed writes awaiting snoop emission
     logic [1:0]  gx_snoop_sub;          // 0..3 sub-slot index for 32B burst snoop
 
     assign m_axi_gx_bready   = 1'b1; // Always ready to retire posted HP2 BVALID asynchronously!
@@ -698,7 +699,7 @@ module flipper_mi #(
             case (gx_st)
                 A_IDLE: begin
                     gx_beat2 <= 1'b0;
-                    if (!axi_quiesce && vi_req && !vi_ready && (gx_b_cnt == 4'd0)) begin
+                    if (!axi_quiesce && vi_req && !vi_ready && (gx_b_cnt == 4'd0) && !cpu_wr_outstanding && !dma_wr_outstanding) begin
                         gx_master        <= 2'd0;
                         gx_lat_addr      <= vi_addr;
                         gx_lat_size      <= 3'd4;
@@ -713,7 +714,7 @@ module flipper_mi #(
                         is_burst_w = gx_we && gx_burst && (gx_addr[4:0] == 5'd0);
                         is_split_w = !is_burst_w && (({1'b0, gx_addr[2:0]} + 4'd4) > 4'd8);
                         if (gx_we) begin
-                            if (gx_meta_used < (is_split_w ? 5'd7 : 5'd8)) begin
+                            if ((gx_meta_used < (is_split_w ? 5'd7 : 5'd8)) && !cpu_wr_outstanding && !dma_wr_outstanding) begin
                                 gx_master       <= 2'd1;
                                 gx_lat_addr     <= gx_addr;
                                 gx_lat_size     <= 3'd4;
@@ -746,7 +747,7 @@ module flipper_mi #(
                                 end
                                 gx_st <= A_AW_W;
                             end
-                        end else if (gx_b_cnt == 4'd0) begin
+                        end else if ((gx_b_cnt == 4'd0) && !cpu_wr_outstanding && !dma_wr_outstanding) begin
                             gx_master        <= 2'd1;
                             gx_lat_addr      <= gx_addr;
                             gx_lat_size      <= 3'd4;
@@ -757,7 +758,7 @@ module flipper_mi #(
                             m_axi_gx_arvalid <= 1'b1;
                             gx_st            <= A_AR;
                         end
-                    end else if (!axi_quiesce && gx_rd_req && !gx_rd_ready && (gx_b_cnt == 4'd0)) begin
+                    end else if (!axi_quiesce && gx_rd_req && !gx_rd_ready && (gx_b_cnt == 4'd0) && !cpu_wr_outstanding && !dma_wr_outstanding) begin
                         logic is_burst_r, is_split_r;
                         is_burst_r       = gx_rd_burst && (gx_rd_addr[4:0] == 5'd0);
                         is_split_r       = !is_burst_r && (({1'b0, gx_rd_addr[2:0]} + {1'b0, gx_rd_size}) > 4'd8);
@@ -883,7 +884,6 @@ module flipper_mi #(
     // =========================================================================
     // PORT 2 (HP3): Dedicated DSP / AI / ARAM-DMA / DI / EXI-MemCard Engine
     // =========================================================================
-    axi_st_t     dma_st;
     logic [25:0] dma_lat_addr;
     logic [31:0] dma_lat_wdata;
     logic        dma_lat_split, dma_beat2;
@@ -924,7 +924,7 @@ module flipper_mi #(
             case (dma_st)
                 A_IDLE: begin
                     dma_beat2 <= 1'b0;
-                    if (!axi_quiesce && dma_req && !dma_ready) begin
+                    if (!axi_quiesce && dma_req && !dma_ready && !cpu_wr_outstanding && !gx_wr_outstanding) begin
                         dma_lat_addr  <= dma_addr;
                         dma_lat_wdata <= dma_wdata;
                         dma_lat_split <= ({1'b0, dma_addr[2:0]} + 4'd4) > 4'd8;
