@@ -1462,21 +1462,38 @@ module gekko_fpu_ps (
                 end
 
                 FS_ADD_ALIGN: begin
+                    // B9-7: 2-stage 56-bit barrel right-shifter with exact sticky OR-reduction (1-2 cyc max!)
                     if (a_special) begin
                         lane_res <= neg_final ? {~a_special_val[63], a_special_val[62:0]} : a_special_val;
                         fst      <= FS_LANE_DONE;
                     end else if (a_ediff >= 11'd56) begin
                         a_m_sml <= 56'd1; // purely sticky
                         fst     <= FS_ADD_SUM;
-                    end else if (a_ediff >= 11'd16) begin
-                        a_m_sml <= {16'd0, a_m_sml[55:17], a_m_sml[16] | (|a_m_sml[15:0])};
-                        a_ediff <= a_ediff - 11'd16;
-                    end else if (a_ediff >= 11'd4) begin
-                        a_m_sml <= {4'd0, a_m_sml[55:5], a_m_sml[4] | (|a_m_sml[3:0])};
-                        a_ediff <= a_ediff - 11'd4;
-                    end else if (a_ediff != 11'd0) begin
-                        a_m_sml <= {1'd0, a_m_sml[55:2], a_m_sml[1] | a_m_sml[0]};
-                        a_ediff <= a_ediff - 11'd1;
+                    end else if (a_ediff[5:3] != 3'd0) begin
+                        case (a_ediff[5:3])
+                            3'd1: a_m_sml <= { 8'd0, a_m_sml[55:9],  a_m_sml[8]  | (|a_m_sml[7:0])};
+                            3'd2: a_m_sml <= {16'd0, a_m_sml[55:17], a_m_sml[16] | (|a_m_sml[15:0])};
+                            3'd3: a_m_sml <= {24'd0, a_m_sml[55:25], a_m_sml[24] | (|a_m_sml[23:0])};
+                            3'd4: a_m_sml <= {32'd0, a_m_sml[55:33], a_m_sml[32] | (|a_m_sml[31:0])};
+                            3'd5: a_m_sml <= {40'd0, a_m_sml[55:41], a_m_sml[40] | (|a_m_sml[39:0])};
+                            3'd6: a_m_sml <= {48'd0, a_m_sml[55:49], a_m_sml[48] | (|a_m_sml[47:0])};
+                            default: a_m_sml <= 56'd1;
+                        endcase
+                        a_ediff <= {8'd0, a_ediff[2:0]};
+                        if (a_ediff[2:0] == 3'd0) fst <= FS_ADD_SUM;
+                    end else if (a_ediff[2:0] != 3'd0) begin
+                        case (a_ediff[2:0])
+                            3'd1: a_m_sml <= {1'd0, a_m_sml[55:2], a_m_sml[1] | a_m_sml[0]};
+                            3'd2: a_m_sml <= {2'd0, a_m_sml[55:3], a_m_sml[2] | (|a_m_sml[1:0])};
+                            3'd3: a_m_sml <= {3'd0, a_m_sml[55:4], a_m_sml[3] | (|a_m_sml[2:0])};
+                            3'd4: a_m_sml <= {4'd0, a_m_sml[55:5], a_m_sml[4] | (|a_m_sml[3:0])};
+                            3'd5: a_m_sml <= {5'd0, a_m_sml[55:6], a_m_sml[5] | (|a_m_sml[4:0])};
+                            3'd6: a_m_sml <= {6'd0, a_m_sml[55:7], a_m_sml[6] | (|a_m_sml[5:0])};
+                            3'd7: a_m_sml <= {7'd0, a_m_sml[55:8], a_m_sml[7] | (|a_m_sml[6:0])};
+                            default: ;
+                        endcase
+                        a_ediff <= 11'd0;
+                        fst     <= FS_ADD_SUM;
                     end else begin
                         fst <= FS_ADD_SUM;
                     end
@@ -1492,6 +1509,7 @@ module gekko_fpu_ps (
                 end
 
                 FS_ADD_CLZ: begin
+                    // B9-7: 2-stage 56-bit barrel left-normalizer (1-2 cyc max!)
                     if (a_sum == 57'd0) begin
                         a_is_zero <= 1'b1;
                         fst       <= FS_ADD_NORM;
@@ -1503,15 +1521,24 @@ module gekko_fpu_ps (
                     end else if (a_sum[55]) begin
                         a_is_zero <= 1'b0;
                         fst       <= FS_ADD_NORM;
-                    end else if (a_sum[55:40] == 16'd0) begin
-                        a_sum   <= {1'b0, a_sum[39:0], 16'd0};
-                        a_e_cur <= a_e_cur - 13'sd16;
-                    end else if (a_sum[55:52] == 4'd0) begin
-                        a_sum   <= {1'b0, a_sum[51:0], 4'd0};
-                        a_e_cur <= a_e_cur - 13'sd4;
+                    end else if (a_sum[55:48] == 8'd0) begin
+                        a_is_zero <= 1'b0;
+                        if      (a_sum[55:8]  == 48'd0) begin a_sum <= {1'b0, a_sum[7:0],  48'd0}; a_e_cur <= a_e_cur - 13'sd48; end
+                        else if (a_sum[55:16] == 40'd0) begin a_sum <= {1'b0, a_sum[15:0], 40'd0}; a_e_cur <= a_e_cur - 13'sd40; end
+                        else if (a_sum[55:24] == 32'd0) begin a_sum <= {1'b0, a_sum[23:0], 32'd0}; a_e_cur <= a_e_cur - 13'sd32; end
+                        else if (a_sum[55:32] == 24'd0) begin a_sum <= {1'b0, a_sum[31:0], 24'd0}; a_e_cur <= a_e_cur - 13'sd24; end
+                        else if (a_sum[55:40] == 16'd0) begin a_sum <= {1'b0, a_sum[39:0], 16'd0}; a_e_cur <= a_e_cur - 13'sd16; end
+                        else                            begin a_sum <= {1'b0, a_sum[47:0],  8'd0}; a_e_cur <= a_e_cur - 13'sd8;  end
                     end else begin
-                        a_sum   <= {1'b0, a_sum[54:0], 1'b0};
-                        a_e_cur <= a_e_cur - 13'sd1;
+                        a_is_zero <= 1'b0;
+                        if      (a_sum[54]) begin a_sum <= {1'b0, a_sum[54:0], 1'd0}; a_e_cur <= a_e_cur - 13'sd1; end
+                        else if (a_sum[53]) begin a_sum <= {1'b0, a_sum[53:0], 2'd0}; a_e_cur <= a_e_cur - 13'sd2; end
+                        else if (a_sum[52]) begin a_sum <= {1'b0, a_sum[52:0], 3'd0}; a_e_cur <= a_e_cur - 13'sd3; end
+                        else if (a_sum[51]) begin a_sum <= {1'b0, a_sum[51:0], 4'd0}; a_e_cur <= a_e_cur - 13'sd4; end
+                        else if (a_sum[50]) begin a_sum <= {1'b0, a_sum[50:0], 5'd0}; a_e_cur <= a_e_cur - 13'sd5; end
+                        else if (a_sum[49]) begin a_sum <= {1'b0, a_sum[49:0], 6'd0}; a_e_cur <= a_e_cur - 13'sd6; end
+                        else                begin a_sum <= {1'b0, a_sum[48:0], 7'd0}; a_e_cur <= a_e_cur - 13'sd7; end
+                        fst <= FS_ADD_NORM;
                     end
                 end
 

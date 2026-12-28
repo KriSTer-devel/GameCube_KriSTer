@@ -144,7 +144,16 @@ module gekko_l2_cache #(
     (* ram_style = "distributed" *) logic [2:0]  pw_size  [0:15];
     logic [3:0]  pw_wptr, pw_rptr;
     logic [4:0]  pw_cnt;
+    logic [15:0] pw_cam_v;
     logic        pw_mi_active;
+    logic        pw_cam_hit_line;
+    always_comb begin
+        pw_cam_hit_line = pw_mi_active && (mi_addr[24:5] == cpu_addr[24:5]);
+        for (int pk = 0; pk < 16; pk = pk + 1) begin
+            if (pw_cam_v[pk] && (pw_addr[pk][24:5] == cpu_addr[24:5]))
+                pw_cam_hit_line = 1'b1;
+        end
+    end
 
     wire         pw_empty       = (pw_cnt == 5'd0);
     wire         pw_full        = (pw_cnt == 5'd16);
@@ -351,8 +360,9 @@ module gekko_l2_cache #(
                          cpu_we && cpu_cached && !spans_line && !pw_full;
 
     // Slow Path: L2 Read Probe (L1 I$ or L1 D$ 32B fill) or Uncached/Cross-Line op
+    wire slow_read_cached = !cpu_we && cpu_cached && !spans_line;
     wire slow_cpu_go = idle_clear_for_cpu && snoop_empty && !snoop_chk_pend && !l2_upd_pend &&
-                       pw_fifo_drained && (!cpu_we || !mi_wr_outstanding) &&
+                       (slow_read_cached ? !pw_cam_hit_line : pw_fifo_drained) && (!cpu_we || !mi_wr_outstanding) &&
                        cpu_req && !cpu_ready && !snoop_hits_cpu &&
                        !fp2_cached_st;
 
@@ -508,6 +518,7 @@ module gekko_l2_cache #(
             fill_v_mask      <= 4'd0;
             burst_ret_word   <= 32'd0;
             pw_wptr          <= 4'd0;
+            pw_cam_v         <= 16'd0;
             pw_rptr          <= 4'd0;
             pw_cnt           <= 5'd0;
             pw_mi_active     <= 1'b0;
@@ -571,13 +582,14 @@ module gekko_l2_cache #(
             // -----------------------------------------------------------------
             if (pw_mi_active) begin
                 if (mi_ready) begin
-                    if (!pw_empty) begin
+                    if (!pw_empty && (st != L2_RD_W1) && (st != L2_RD_CHK) && (st != L2_MI_WAIT)) begin
                         mi_req       <= 1'b1;
                         mi_we        <= 1'b1;
                         mi_burst     <= 1'b0;
                         mi_addr      <= pw_addr[pw_rptr];
                         mi_size      <= pw_size[pw_rptr];
                         mi_wdata     <= pw_wdata[pw_rptr];
+                        pw_cam_v[pw_rptr] <= 1'b0;
                         pw_rptr      <= pw_rptr + 4'd1;
                         pw_pop        = 1'b1;
                         pw_mi_active <= 1'b1;
@@ -586,13 +598,14 @@ module gekko_l2_cache #(
                         pw_mi_active <= 1'b0;
                     end
                 end
-            end else if (!pw_empty && (st != L2_MI_WAIT)) begin
+            end else if (!pw_empty && (st != L2_MI_WAIT) && (st != L2_RD_W1) && (st != L2_RD_CHK)) begin
                 mi_req       <= 1'b1;
                 mi_we        <= 1'b1;
                 mi_burst     <= 1'b0;
                 mi_addr      <= pw_addr[pw_rptr];
                 mi_size      <= pw_size[pw_rptr];
                 mi_wdata     <= pw_wdata[pw_rptr];
+                pw_cam_v[pw_rptr] <= 1'b0;
                 pw_rptr      <= pw_rptr + 4'd1;
                 pw_pop        = 1'b1;
                 pw_mi_active <= 1'b1;
@@ -746,6 +759,7 @@ module gekko_l2_cache #(
                             l2_upd_pa    <= cpu_addr[24:3];
                             l2_upd_be    <= st_pack_tmp[71:64];
                             l2_upd_data  <= st_pack_tmp[63:0];
+                            pw_cam_v[pw_wptr] <= 1'b1;
                             pw_wptr      <= pw_wptr + 4'd1;
                             pw_push       = 1'b1;
                             cpu_ready    <= 1'b1;
@@ -813,14 +827,16 @@ module gekko_l2_cache #(
                                  (l2_tag_eff[10:4]  == req_addr_r[24:18]) &&
                                  (l2_tag_eff[3:0]   == 4'b1111);
                     if (!tag_hit_w1) begin
-                        req_fill_r  <= 1'b1;
+                        if (!pw_mi_active) begin
+                            req_fill_r  <= 1'b1;
                         fill_v_mask <= 4'd0;
                         mi_req      <= 1'b1;
                         mi_we       <= 1'b0;
                         mi_burst    <= 1'b1; // 32-byte ARLEN=3 cache-line burst fill!
                         mi_size     <= req_size_r;
-                        mi_addr     <= req_addr_r;
-                        st          <= L2_MI_WAIT;
+                            mi_addr     <= req_addr_r;
+                            st          <= L2_MI_WAIT;
+                        end
                     end else begin
                         u_en  <= 1'b1;
                         u_we  <= 9'd0;
@@ -844,7 +860,7 @@ module gekko_l2_cache #(
                         u_we  <= 9'd0;
                         u_idx <= {req_addr_r[17:5], 2'd3};
                         st    <= L2_BURST_B1;
-                    end else begin
+                    end else if (!pw_mi_active) begin
                         req_fill_r  <= 1'b1;
                         fill_v_mask <= 4'd0;
                         mi_req      <= 1'b1;
