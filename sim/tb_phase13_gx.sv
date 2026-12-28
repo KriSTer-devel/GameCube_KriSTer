@@ -80,7 +80,7 @@ module tb_phase13_gx
     logic [23:0] clear_z;
     logic        efb_busy, tex_busy;
 
-    logic        tev_pix_valid, tev_out_valid, tev_out_alpha_pass;
+    logic        tev_pix_valid, tev_pix_ready, tev_out_valid, tev_out_alpha_pass;
     logic [7:0]  tev_ras_r, tev_ras_g, tev_ras_b, tev_ras_a;
     logic [7:0]  tev_ras1_r, tev_ras1_g, tev_ras1_b, tev_ras1_a;
     logic [7:0][23:0] tev_u_texel, tev_v_texel;
@@ -89,7 +89,7 @@ module tb_phase13_gx
     logic [7:0]  tev_out_r, tev_out_g, tev_out_b, tev_out_a;
     logic [23:0] tev_out_ztex;
 
-    logic        tex_req_valid, tex_resp_valid;
+    logic        tex_req_valid, tex_req_ready, tex_resp_valid;
     logic [2:0]  tex_req_map;
     logic signed [23:0] tex_req_u, tex_req_v;
     logic [3:0]  tex_req_lod;
@@ -280,7 +280,7 @@ module tb_phase13_gx
         .resp_b     (tex_resp_b),
         .resp_a     (tex_resp_a),
         .tex_busy   (tex_busy),
-        .req_ready       (),
+        .req_ready       (tex_req_ready),
         .map_width  (map_width),
         .map_height (map_height),
         .dma_req    (tex_dma_req),
@@ -298,6 +298,7 @@ module tb_phase13_gx
         .bp_reg         (bp_reg),
         .bp_val         (bp_val),
         .pix_valid      (tev_pix_valid),
+        .pix_ready      (tev_pix_ready),
         .ras_r          (tev_ras_r),
         .ras_g          (tev_ras_g),
         .ras_b          (tev_ras_b),
@@ -318,6 +319,7 @@ module tb_phase13_gx
         .out_a          (tev_out_a),
         .out_ztex       (tev_out_ztex),
         .tex_req_valid  (tex_req_valid),
+        .tex_req_ready  (tex_req_ready),
         .tex_req_map    (tex_req_map),
         .tex_req_u      (tex_req_u),
         .tex_req_v      (tex_req_v),
@@ -340,6 +342,7 @@ module tb_phase13_gx
         .tri_ready          (tri_ready),
         .tri_in             (tri_out),
         .tev_pix_valid      (tev_pix_valid),
+        .tev_pix_ready      (tev_pix_ready),
         .tev_ras_r          (tev_ras_r),
         .tev_ras_g          (tev_ras_g),
         .tev_ras_b          (tev_ras_b),

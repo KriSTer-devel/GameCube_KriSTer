@@ -61,7 +61,7 @@ module tb_phase11_unit
     flipper_gx_tev u_tev (
         .clk(clk), .rst_n(rst_n),
         .bp_we(tev_bp_we), .bp_reg(tev_bp_reg), .bp_val(tev_bp_val),
-        .pix_valid(tev_pix_v),
+        .pix_valid(tev_pix_v), .pix_ready(),
         .ras_r(8'h80), .ras_g(8'h10), .ras_b(8'h10), .ras_a(8'hFF),
         .ras1_r(8'd0), .ras1_g(8'd0), .ras1_b(8'd0), .ras1_a(8'hFF),
         .pix_u_texel('0), .pix_v_texel('0),

@@ -155,6 +155,7 @@ module flipper_gx_tev (
 
     // Pixel Evaluation Handshake (from flipper_gx_efb rasterizer)
     input  logic        pix_valid,
+    output logic        pix_ready,
     input  logic [7:0]  ras_r,  ras_g,  ras_b,  ras_a,   // COLOR0A0 (RAS0)
     input  logic [7:0]  ras1_r, ras1_g, ras1_b, ras1_a,  // COLOR1A1 (RAS1)
     input  logic [7:0][23:0] pix_u_texel,                // Q20.4 texel U0..U7 (signed 24-bit)
@@ -168,6 +169,7 @@ module flipper_gx_tev (
 
     // Per-stage Texture Fetch Interface (to flipper_gx_tex, Q20.4 sub-texel coords)
     output logic        tex_req_valid,
+    input  logic        tex_req_ready = 1'b1,
     output logic [2:0]  tex_req_map,
     output logic signed [23:0] tex_req_u,
     output logic signed [23:0] tex_req_v,
@@ -233,8 +235,8 @@ module flipper_gx_tev (
     logic [7:0]         kreg_r      [0:3], kreg_g      [0:3], kreg_b      [0:3], kreg_a      [0:3];
 
     integer idx;
-    logic [1:0] r_sel;
-    logic       is_konst;
+    wire [1:0] r_sel = bp_reg[2:1];
+    wire       is_konst = bp_val[23];
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -307,8 +309,6 @@ module flipper_gx_tev (
                 else
                     tev_alpha_env[bp_reg[4:1]] <= bp_val;
             end else if (bp_reg >= 8'hE0 && bp_reg <= 8'hE7) begin
-                r_sel    = bp_reg[2:1];
-                is_konst = bp_val[23];
                 if (bp_reg[0] == 1'b0) begin
                     if (is_konst) begin
                         kreg_r[r_sel] <= bp_val[7:0];
@@ -435,58 +435,104 @@ module flipper_gx_tev (
         endcase
     endfunction
 
+
     // -------------------------------------------------------------------------
-    // Sequential TEV Evaluator + Multi-TexCoord + INDTEX + Parallel 2-Cycle LUT/DSP Fog
+    // GX-P3: 8-Context Barrel-Threaded II=1 TEV Engine + 4-Stage II=1 Fog Pipe
+    //   - 8 in-flight pixel contexts hide the 7-cycle GX-P2 TEX hit latency!
+    //   - 3-stage II=1 TEV ALU (ALU0: Load/Mux -> ALU1: 4x DSP48E2 Mul -> ALU2: Finish/WB)
+    //   - 4-stage II=1 Fog Pipe (reuses existing 2x RAMB18E2 ROMs + 2x DSP48E2s)
+    //   - Bit-exact INDTEX fallback (1 pixel in flight when num_ind_stages != 0)
     // -------------------------------------------------------------------------
     typedef enum logic [3:0] {
-        TEV_IDLE,
-        TEV_CHECK_TEX,
-        TEV_WAIT_IND,
-        TEV_IND_MUL,
-        TEV_IND_CALC,
-        TEV_WAIT_TEX,
-        TEV_LOAD_IN,
-        TEV_MUL,
-        TEV_EXEC,
-        TEV_FOG_WAIT,
-        TEV_FINAL
-    } tev_state_t;
+        CS_FREE      = 4'd0,
+        CS_NEED_IND  = 4'd1,
+        CS_WAIT_IND  = 4'd2,
+        CS_IND_MUL   = 4'd3,
+        CS_IND_CALC  = 4'd4,
+        CS_NEED_TEX  = 4'd5,
+        CS_WAIT_TEX  = 4'd6,
+        CS_READY_ALU = 4'd7,
+        CS_IN_ALU    = 4'd8,
+        CS_WAIT_FOG  = 4'd9,
+        CS_DONE      = 4'd10
+    } ctx_st_t;
 
-    tev_state_t  tst;
-    logic [3:0]  stg;
-    logic [7:0]  l_ras0_r, l_ras0_g, l_ras0_b, l_ras0_a;
-    logic [7:0]  l_ras1_r, l_ras1_g, l_ras1_b, l_ras1_a;
-    logic [7:0]  l_tex_r, l_tex_g, l_tex_b, l_tex_a;
-    logic [7:0][23:0] l_u, l_v;
-    logic [7:0][3:0]  l_lod;
-    logic [23:0] l_z;
-    logic        tex_valid_cur;
-    logic [2:0]  tex_map_cur;
-    logic [2:0]  tex_coord_cur;
-    logic        tex_was_ind;
-    logic signed [11:0] cr [0:3], cg [0:3], cb [0:3], ca [0:3];
+    ctx_st_t     ctx_st        [0:7];
+    logic [3:0]  ctx_stg       [0:7];
+    logic [2:0]  alloc_ptr, retire_ptr;
 
-    // INDTEX working state
+    // Per-context pixel state (reset-free datapath for clean Vivado FF/LUTRAM packing)
+    logic [31:0] ctx_ras0      [0:7];
+    logic [31:0] ctx_ras1      [0:7];
+    logic [31:0] ctx_tex       [0:7];
+    logic        ctx_tex_valid [0:7];
+    logic [2:0]  ctx_tex_map   [0:7];
+    logic [2:0]  ctx_tex_tc    [0:7];
+    logic        ctx_tex_ind   [0:7];
+    logic [7:0][23:0] ctx_u    [0:7];
+    logic [7:0][23:0] ctx_v    [0:7];
+    logic [7:0][3:0]  ctx_lod  [0:7];
+    logic signed [11:0] ctx_cr [0:7][0:3];
+    logic signed [11:0] ctx_cg [0:7][0:3];
+    logic signed [11:0] ctx_cb [0:7][0:3];
+    logic signed [11:0] ctx_ca [0:7][0:3];
+    logic [7:0]  ctx_fog_q8    [0:7];
+    logic        ctx_fog_done  [0:7];
+    logic [31:0] ctx_out_rgba  [0:7];
+    logic [23:0] ctx_out_ztex  [0:7];
+    logic        ctx_out_apass [0:7];
+
+    // In-order TEX request ID FIFO (16-deep, tracks which context owns each in-flight TEX lookup)
+    logic [2:0]  tex_id_fifo   [0:15];
+    logic        tex_ind_fifo  [0:15];
+    logic [3:0]  tex_wr_ptr, tex_rd_ptr;
+
+    // INDTEX working state (used when num_ind_stages != 0, 1 pixel in flight)
     logic signed [8:0]  ind_s_val, ind_t_val, ind_u_val;
     logic signed [23:0] ind_du_prev, ind_dv_prev;
     logic [7:0]         ind_bump_a;
 
-    // Parallel Pipelined CLZ + 256-entry Piecewise-Linear Reciprocal LUT + DSP48E2 Fog Engine
-    // Runs concurrently with TEV stages (0 exposed fog cycles on textured/multi-stage pixels!)
-    // Split into 4 short stages (S1: LUT interp -> S2: DSP48E2 PREG -> S3: shift/clamp -> S4: curve)
-    // for >162 MHz timing closure; max error <= 1 LSB out of 255 across the entire 24-bit Z / A / B / C range!
-    logic [2:0]         fog_pipe_st;   // 0=idle, 1=S1(ortho_ze / persp_rcp16), 2=S2(persp_dsp), 3=S3(persp_ze), 4=S4(curve), 5=done
-    logic               fog_is_ortho;
-    logic [1:0]         fog_special;   // 0=normal, 1=denom<=0(ze=255), 2=a_exp==0
-    logic [4:0]         fog_lz;
-    logic [7:0]         fog_d_frac;
-    wire  [23:0]        fog_lut_q;     // TEV-1a: Registered RAMB18E2 ROM output {y0[15:0], dy[7:0]}
-    logic [15:0]        fog_rcp16_r;   // Registered interpolated 16-bit reciprocal (reset-free DSP input!)
-    logic [7:0]         fog_ze_r;
-    wire  [7:0]         fog_factor_q8; // TEV-1b: Registered RAMB18E2 Fog Curve ROM output
-    (* use_dsp = "yes" *) logic [35:0] fog_ortho_prod;
-    (* use_dsp = "yes" *) logic [27:0] fog_persp_prod;
+    // Pipeline stage valid/ID registers for ALU1 (DSP Mul) and ALU2 (Finish/WB)
+    logic        alu1_v, alu2_v;
+    logic [2:0]  alu1_id, alu2_id;
+    logic [3:0]  alu1_stg, alu2_stg;
 
+    wire ind_mode_c   = (num_ind_stages != 3'd0);
+    wire fog_en_c     = (bp_fog_p3[23:21] != 3'd0);
+    wire ctx_any_busy = (ctx_st[0] != CS_FREE) || (ctx_st[1] != CS_FREE) ||
+                        (ctx_st[2] != CS_FREE) || (ctx_st[3] != CS_FREE) ||
+                        (ctx_st[4] != CS_FREE) || (ctx_st[5] != CS_FREE) ||
+                        (ctx_st[6] != CS_FREE) || (ctx_st[7] != CS_FREE);
+
+    wire   in_can_acc = ind_mode_c ? (!ctx_any_busy) : (ctx_st[alloc_ptr] == CS_FREE);
+    assign pix_ready  = ind_mode_c ? (!ctx_any_busy && !pix_valid) : ((ctx_st[alloc_ptr] == CS_FREE) && (!pix_valid || (ctx_st[alloc_ptr + 3'd1] == CS_FREE)));
+    wire   in_fire    = pix_valid && in_can_acc;
+
+    // -------------------------------------------------------------------------
+    // Helper: Stage Texture / Indirect Decode for any stage s
+    // -------------------------------------------------------------------------
+    function automatic logic stg_is_tex_en(input logic [3:0] s, input logic [23:0] o);
+        stg_is_tex_en = s[0] ? o[18] : o[6];
+    endfunction
+    function automatic logic [2:0] stg_get_map(input logic [3:0] s, input logic [23:0] o);
+        stg_get_map = s[0] ? o[14:12] : o[2:0];
+    endfunction
+    function automatic logic [2:0] stg_get_tc(input logic [3:0] s, input logic [23:0] o);
+        stg_get_tc = s[0] ? o[17:15] : o[5:3];
+    endfunction
+    function automatic logic [2:0] stg_get_ras(input logic [3:0] s, input logic [23:0] o);
+        stg_get_ras = s[0] ? o[21:19] : o[9:7];
+    endfunction
+
+    // Stage 0 ingress classification
+    wire        s0_tex_en    = stg_is_tex_en(4'd0, tev_order[0]);
+    wire [23:0] s0_ind_cmd   = ind_cmd[0];
+    wire        s0_ind_act   = ind_mode_c && ({1'b0, s0_ind_cmd[1:0]} < num_ind_stages) &&
+                               (s0_ind_cmd[12:9] != 4'd0 || s0_ind_cmd[8:7] != 2'd0);
+
+    // -------------------------------------------------------------------------
+    // 4-Stage II=1 Pipelined Fog Engine (reuses existing 2x RAMB18E2 + 2x DSP48E2)
+    // -------------------------------------------------------------------------
     function automatic logic [4:0] clz24(input logic [23:0] v);
         logic [4:0] c;
         logic       found;
@@ -504,70 +550,197 @@ module flipper_gx_tev (
         end
     endfunction
 
-    // Combinational Fog Stage-0 pre-decode (feeds RAMB18E2 ROM & reset-free fog_d_frac register)
     wire [23:0]        fog_z_shifted_c = pix_z >> bp_fog_p2[4:0];
     wire signed [25:0] fog_denom_s_c   = $signed({2'b00, bp_fog_p1}) - $signed({2'b00, fog_z_shifted_c});
     wire [4:0]         fog_lz_c        = clz24(fog_denom_s_c[23:0]);
     wire [23:0]        fog_d_norm_c    = fog_denom_s_c[23:0] << fog_lz_c;
 
-    // TEV-1a: 256x24 Reciprocal ROM (1 x RAMB18E2, 0 extra cycles!)
+    logic        f1_v, f2_v, f3_v, f4_v;
+    logic [2:0]  f1_id, f2_id, f3_id, f4_id;
+    logic        f1_ortho, f2_ortho, f3_ortho;
+    logic [1:0]  f1_spec,  f2_spec,  f3_spec;
+    logic [4:0]  f1_lz,    f2_lz,    f3_lz;
+    logic [7:0]  f1_d_frac;
+    logic [7:0]  f2_ze_ortho, f3_ze_ortho, f4_ze_r;
+    logic [15:0] fog_rcp16_r;
+    wire  [23:0] fog_lut_q;
+    wire  [7:0]  fog_factor_q8;
+    (* use_dsp = "yes" *) logic [35:0] fog_ortho_prod;
+    (* use_dsp = "yes" *) logic [27:0] fog_persp_prod;
+
     tev_rcp256_rom u_tev_rcp256_rom (
         .clk   (clk),
-        .en    (tst == TEV_IDLE && pix_valid),
+        .en    (in_fire && fog_en_c),
         .addr  (fog_d_norm_c[22:15]),
         .rdata (fog_lut_q)
     );
 
-    // TEV-1b: 2048x8 Fog Curve ROM (1 x RAMB18E2, 0 extra cycles!)
     tev_fog_curve_rom u_tev_fog_curve_rom (
         .clk   (clk),
-        .en    (fog_pipe_st == 3'd4),
-        .addr  ({bp_fog_p3[23:21], fog_ze_r}),
+        .en    (f3_v),
+        .addr  ({bp_fog_p3[23:21], f3_ze_c}),
         .rdata (fog_factor_q8)
     );
 
-    // Reset-free DSP48E2 fog multiplier pipeline (packs AREG/BREG + PREG cleanly for >162 MHz!)
-    always_ff @(posedge clk) begin
-        if (tst == TEV_IDLE && pix_valid && bp_fog_p3[23:21] != 3'd0) begin
-            if (bp_fog_p3[20]) begin
-                fog_ortho_prod <= {1'b1, bp_fog_p0[10:0]} * pix_z;
-            end else if ((fog_denom_s_c > 26'sd0) && (bp_fog_p0[18:11] != 8'd0)) begin
-                fog_d_frac <= fog_d_norm_c[14:7];
+    // Combinational Fog C (Q8) and Stage 1 / Stage 3 Ze calculation
+    logic signed [15:0] fog_c_q8_c;
+    logic [7:0]         f1_ortho_ze_c, f3_ze_c;
+    always_comb begin
+        logic signed [9:0]  c_sh, f_sh;
+        logic signed [15:0] az_q8, ze_s;
+        c_sh = 10'sd0; f_sh = 10'sd0; az_q8 = 16'sd0; ze_s = 16'sd0;
+
+        if (bp_fog_p3[18:11] == 8'd0) begin
+            fog_c_q8_c = 16'sd0;
+        end else begin
+            c_sh = $signed({2'b00, bp_fog_p3[18:11]}) - 10'sd130;
+            if (c_sh >= 10'sd0)
+                fog_c_q8_c = (c_sh > 10'sd12) ? 16'sd32767 : $signed(16'({4'd0, 1'b1, bp_fog_p3[10:0]} << c_sh[3:0]));
+            else
+                fog_c_q8_c = ((-c_sh) > 10'sd15) ? 16'sd0 : $signed(16'({4'd0, 1'b1, bp_fog_p3[10:0]} >> (-c_sh)));
+            if (bp_fog_p3[19]) fog_c_q8_c = -fog_c_q8_c;
+        end
+
+        // Ortho Ze (evaluated in f1)
+        if (f1_spec == 2'd2) begin
+            az_q8 = 16'sd0;
+        end else begin
+            f_sh = $signed({2'b00, bp_fog_p0[18:11]}) - 10'sd134;
+            if (f_sh >= 10'sd0)
+                az_q8 = (f_sh > 10'sd10) ? 16'sd32767 : $signed(16'(fog_ortho_prod[35:20] << f_sh[3:0]));
+            else
+                az_q8 = ((-f_sh) > 10'sd16) ? 16'sd0 : $signed(16'(fog_ortho_prod[35:20] >> (-f_sh)));
+            if (bp_fog_p0[19]) az_q8 = -az_q8;
+        end
+        ze_s = az_q8 - fog_c_q8_c;
+        f1_ortho_ze_c = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
+
+        // Final Ze (evaluated in f3 -> feeds u_tev_fog_curve_rom synchronously!)
+        if (f3_ortho) begin
+            f3_ze_c = f3_ze_ortho;
+        end else if (f3_spec == 2'd1) begin
+            f3_ze_c = 8'd255;
+        end else begin
+            if (f3_spec == 2'd2) begin
+                ze_s = -fog_c_q8_c;
+            end else begin
+                f_sh = $signed({2'b00, bp_fog_p0[18:11]}) + $signed({5'b00000, f3_lz}) - 10'sd145;
+                if (f_sh >= 10'sd0) begin
+                    if (f_sh > 10'sd15 || (({4'd0, fog_persp_prod} << f_sh[3:0]) >= 32'd32767))
+                        az_q8 = 16'sd32767;
+                    else
+                        az_q8 = $signed(16'(fog_persp_prod << f_sh[3:0]));
+                end else begin
+                    if ((-f_sh) > 10'sd28)
+                        az_q8 = 16'sd0;
+                    else if ((fog_persp_prod >> (-f_sh)) >= 28'd32767)
+                        az_q8 = 16'sd32767;
+                    else
+                        az_q8 = $signed(16'(fog_persp_prod >> (-f_sh)));
+                end
+                if (bp_fog_p0[19]) az_q8 = -az_q8;
+                ze_s = az_q8 - fog_c_q8_c;
             end
-        end
-        if (fog_pipe_st == 3'd1 && !fog_is_ortho) begin
-            logic [15:0] dy_f;
-            dy_f        = {8'd0, fog_lut_q[7:0]} * {8'd0, fog_d_frac};
-            fog_rcp16_r <= fog_lut_q[23:8] - {8'd0, dy_f[15:8]};
-        end
-        if (fog_pipe_st == 3'd2 && !fog_is_ortho) begin
-            fog_persp_prod <= {1'b1, bp_fog_p0[10:0]} * fog_rcp16_r;
+            f3_ze_c = (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
         end
     end
 
-    // Current stage BP decoding
-    wire [23:0] cenv         = tev_color_env[stg];
-    wire [23:0] aenv         = tev_alpha_env[stg];
-    wire [23:0] ord          = tev_order[stg[3:1]];
-    wire        stg_tex_en   = stg[0] ? ord[18]    : ord[6];
-    wire [2:0]  stg_tex_map  = stg[0] ? ord[14:12] : ord[2:0];
-    wire [2:0]  stg_tex_tc   = stg[0] ? ord[17:15] : ord[5:3];
-    wire [2:0]  stg_ras_chan = stg[0] ? ord[21:19] : ord[9:7];
-    wire [23:0] kreg         = tev_ksel[stg[3:1]];
-    wire [4:0]  kc_sel       = stg[0] ? kreg[18:14] : kreg[8:4];
-    wire [4:0]  ka_sel       = stg[0] ? kreg[23:19] : kreg[13:9];
-    wire [23:0] cur_ind_cmd  = ind_cmd[stg];
-    wire [1:0]  ind_bt       = cur_ind_cmd[1:0];
-    wire [3:0]  ind_mid      = cur_ind_cmd[12:9];
+    // Reset-free DSP48E2 fog multiplier pipeline
+    always_ff @(posedge clk) begin
+        if (in_fire && fog_en_c) begin
+            f1_id    <= alloc_ptr;
+            f1_ortho <= bp_fog_p3[20];
+            if (bp_fog_p3[20]) begin
+                f1_spec        <= (bp_fog_p0[18:11] == 8'd0) ? 2'd2 : 2'd0;
+                fog_ortho_prod <= {1'b1, bp_fog_p0[10:0]} * pix_z;
+            end else begin
+                if (fog_denom_s_c <= 26'sd0) begin
+                    f1_spec <= 2'd1;
+                end else if (bp_fog_p0[18:11] == 8'd0) begin
+                    f1_spec <= 2'd2;
+                end else begin
+                    f1_spec    <= 2'd0;
+                    f1_lz      <= fog_lz_c;
+                    f1_d_frac  <= fog_d_norm_c[14:7];
+                end
+            end
+        end
+        if (f1_v) begin
+            logic [15:0] dy_f;
+            f2_id       <= f1_id;
+            f2_ortho    <= f1_ortho;
+            f2_spec     <= f1_spec;
+            f2_lz       <= f1_lz;
+            f2_ze_ortho <= f1_ortho_ze_c;
+            dy_f         = {8'd0, fog_lut_q[7:0]} * {8'd0, f1_d_frac};
+            fog_rcp16_r <= fog_lut_q[23:8] - {8'd0, dy_f[15:8]};
+        end
+        if (f2_v) begin
+            f3_id       <= f2_id;
+            f3_ortho    <= f2_ortho;
+            f3_spec     <= f2_spec;
+            f3_lz       <= f2_lz;
+            f3_ze_ortho <= f2_ze_ortho;
+            fog_persp_prod <= {1'b1, bp_fog_p0[10:0]} * fog_rcp16_r;
+        end
+        if (f3_v) begin
+            f4_id   <= f3_id;
+            f4_ze_r <= f3_ze_c;
+        end
+    end
 
-    // Select RAS channel (COLOR0A0 / COLOR1A1 / ALPHA_BUMP / ZERO)
+    // -------------------------------------------------------------------------
+    // Oldest-First Arbiters for TEX Issue and ALU0 Issue (circular from retire_ptr)
+    // -------------------------------------------------------------------------
+    logic       tex_pick_v, tex_pick_is_ind;
+    logic [2:0] tex_pick_id;
+    logic       alu0_pick_v;
+    logic [2:0] alu0_pick_id;
+
+    always_comb begin
+        logic [2:0] cid;
+        tex_pick_v      = 1'b0;
+        tex_pick_is_ind = 1'b0;
+        tex_pick_id     = 3'd0;
+        alu0_pick_v     = 1'b0;
+        alu0_pick_id    = 3'd0;
+        for (int k = 0; k < 8; k = k + 1) begin
+            cid = retire_ptr + k[2:0];
+            if (!tex_pick_v && (ctx_st[cid] == CS_NEED_TEX || ctx_st[cid] == CS_NEED_IND)) begin
+                tex_pick_v      = 1'b1;
+                tex_pick_is_ind = (ctx_st[cid] == CS_NEED_IND);
+                tex_pick_id     = cid;
+            end
+            if (!alu0_pick_v && (ctx_st[cid] == CS_READY_ALU)) begin
+                alu0_pick_v  = 1'b1;
+                alu0_pick_id = cid;
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // ALU Stage 0: Input / Konst / Swap-Table Mux for alu0_pick_id
+    // -------------------------------------------------------------------------
+    wire [3:0]  a0_stg      = ctx_stg[alu0_pick_id];
+    wire [23:0] cenv        = tev_color_env[a0_stg];
+    wire [23:0] aenv        = tev_alpha_env[a0_stg];
+    wire [23:0] ord         = tev_order[a0_stg[3:1]];
+    wire [2:0]  stg_ras_ch  = stg_get_ras(a0_stg, ord);
+    wire [23:0] kreg        = tev_ksel[a0_stg[3:1]];
+    wire [4:0]  kc_sel      = a0_stg[0] ? kreg[18:14] : kreg[8:4];
+    wire [4:0]  ka_sel      = a0_stg[0] ? kreg[23:19] : kreg[13:9];
+
+    wire [31:0] a0_ras0     = ctx_ras0[alu0_pick_id];
+    wire [31:0] a0_ras1     = ctx_ras1[alu0_pick_id];
+    wire [31:0] a0_tex      = ctx_tex[alu0_pick_id];
+
     logic [7:0] cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a;
     always_comb begin
-        case (stg_ras_chan)
-            3'd1: begin cur_ras_r = l_ras1_r; cur_ras_g = l_ras1_g; cur_ras_b = l_ras1_b; cur_ras_a = l_ras1_a; end
-            3'd5, 3'd6: begin cur_ras_r = ind_bump_a; cur_ras_g = ind_bump_a; cur_ras_b = ind_bump_a; cur_ras_a = ind_bump_a; end
-            3'd7: begin cur_ras_r = 8'd0; cur_ras_g = 8'd0; cur_ras_b = 8'd0; cur_ras_a = 8'd0; end
-            default: begin cur_ras_r = l_ras0_r; cur_ras_g = l_ras0_g; cur_ras_b = l_ras0_b; cur_ras_a = l_ras0_a; end
+        case (stg_ras_ch)
+            3'd1:       begin cur_ras_r = a0_ras1[31:24]; cur_ras_g = a0_ras1[23:16]; cur_ras_b = a0_ras1[15:8]; cur_ras_a = a0_ras1[7:0]; end
+            3'd5, 3'd6: begin cur_ras_r = ind_bump_a;     cur_ras_g = ind_bump_a;     cur_ras_b = ind_bump_a;    cur_ras_a = ind_bump_a;   end
+            3'd7:       begin cur_ras_r = 8'd0;           cur_ras_g = 8'd0;           cur_ras_b = 8'd0;          cur_ras_a = 8'd0;         end
+            default:    begin cur_ras_r = a0_ras0[31:24]; cur_ras_g = a0_ras0[23:16]; cur_ras_b = a0_ras0[15:8]; cur_ras_a = a0_ras0[7:0]; end
         endcase
     end
 
@@ -582,43 +755,25 @@ module flipper_gx_tev (
             5'd5: begin konst_r=8'h60; konst_g=8'h60; konst_b=8'h60; end
             5'd6: begin konst_r=8'h40; konst_g=8'h40; konst_b=8'h40; end
             5'd7: begin konst_r=8'h20; konst_g=8'h20; konst_b=8'h20; end
-            5'd12,5'd13,5'd14,5'd15: begin
-                konst_r = kreg_r[kc_sel[1:0]]; konst_g = kreg_g[kc_sel[1:0]]; konst_b = kreg_b[kc_sel[1:0]];
-            end
-            5'd16,5'd17,5'd18,5'd19: begin
-                konst_r = kreg_r[kc_sel[1:0]]; konst_g = kreg_r[kc_sel[1:0]]; konst_b = kreg_r[kc_sel[1:0]];
-            end
-            5'd20,5'd21,5'd22,5'd23: begin
-                konst_r = kreg_g[kc_sel[1:0]]; konst_g = kreg_g[kc_sel[1:0]]; konst_b = kreg_g[kc_sel[1:0]];
-            end
-            5'd24,5'd25,5'd26,5'd27: begin
-                konst_r = kreg_b[kc_sel[1:0]]; konst_g = kreg_b[kc_sel[1:0]]; konst_b = kreg_b[kc_sel[1:0]];
-            end
-            5'd28,5'd29,5'd30,5'd31: begin
-                konst_r = kreg_a[kc_sel[1:0]]; konst_g = kreg_a[kc_sel[1:0]]; konst_b = kreg_a[kc_sel[1:0]];
-            end
+            5'd12,5'd13,5'd14,5'd15: begin konst_r=kreg_r[kc_sel[1:0]]; konst_g=kreg_g[kc_sel[1:0]]; konst_b=kreg_b[kc_sel[1:0]]; end
+            5'd16,5'd17,5'd18,5'd19: begin konst_r=kreg_r[kc_sel[1:0]]; konst_g=kreg_r[kc_sel[1:0]]; konst_b=kreg_r[kc_sel[1:0]]; end
+            5'd20,5'd21,5'd22,5'd23: begin konst_r=kreg_g[kc_sel[1:0]]; konst_g=kreg_g[kc_sel[1:0]]; konst_b=kreg_g[kc_sel[1:0]]; end
+            5'd24,5'd25,5'd26,5'd27: begin konst_r=kreg_b[kc_sel[1:0]]; konst_g=kreg_b[kc_sel[1:0]]; konst_b=kreg_b[kc_sel[1:0]]; end
+            5'd28,5'd29,5'd30,5'd31: begin konst_r=kreg_a[kc_sel[1:0]]; konst_g=kreg_a[kc_sel[1:0]]; konst_b=kreg_a[kc_sel[1:0]]; end
             default: begin konst_r=8'hFF; konst_g=8'hFF; konst_b=8'hFF; end
         endcase
-
         case (ka_sel)
-            5'd0: konst_a = 8'hFF;
-            5'd1: konst_a = 8'hDF;
-            5'd2: konst_a = 8'hBF;
-            5'd3: konst_a = 8'h9F;
-            5'd4: konst_a = 8'h80;
-            5'd5: konst_a = 8'h60;
-            5'd6: konst_a = 8'h40;
-            5'd7: konst_a = 8'h20;
-            5'd16,5'd17,5'd18,5'd19: konst_a = kreg_r[ka_sel[1:0]];
-            5'd20,5'd21,5'd22,5'd23: konst_a = kreg_g[ka_sel[1:0]];
-            5'd24,5'd25,5'd26,5'd27: konst_a = kreg_b[ka_sel[1:0]];
-            5'd28,5'd29,5'd30,5'd31: konst_a = kreg_a[ka_sel[1:0]];
-            default: konst_a = 8'hFF;
+            5'd0: konst_a=8'hFF; 5'd1: konst_a=8'hDF; 5'd2: konst_a=8'hBF; 5'd3: konst_a=8'h9F;
+            5'd4: konst_a=8'h80; 5'd5: konst_a=8'h60; 5'd6: konst_a=8'h40; 5'd7: konst_a=8'h20;
+            5'd16,5'd17,5'd18,5'd19: konst_a=kreg_r[ka_sel[1:0]];
+            5'd20,5'd21,5'd22,5'd23: konst_a=kreg_g[ka_sel[1:0]];
+            5'd24,5'd25,5'd26,5'd27: konst_a=kreg_b[ka_sel[1:0]];
+            5'd28,5'd29,5'd30,5'd31: konst_a=kreg_a[ka_sel[1:0]];
+            default: konst_a=8'hFF;
         endcase
     end
 
-    // TEV Swap Table (BP 0xF6..0xFD bits [3:0], indexed by aenv[1:0] rswap / aenv[3:2] tswap)
-    function automatic logic [7:0] swap_ch(input logic [1:0] sel, input logic [7:0] r, input logic [7:0] g, input logic [7:0] b, input logic [7:0] a);
+    function automatic logic [7:0] swap_ch(input logic [1:0] sel, input logic [7:0] r, g, b, a);
         case (sel)
             2'd0: swap_ch = r;
             2'd1: swap_ch = g;
@@ -633,21 +788,26 @@ module flipper_gx_tev (
     wire [7:0] sw_ras_g = swap_ch(tev_ksel[{rswap_id, 1'b0}][3:2], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
     wire [7:0] sw_ras_b = swap_ch(tev_ksel[{rswap_id, 1'b1}][1:0], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
     wire [7:0] sw_ras_a = swap_ch(tev_ksel[{rswap_id, 1'b1}][3:2], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
-    wire [7:0] sw_tex_r = swap_ch(tev_ksel[{tswap_id, 1'b0}][1:0], l_tex_r, l_tex_g, l_tex_b, l_tex_a);
-    wire [7:0] sw_tex_g = swap_ch(tev_ksel[{tswap_id, 1'b0}][3:2], l_tex_r, l_tex_g, l_tex_b, l_tex_a);
-    wire [7:0] sw_tex_b = swap_ch(tev_ksel[{tswap_id, 1'b1}][1:0], l_tex_r, l_tex_g, l_tex_b, l_tex_a);
-    wire [7:0] sw_tex_a = swap_ch(tev_ksel[{tswap_id, 1'b1}][3:2], l_tex_r, l_tex_g, l_tex_b, l_tex_a);
+    wire [7:0] sw_tex_r = swap_ch(tev_ksel[{tswap_id, 1'b0}][1:0], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
+    wire [7:0] sw_tex_g = swap_ch(tev_ksel[{tswap_id, 1'b0}][3:2], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
+    wire [7:0] sw_tex_b = swap_ch(tev_ksel[{tswap_id, 1'b1}][1:0], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
+    wire [7:0] sw_tex_a = swap_ch(tev_ksel[{tswap_id, 1'b1}][3:2], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
+
+    wire signed [11:0] a0_cr0 = ctx_cr[alu0_pick_id][0], a0_cr1 = ctx_cr[alu0_pick_id][1], a0_cr2 = ctx_cr[alu0_pick_id][2], a0_cr3 = ctx_cr[alu0_pick_id][3];
+    wire signed [11:0] a0_cg0 = ctx_cg[alu0_pick_id][0], a0_cg1 = ctx_cg[alu0_pick_id][1], a0_cg2 = ctx_cg[alu0_pick_id][2], a0_cg3 = ctx_cg[alu0_pick_id][3];
+    wire signed [11:0] a0_cb0 = ctx_cb[alu0_pick_id][0], a0_cb1 = ctx_cb[alu0_pick_id][1], a0_cb2 = ctx_cb[alu0_pick_id][2], a0_cb3 = ctx_cb[alu0_pick_id][3];
+    wire signed [11:0] a0_ca0 = ctx_ca[alu0_pick_id][0], a0_ca1 = ctx_ca[alu0_pick_id][1], a0_ca2 = ctx_ca[alu0_pick_id][2], a0_ca3 = ctx_ca[alu0_pick_id][3];
 
     function automatic logic [23:0] sel_c_in(input logic [3:0] s);
         case (s)
-            4'd0:  sel_c_in = {clamp8_s12(cr[0]), clamp8_s12(cg[0]), clamp8_s12(cb[0])};
-            4'd1:  sel_c_in = {3{clamp8_s12(ca[0])}};
-            4'd2:  sel_c_in = {clamp8_s12(cr[1]), clamp8_s12(cg[1]), clamp8_s12(cb[1])};
-            4'd3:  sel_c_in = {3{clamp8_s12(ca[1])}};
-            4'd4:  sel_c_in = {clamp8_s12(cr[2]), clamp8_s12(cg[2]), clamp8_s12(cb[2])};
-            4'd5:  sel_c_in = {3{clamp8_s12(ca[2])}};
-            4'd6:  sel_c_in = {clamp8_s12(cr[3]), clamp8_s12(cg[3]), clamp8_s12(cb[3])};
-            4'd7:  sel_c_in = {3{clamp8_s12(ca[3])}};
+            4'd0:  sel_c_in = {clamp8_s12(a0_cr0), clamp8_s12(a0_cg0), clamp8_s12(a0_cb0)};
+            4'd1:  sel_c_in = {3{clamp8_s12(a0_ca0)}};
+            4'd2:  sel_c_in = {clamp8_s12(a0_cr1), clamp8_s12(a0_cg1), clamp8_s12(a0_cb1)};
+            4'd3:  sel_c_in = {3{clamp8_s12(a0_ca1)}};
+            4'd4:  sel_c_in = {clamp8_s12(a0_cr2), clamp8_s12(a0_cg2), clamp8_s12(a0_cb2)};
+            4'd5:  sel_c_in = {3{clamp8_s12(a0_ca2)}};
+            4'd6:  sel_c_in = {clamp8_s12(a0_cr3), clamp8_s12(a0_cg3), clamp8_s12(a0_cb3)};
+            4'd7:  sel_c_in = {3{clamp8_s12(a0_ca3)}};
             4'd8:  sel_c_in = {sw_tex_r, sw_tex_g, sw_tex_b};
             4'd9:  sel_c_in = {3{sw_tex_a}};
             4'd10: sel_c_in = {sw_ras_r, sw_ras_g, sw_ras_b};
@@ -661,10 +821,10 @@ module flipper_gx_tev (
 
     function automatic logic [7:0] sel_a_in(input logic [2:0] s);
         case (s)
-            3'd0: sel_a_in = clamp8_s12(ca[0]);
-            3'd1: sel_a_in = clamp8_s12(ca[1]);
-            3'd2: sel_a_in = clamp8_s12(ca[2]);
-            3'd3: sel_a_in = clamp8_s12(ca[3]);
+            3'd0: sel_a_in = clamp8_s12(a0_ca0);
+            3'd1: sel_a_in = clamp8_s12(a0_ca1);
+            3'd2: sel_a_in = clamp8_s12(a0_ca2);
+            3'd3: sel_a_in = clamp8_s12(a0_ca3);
             3'd4: sel_a_in = sw_tex_a;
             3'd5: sel_a_in = sw_ras_a;
             3'd6: sel_a_in = konst_a;
@@ -676,61 +836,100 @@ module flipper_gx_tev (
     wire [23:0] cb_rgb = sel_c_in(cenv[11:8]);
     wire [23:0] cc_rgb = sel_c_in(cenv[7:4]);
     wire [23:0] cd_rgb = sel_c_in(cenv[3:0]);
-
-    wire [7:0] aa_v = sel_a_in(aenv[15:13]);
-    wire [7:0] ab_v = sel_a_in(aenv[12:10]);
-    wire [7:0] ac_v = sel_a_in(aenv[9:7]);
-    wire [7:0] ad_v = sel_a_in(aenv[6:4]);
+    wire [7:0]  aa_v   = sel_a_in(aenv[15:13]);
+    wire [7:0]  ab_v   = sel_a_in(aenv[12:10]);
+    wire [7:0]  ac_v   = sel_a_in(aenv[9:7]);
+    wire [7:0]  ad_v   = sel_a_in(aenv[6:4]);
 
     logic signed [11:0] cd_r, cd_g, cd_b, ad_s;
     always_comb begin
         case (cenv[3:0])
-            4'd0: begin cd_r = cr[0]; cd_g = cg[0]; cd_b = cb[0]; end
-            4'd1: begin cd_r = ca[0]; cd_g = ca[0]; cd_b = ca[0]; end
-            4'd2: begin cd_r = cr[1]; cd_g = cg[1]; cd_b = cb[1]; end
-            4'd3: begin cd_r = ca[1]; cd_g = ca[1]; cd_b = ca[1]; end
-            4'd4: begin cd_r = cr[2]; cd_g = cg[2]; cd_b = cb[2]; end
-            4'd5: begin cd_r = ca[2]; cd_g = ca[2]; cd_b = ca[2]; end
-            4'd6: begin cd_r = cr[3]; cd_g = cg[3]; cd_b = cb[3]; end
-            4'd7: begin cd_r = ca[3]; cd_g = ca[3]; cd_b = ca[3]; end
-            default: begin
-                cd_r = {4'd0, cd_rgb[23:16]};
-                cd_g = {4'd0, cd_rgb[15:8]};
-                cd_b = {4'd0, cd_rgb[7:0]};
-            end
+            4'd0: begin cd_r = a0_cr0; cd_g = a0_cg0; cd_b = a0_cb0; end
+            4'd1: begin cd_r = a0_ca0; cd_g = a0_ca0; cd_b = a0_ca0; end
+            4'd2: begin cd_r = a0_cr1; cd_g = a0_cg1; cd_b = a0_cb1; end
+            4'd3: begin cd_r = a0_ca1; cd_g = a0_ca1; cd_b = a0_ca1; end
+            4'd4: begin cd_r = a0_cr2; cd_g = a0_cg2; cd_b = a0_cb2; end
+            4'd5: begin cd_r = a0_ca2; cd_g = a0_ca2; cd_b = a0_ca2; end
+            4'd6: begin cd_r = a0_cr3; cd_g = a0_cg3; cd_b = a0_cb3; end
+            4'd7: begin cd_r = a0_ca3; cd_g = a0_ca3; cd_b = a0_ca3; end
+            default: begin cd_r = {4'd0, cd_rgb[23:16]}; cd_g = {4'd0, cd_rgb[15:8]}; cd_b = {4'd0, cd_rgb[7:0]}; end
         endcase
         case (aenv[6:4])
-            3'd0: ad_s = ca[0];
-            3'd1: ad_s = ca[1];
-            3'd2: ad_s = ca[2];
-            3'd3: ad_s = ca[3];
+            3'd0: ad_s = a0_ca0;
+            3'd1: ad_s = a0_ca1;
+            3'd2: ad_s = a0_ca2;
+            3'd3: ad_s = a0_ca3;
             default: ad_s = {4'd0, ad_v};
         endcase
     end
 
-    // Pipeline stage registers between input/swap/konst mux and DSP combiner
-    logic [23:0]        ca_rgb_r, cb_rgb_r, cc_rgb_r;
-    logic signed [11:0] cd_r_r, cd_g_r, cd_b_r, ad_s_r;
-    logic [7:0]         aa_r, ab_r, ac_r;
-    logic [23:0]        cenv_r, aenv_r;
+    wire stg_c_no_mul = (cenv[17:16] == 2'd3) ||
+                        ((cenv[15:12] == 4'd15) && ((cenv[11:8] == 4'd15) || (cenv[7:4] == 4'd15)));
+    wire stg_a_no_mul = (aenv[17:16] == 2'd3) ||
+                        ((aenv[15:13] == 3'd7)  && ((aenv[12:10] == 3'd7) || (aenv[9:7] == 3'd7)));
+    wire stg_skip_mul = stg_c_no_mul && stg_a_no_mul;
 
-    // Authentic Flipper TEV Compare Mode (bias==3): scale_m selects R8(0), GR16(1), BGR24(2), RGB8(3)
-    wire cmp_r8    = cenv_r[18] ? (ca_rgb_r[23:16] == cb_rgb_r[23:16]) : (ca_rgb_r[23:16] > cb_rgb_r[23:16]);
-    wire cmp_gr16  = cenv_r[18] ? ({ca_rgb_r[15:8], ca_rgb_r[23:16]} == {cb_rgb_r[15:8], cb_rgb_r[23:16]})
-                                : ({ca_rgb_r[15:8], ca_rgb_r[23:16]} >  {cb_rgb_r[15:8], cb_rgb_r[23:16]});
-    wire cmp_bgr24 = cenv_r[18] ? ({ca_rgb_r[7:0], ca_rgb_r[15:8], ca_rgb_r[23:16]} == {cb_rgb_r[7:0], cb_rgb_r[15:8], cb_rgb_r[23:16]})
-                                : ({ca_rgb_r[7:0], ca_rgb_r[15:8], ca_rgb_r[23:16]} >  {cb_rgb_r[7:0], cb_rgb_r[15:8], cb_rgb_r[23:16]});
-    wire cmp_g8    = cenv_r[18] ? (ca_rgb_r[15:8] == cb_rgb_r[15:8]) : (ca_rgb_r[15:8] > cb_rgb_r[15:8]);
-    wire cmp_b8    = cenv_r[18] ? (ca_rgb_r[7:0]  == cb_rgb_r[7:0])  : (ca_rgb_r[7:0]  > cb_rgb_r[7:0]);
-    wire cmp_res_r = (cenv_r[21:20] == 2'd0) ? cmp_r8 : (cenv_r[21:20] == 2'd1) ? cmp_gr16 : (cenv_r[21:20] == 2'd2) ? cmp_bgr24 : cmp_r8;
-    wire cmp_res_g = (cenv_r[21:20] == 2'd0) ? cmp_r8 : (cenv_r[21:20] == 2'd1) ? cmp_gr16 : (cenv_r[21:20] == 2'd2) ? cmp_bgr24 : cmp_g8;
-    wire cmp_res_b = (cenv_r[21:20] == 2'd0) ? cmp_r8 : (cenv_r[21:20] == 2'd1) ? cmp_gr16 : (cenv_r[21:20] == 2'd2) ? cmp_bgr24 : cmp_b8;
-    wire cmp_a_res = (aenv_r[21:20] == 2'd0) ? (aenv_r[18] ? (ca_rgb_r[23:16] == cb_rgb_r[23:16]) : (ca_rgb_r[23:16] > cb_rgb_r[23:16])) :
-                     (aenv_r[21:20] == 2'd1) ? (aenv_r[18] ? ({ca_rgb_r[15:8], ca_rgb_r[23:16]} == {cb_rgb_r[15:8], cb_rgb_r[23:16]})
-                                                           : ({ca_rgb_r[15:8], ca_rgb_r[23:16]} >  {cb_rgb_r[15:8], cb_rgb_r[23:16]})) :
-                     (aenv_r[21:20] == 2'd2) ? (aenv_r[18] ? ({ca_rgb_r[7:0], ca_rgb_r[15:8], ca_rgb_r[23:16]} == {cb_rgb_r[7:0], cb_rgb_r[15:8], cb_rgb_r[23:16]})
-                                                           : ({ca_rgb_r[7:0], ca_rgb_r[15:8], ca_rgb_r[23:16]} >  {cb_rgb_r[7:0], cb_rgb_r[15:8], cb_rgb_r[23:16]})) :
-                                               (aenv_r[18] ? (aa_r == ab_r) : (aa_r > ab_r));
+    // -------------------------------------------------------------------------
+    // ALU Stage 1 (Reset-Free DSP48E2 Blend Multiply) & ALU Stage 2 (Finish/WB)
+    // -------------------------------------------------------------------------
+    logic [23:0]        ca_rgb_r1, cb_rgb_r1, cc_rgb_r1;
+    logic signed [11:0] cd_r_r1, cd_g_r1, cd_b_r1, ad_s_r1;
+    logic [7:0]         aa_r1, ab_r1, ac_r1;
+    logic [23:0]        cenv_r1, aenv_r1;
+    logic               bterm_zero_r1;
+
+    logic [23:0]        ca_rgb_r2, cb_rgb_r2, cc_rgb_r2;
+    logic signed [11:0] cd_r_r2, cd_g_r2, cd_b_r2, ad_s_r2;
+    logic [7:0]         aa_r2, ab_r2, ac_r2;
+    logic [23:0]        cenv_r2, aenv_r2;
+    logic               bterm_zero_r2;
+
+    (* use_dsp = "yes" *) logic signed [18:0] bterm_r_raw, bterm_g_raw, bterm_b_raw, bterm_a_raw;
+
+    always_ff @(posedge clk) begin
+        if (alu0_pick_v) begin
+            ca_rgb_r1     <= ca_rgb; cb_rgb_r1 <= cb_rgb; cc_rgb_r1 <= cc_rgb;
+            cd_r_r1       <= cd_r;   cd_g_r1   <= cd_g;   cd_b_r1   <= cd_b;
+            aa_r1         <= aa_v;   ab_r1     <= ab_v;   ac_r1     <= ac_v;
+            ad_s_r1       <= ad_s;
+            cenv_r1       <= cenv;   aenv_r1   <= aenv;
+            bterm_zero_r1 <= stg_skip_mul;
+            alu1_id       <= alu0_pick_id;
+            alu1_stg      <= a0_stg;
+        end
+        if (alu1_v) begin
+            bterm_r_raw   <= tev_blend_raw(ca_rgb_r1[23:16], cb_rgb_r1[23:16], cc_rgb_r1[23:16]);
+            bterm_g_raw   <= tev_blend_raw(ca_rgb_r1[15:8],  cb_rgb_r1[15:8],  cc_rgb_r1[15:8]);
+            bterm_b_raw   <= tev_blend_raw(ca_rgb_r1[7:0],   cb_rgb_r1[7:0],   cc_rgb_r1[7:0]);
+            bterm_a_raw   <= tev_blend_raw(aa_r1, ab_r1, ac_r1);
+            ca_rgb_r2     <= ca_rgb_r1; cb_rgb_r2 <= cb_rgb_r1; cc_rgb_r2 <= cc_rgb_r1;
+            cd_r_r2       <= cd_r_r1;   cd_g_r2   <= cd_g_r1;   cd_b_r2   <= cd_b_r1;
+            aa_r2         <= aa_r1;     ab_r2     <= ab_r1;     ac_r2     <= ac_r1;
+            ad_s_r2       <= ad_s_r1;
+            cenv_r2       <= cenv_r1;   aenv_r2   <= aenv_r1;
+            bterm_zero_r2 <= bterm_zero_r1;
+            alu2_id       <= alu1_id;
+            alu2_stg      <= alu1_stg;
+        end
+    end
+
+    // Compare mode + Stage finish (ALU2)
+    wire cmp_r8    = cenv_r2[18] ? (ca_rgb_r2[23:16] == cb_rgb_r2[23:16]) : (ca_rgb_r2[23:16] > cb_rgb_r2[23:16]);
+    wire cmp_gr16  = cenv_r2[18] ? ({ca_rgb_r2[15:8], ca_rgb_r2[23:16]} == {cb_rgb_r2[15:8], cb_rgb_r2[23:16]})
+                                 : ({ca_rgb_r2[15:8], ca_rgb_r2[23:16]} >  {cb_rgb_r2[15:8], cb_rgb_r2[23:16]});
+    wire cmp_bgr24 = cenv_r2[18] ? ({ca_rgb_r2[7:0], ca_rgb_r2[15:8], ca_rgb_r2[23:16]} == {cb_rgb_r2[7:0], cb_rgb_r2[15:8], cb_rgb_r2[23:16]})
+                                 : ({ca_rgb_r2[7:0], ca_rgb_r2[15:8], ca_rgb_r2[23:16]} >  {cb_rgb_r2[7:0], cb_rgb_r2[15:8], cb_rgb_r2[23:16]});
+    wire cmp_g8    = cenv_r2[18] ? (ca_rgb_r2[15:8] == cb_rgb_r2[15:8]) : (ca_rgb_r2[15:8] > cb_rgb_r2[15:8]);
+    wire cmp_b8    = cenv_r2[18] ? (ca_rgb_r2[7:0]  == cb_rgb_r2[7:0])  : (ca_rgb_r2[7:0]  > cb_rgb_r2[7:0]);
+    wire cmp_res_r = (cenv_r2[21:20] == 2'd0) ? cmp_r8 : (cenv_r2[21:20] == 2'd1) ? cmp_gr16 : (cenv_r2[21:20] == 2'd2) ? cmp_bgr24 : cmp_r8;
+    wire cmp_res_g = (cenv_r2[21:20] == 2'd0) ? cmp_r8 : (cenv_r2[21:20] == 2'd1) ? cmp_gr16 : (cenv_r2[21:20] == 2'd2) ? cmp_bgr24 : cmp_g8;
+    wire cmp_res_b = (cenv_r2[21:20] == 2'd0) ? cmp_r8 : (cenv_r2[21:20] == 2'd1) ? cmp_gr16 : (cenv_r2[21:20] == 2'd2) ? cmp_bgr24 : cmp_b8;
+    wire cmp_a_res = (aenv_r2[21:20] == 2'd0) ? (aenv_r2[18] ? (ca_rgb_r2[23:16] == cb_rgb_r2[23:16]) : (ca_rgb_r2[23:16] > cb_rgb_r2[23:16])) :
+                     (aenv_r2[21:20] == 2'd1) ? (aenv_r2[18] ? ({ca_rgb_r2[15:8], ca_rgb_r2[23:16]} == {cb_rgb_r2[15:8], cb_rgb_r2[23:16]})
+                                                            : ({ca_rgb_r2[15:8], ca_rgb_r2[23:16]} >  {cb_rgb_r2[15:8], cb_rgb_r2[23:16]})) :
+                     (aenv_r2[21:20] == 2'd2) ? (aenv_r2[18] ? ({ca_rgb_r2[7:0], ca_rgb_r2[15:8], ca_rgb_r2[23:16]} == {cb_rgb_r2[7:0], cb_rgb_r2[15:8], cb_rgb_r2[23:16]})
+                                                            : ({ca_rgb_r2[7:0], ca_rgb_r2[15:8], ca_rgb_r2[23:16]} >  {cb_rgb_r2[7:0], cb_rgb_r2[15:8], cb_rgb_r2[23:16]})) :
+                                                (aenv_r2[18] ? (aa_r2 == ab_r2) : (aa_r2 > ab_r2));
 
     function automatic logic signed [11:0] tev_cmp_clamp(input logic signed [11:0] d, input logic [7:0] c, input logic pass, input logic do_clamp);
         logic signed [13:0] sum_v;
@@ -748,80 +947,82 @@ module flipper_gx_tev (
         end
     endfunction
 
-    // Pure-PL Stage-Mul Bypass: detect when blend multiply output is guaranteed 0 (pass-through/decal) or compare mode
-    wire stg_c_no_mul = (cenv[17:16] == 2'd3) ||
-                        ((cenv[15:12] == 4'd15) && ((cenv[11:8] == 4'd15) || (cenv[7:4] == 4'd15)));
-    wire stg_a_no_mul = (aenv[17:16] == 2'd3) ||
-                        ((aenv[15:13] == 3'd7)  && ((aenv[12:10] == 3'd7) || (aenv[9:7] == 3'd7)));
-    wire stg_skip_mul = stg_c_no_mul && stg_a_no_mul;
-    logic bterm_zero_r;
+    wire [7:0] bt_r = bterm_zero_r2 ? 8'd0 : bterm_r_raw[15:8];
+    wire [7:0] bt_g = bterm_zero_r2 ? 8'd0 : bterm_g_raw[15:8];
+    wire [7:0] bt_b = bterm_zero_r2 ? 8'd0 : bterm_b_raw[15:8];
+    wire [7:0] bt_a = bterm_zero_r2 ? 8'd0 : bterm_a_raw[15:8];
 
-    // Reset-free TEV combiner input registers (no negedge rst_n on DSP48E2 inputs!)
-    wire tev_ind_active     = (num_ind_stages != 3'd0) && ({1'b0, ind_bt} < num_ind_stages) &&
-                              (ind_mid != 4'd0 || cur_ind_cmd[8:7] != 2'd0);
-    wire tev_need_tex_fetch = stg_tex_en && (
-        tev_ind_active ||
-        ((num_ind_stages != 3'd0) && cur_ind_cmd[20]) ||
-        (!tex_valid_cur || (tex_map_cur != stg_tex_map) || (tex_coord_cur != stg_tex_tc) || tex_was_ind)
+    wire signed [11:0] next_r = (cenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(cd_r_r2, cc_rgb_r2[23:16], cmp_res_r, cenv_r2[19])
+                                                         : tev_stage_finish(bt_r, cd_r_r2, cenv_r2[18], cenv_r2[17:16], cenv_r2[21:20], cenv_r2[19]);
+    wire signed [11:0] next_g = (cenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(cd_g_r2, cc_rgb_r2[15:8],  cmp_res_g, cenv_r2[19])
+                                                         : tev_stage_finish(bt_g, cd_g_r2, cenv_r2[18], cenv_r2[17:16], cenv_r2[21:20], cenv_r2[19]);
+    wire signed [11:0] next_b = (cenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(cd_b_r2, cc_rgb_r2[7:0],   cmp_res_b, cenv_r2[19])
+                                                         : tev_stage_finish(bt_b, cd_b_r2, cenv_r2[18], cenv_r2[17:16], cenv_r2[21:20], cenv_r2[19]);
+    wire signed [11:0] next_a = (aenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(ad_s_r2, ac_r2,            cmp_a_res, aenv_r2[19])
+                                                         : tev_stage_finish(bt_a, ad_s_r2, aenv_r2[18], aenv_r2[17:16], aenv_r2[21:20], aenv_r2[19]);
+
+    wire [7:0]  a2_fin_r   = clamp8_s12((cenv_r2[23:22] == 2'd0) ? next_r : ctx_cr[alu2_id][0]);
+    wire [7:0]  a2_fin_g   = clamp8_s12((cenv_r2[23:22] == 2'd0) ? next_g : ctx_cg[alu2_id][0]);
+    wire [7:0]  a2_fin_b   = clamp8_s12((cenv_r2[23:22] == 2'd0) ? next_b : ctx_cb[alu2_id][0]);
+    wire [7:0]  a2_fin_a   = clamp8_s12((aenv_r2[23:22] == 2'd0) ? next_a : ctx_ca[alu2_id][0]);
+    wire [31:0] a2_tex     = ctx_tex[alu2_id];
+    wire [23:0] a2_ztex_c  = (bp_ztex_type == 2'd0) ? ({16'd0, a2_tex[7:0]} + bp_ztex0) :
+                             (bp_ztex_type == 2'd1) ? ({8'd0,  a2_tex[7:0], a2_tex[31:24]} + bp_ztex0) :
+                                                      ({a2_tex[7:0], a2_tex[31:24], a2_tex[23:16]} + bp_ztex0);
+    wire        ac0_c      = alpha_cmp(bp_alpha_test[18:16], a2_fin_a, bp_alpha_test[7:0]);
+    wire        ac1_c      = alpha_cmp(bp_alpha_test[21:19], a2_fin_a, bp_alpha_test[15:8]);
+    wire        apass_c    = (bp_alpha_test[23:22] == 2'd0) ? (ac0_c & ac1_c) :
+                             (bp_alpha_test[23:22] == 2'd1) ? (ac0_c | ac1_c) :
+                             (bp_alpha_test[23:22] == 2'd2) ? (ac0_c ^ ac1_c) :
+                                                              ~(ac0_c ^ ac1_c);
+
+    // Next-stage TEX check after ALU2
+    wire [3:0]  a2_nxt_stg     = alu2_stg + 4'd1;
+    wire [23:0] a2_nxt_ord     = tev_order[a2_nxt_stg[3:1]];
+    wire        a2_nxt_tex_en  = stg_is_tex_en(a2_nxt_stg, a2_nxt_ord);
+    wire [2:0]  a2_nxt_map     = stg_get_map(a2_nxt_stg, a2_nxt_ord);
+    wire [2:0]  a2_nxt_tc      = stg_get_tc(a2_nxt_stg, a2_nxt_ord);
+    wire [23:0] a2_nxt_icmd    = ind_cmd[a2_nxt_stg];
+    wire        a2_nxt_ind_act = ind_mode_c && ({1'b0, a2_nxt_icmd[1:0]} < num_ind_stages) &&
+                                 (a2_nxt_icmd[12:9] != 4'd0 || a2_nxt_icmd[8:7] != 2'd0);
+    wire        a2_nxt_need_tx = a2_nxt_tex_en && (
+        (ind_mode_c && a2_nxt_icmd[20]) ||
+        !ctx_tex_valid[alu2_id] ||
+        (ctx_tex_map[alu2_id] != a2_nxt_map) ||
+        (ctx_tex_tc[alu2_id]  != a2_nxt_tc)  ||
+        ctx_tex_ind[alu2_id]
     );
-    wire tev_load_inputs = (tst == TEV_LOAD_IN) || ((tst == TEV_CHECK_TEX) && !tev_need_tex_fetch);
 
-    always_ff @(posedge clk) begin
-        if (tev_load_inputs) begin
-            ca_rgb_r     <= ca_rgb; cb_rgb_r <= cb_rgb; cc_rgb_r <= cc_rgb;
-            cd_r_r       <= cd_r;   cd_g_r   <= cd_g;   cd_b_r   <= cd_b;
-            aa_r         <= aa_v;   ab_r     <= ab_v;   ac_r     <= ac_v;
-            ad_s_r       <= ad_s;
-            cenv_r       <= cenv;   aenv_r   <= aenv;
-            bterm_zero_r <= stg_skip_mul;
-        end
-    end
-
-    // Reset-free DSP48E2 blend product registers (full 19-bit sum -> packs DSP48E2 PREG cleanly!)
-    (* use_dsp = "yes" *) logic signed [18:0] bterm_r_raw, bterm_g_raw, bterm_b_raw, bterm_a_raw;
-    always_ff @(posedge clk) begin
-        if (tst == TEV_MUL) begin
-            bterm_r_raw <= tev_blend_raw(ca_rgb_r[23:16], cb_rgb_r[23:16], cc_rgb_r[23:16]);
-            bterm_g_raw <= tev_blend_raw(ca_rgb_r[15:8],  cb_rgb_r[15:8],  cc_rgb_r[15:8]);
-            bterm_b_raw <= tev_blend_raw(ca_rgb_r[7:0],   cb_rgb_r[7:0],   cc_rgb_r[7:0]);
-            bterm_a_raw <= tev_blend_raw(aa_r, ab_r, ac_r);
-        end
-    end
-
-    wire [7:0] bt_r = bterm_zero_r ? 8'd0 : bterm_r_raw[15:8];
-    wire [7:0] bt_g = bterm_zero_r ? 8'd0 : bterm_g_raw[15:8];
-    wire [7:0] bt_b = bterm_zero_r ? 8'd0 : bterm_b_raw[15:8];
-    wire [7:0] bt_a = bterm_zero_r ? 8'd0 : bterm_a_raw[15:8];
-
-    // Compare mode (bias==3) bypasses bterm_*_raw and uses tev_cmp_clamp with cmp_res_r/g/b & cmp_a_res
-    wire signed [11:0] next_r = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_r_r, cc_rgb_r[23:16], cmp_res_r, cenv_r[19])
-                                                       : tev_stage_finish(bt_r, cd_r_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
-    wire signed [11:0] next_g = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_g_r, cc_rgb_r[15:8],  cmp_res_g, cenv_r[19])
-                                                       : tev_stage_finish(bt_g, cd_g_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
-    wire signed [11:0] next_b = (cenv_r[17:16] == 2'd3) ? tev_cmp_clamp(cd_b_r, cc_rgb_r[7:0],   cmp_res_b, cenv_r[19])
-                                                       : tev_stage_finish(bt_b, cd_b_r, cenv_r[18], cenv_r[17:16], cenv_r[21:20], cenv_r[19]);
-    wire signed [11:0] next_a = (aenv_r[17:16] == 2'd3) ? tev_cmp_clamp(ad_s_r, ac_r,            cmp_a_res, aenv_r[19])
-                                                       : tev_stage_finish(bt_a, ad_s_r, aenv_r[18], aenv_r[17:16], aenv_r[21:20], aenv_r[19]);
-
-    // INDTEX 2x3 Matrix Multiply (reset-free DSP48E2 PREG pipeline -> eliminates 6x DPOP-3 combinational DSPs!)
-    wire [1:0] ind_m = (ind_mid[1:0] == 2'd0) ? 2'd0 : (ind_mid[1:0] - 2'd1);
+    // -------------------------------------------------------------------------
+    // INDTEX 2x3 Matrix Multiply (reset-free DSP48E2, active on ctx[0] in ind_mode_c)
+    // -------------------------------------------------------------------------
+    wire [23:0] c0_icmd = ind_cmd[ctx_stg[retire_ptr]];
+    wire [3:0]  c0_imid = c0_icmd[12:9];
+    wire [1:0]  ind_m   = (c0_imid[1:0] == 2'd0) ? 2'd0 : (c0_imid[1:0] - 2'd1);
     (* use_dsp = "yes" *) logic signed [21:0] ind_p_sa_r, ind_p_tc_r, ind_p_ue_r;
     (* use_dsp = "yes" *) logic signed [21:0] ind_p_sb_r, ind_p_td_r, ind_p_uf_r;
 
     always_ff @(posedge clk) begin
-        if (tst == TEV_WAIT_IND && tex_resp_valid) begin
+        if (in_fire && ind_mode_c) ind_bump_a <= 8'd0;
+        if (tex_resp_valid && tex_ind_fifo[tex_rd_ptr]) begin
             logic [7:0] r_s, r_t, r_u;
-            case (cur_ind_cmd[3:2])
+            case (c0_icmd[3:2])
                 2'd1:    begin r_s = {3'd0, tex_resp_a[4:0]}; r_t = {3'd0, tex_resp_b[4:0]}; r_u = {3'd0, tex_resp_g[4:0]}; end
                 2'd2:    begin r_s = {4'd0, tex_resp_a[3:0]}; r_t = {4'd0, tex_resp_b[3:0]}; r_u = {4'd0, tex_resp_g[3:0]}; end
                 2'd3:    begin r_s = {5'd0, tex_resp_a[2:0]}; r_t = {5'd0, tex_resp_b[2:0]}; r_u = {5'd0, tex_resp_g[2:0]}; end
                 default: begin r_s = tex_resp_a;              r_t = tex_resp_b;              r_u = tex_resp_g;              end
             endcase
-            ind_s_val <= cur_ind_cmd[4] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, r_s}) - 9'sd128) : ($signed({1'b0, r_s}) + 9'sd1)) : $signed({1'b0, r_s});
-            ind_t_val <= cur_ind_cmd[5] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, r_t}) - 9'sd128) : ($signed({1'b0, r_t}) + 9'sd1)) : $signed({1'b0, r_t});
-            ind_u_val <= cur_ind_cmd[6] ? ((cur_ind_cmd[3:2] == 2'd0) ? ($signed({1'b0, r_u}) - 9'sd128) : ($signed({1'b0, r_u}) + 9'sd1)) : $signed({1'b0, r_u});
+            ind_s_val <= c0_icmd[4] ? ((c0_icmd[3:2] == 2'd0) ? ($signed({1'b0, r_s}) - 9'sd128) : ($signed({1'b0, r_s}) + 9'sd1)) : $signed({1'b0, r_s});
+            ind_t_val <= c0_icmd[5] ? ((c0_icmd[3:2] == 2'd0) ? ($signed({1'b0, r_t}) - 9'sd128) : ($signed({1'b0, r_t}) + 9'sd1)) : $signed({1'b0, r_t});
+            ind_u_val <= c0_icmd[6] ? ((c0_icmd[3:2] == 2'd0) ? ($signed({1'b0, r_u}) - 9'sd128) : ($signed({1'b0, r_u}) + 9'sd1)) : $signed({1'b0, r_u});
+            case (c0_icmd[8:7])
+                2'd1: ind_bump_a <= tex_resp_a;
+                2'd2: ind_bump_a <= tex_resp_b;
+                2'd3: ind_bump_a <= tex_resp_g;
+                default: ind_bump_a <= 8'd0;
+            endcase
         end
-        if (tst == TEV_IND_MUL) begin
+        if (ctx_st[retire_ptr] == CS_IND_MUL) begin
             ind_p_sa_r <= ind_ma[ind_m] * ind_s_val;
             ind_p_tc_r <= ind_mc[ind_m] * ind_t_val;
             ind_p_ue_r <= ind_me[ind_m] * ind_u_val;
@@ -831,15 +1032,13 @@ module flipper_gx_tev (
         end
     end
 
-    logic signed [23:0] ind_sum_s, ind_sum_t;
-    logic signed [23:0] ind_du_c, ind_dv_c;
+    logic signed [23:0] ind_sum_s, ind_sum_t, ind_du_c, ind_dv_c;
     logic signed [6:0]  ind_sexp;
     always_comb begin
         ind_sum_s = {{2{ind_p_sa_r[21]}}, ind_p_sa_r} + {{2{ind_p_tc_r[21]}}, ind_p_tc_r} + {{2{ind_p_ue_r[21]}}, ind_p_ue_r};
         ind_sum_t = {{2{ind_p_sb_r[21]}}, ind_p_sb_r} + {{2{ind_p_td_r[21]}}, ind_p_td_r} + {{2{ind_p_uf_r[21]}}, ind_p_uf_r};
         ind_sexp  = $signed({1'b0, ind_scale[ind_m]}) - 7'sd17;
-        if (ind_mid[3:2] == 2'd0 && ind_mid[1:0] != 2'd0) begin
-            // Static 2x3 matrix (mid 1..3), output in Q20.4 texels
+        if (c0_imid[3:2] == 2'd0 && c0_imid[1:0] != 2'd0) begin
             if (ind_sexp >= 7'sd0) begin
                 ind_du_c = 24'((ind_sum_s >>> 6) <<< ((ind_sexp > 7'sd10) ? 7'sd10 : ind_sexp));
                 ind_dv_c = 24'((ind_sum_t >>> 6) <<< ((ind_sexp > 7'sd10) ? 7'sd10 : ind_sexp));
@@ -853,337 +1052,255 @@ module flipper_gx_tev (
         end
     end
 
-    // Shared output ZTex + Alpha-Test wires (used by both TEV_EXEC no-fog fast-exit and TEV_FINAL!)
-    wire tev_fast_exit_c = (bp_fog_p3[23:21] == 3'd0) && (cenv_r[23:22] == 2'd0) && (aenv_r[23:22] == 2'd0);
-    wire [23:0] out_ztex_c = (bp_ztex_type == 2'd0) ? ({16'd0, l_tex_a} + bp_ztex0) :
-                             (bp_ztex_type == 2'd1) ? ({8'd0,  l_tex_a, l_tex_r} + bp_ztex0) :
-                                                      ({l_tex_a, l_tex_r, l_tex_g} + bp_ztex0);
-    wire [7:0] alpha_test_in_c = (tst == TEV_EXEC) ? clamp8_s12(next_a) : clamp8_s12(ca[0]);
-    wire       ac0_c = alpha_cmp(bp_alpha_test[18:16], alpha_test_in_c, bp_alpha_test[7:0]);
-    wire       ac1_c = alpha_cmp(bp_alpha_test[21:19], alpha_test_in_c, bp_alpha_test[15:8]);
-    wire       apass_c = (bp_alpha_test[23:22] == 2'd0) ? (ac0_c & ac1_c) :
-                         (bp_alpha_test[23:22] == 2'd1) ? (ac0_c | ac1_c) :
-                         (bp_alpha_test[23:22] == 2'd2) ? (ac0_c ^ ac1_c) :
-                                                          ~(ac0_c ^ ac1_c);
+    // -------------------------------------------------------------------------
+    // Reset-Free Context Datapath & Output Registers
+    // -------------------------------------------------------------------------
+    always_ff @(posedge clk) begin
+        // 1. Pixel Ingress -> ctx[alloc_ptr]
+        if (in_fire) begin
+            ctx_ras0[alloc_ptr] <= {ras_r, ras_g, ras_b, ras_a};
+            ctx_ras1[alloc_ptr] <= {ras1_r, ras1_g, ras1_b, ras1_a};
+            ctx_u[alloc_ptr]    <= pix_u_texel;
+            ctx_v[alloc_ptr]    <= pix_v_texel;
+            ctx_lod[alloc_ptr]  <= pix_lod;
+            ctx_tex[alloc_ptr]  <= 32'hFFFF_FFFF;
+            for (int r = 0; r < 4; r = r + 1) begin
+                ctx_cr[alloc_ptr][r] <= creg_init_r[r];
+                ctx_cg[alloc_ptr][r] <= creg_init_g[r];
+                ctx_cb[alloc_ptr][r] <= creg_init_b[r];
+                ctx_ca[alloc_ptr][r] <= creg_init_a[r];
+            end
+            if (ind_mode_c) begin
+                ind_du_prev <= 24'sd0;
+                ind_dv_prev <= 24'sd0;
+            end
+        end
 
-    // Block 1: Control / FSM / Valid / Texture Latch Registers (async reset)
+        // 2. Fog Pipe Completion -> ctx_fog_q8[f4_id]
+        if (f4_v) begin
+            ctx_fog_q8[f4_id] <= fog_factor_q8;
+        end
+
+        // 3. TEX Issue (standard or indirect or IND_CALC)
+        if (ctx_st[retire_ptr] == CS_IND_CALC && tex_req_ready) begin
+            logic [3:0]         s0;
+            logic [23:0]        o0;
+            logic [2:0]         tmap0, ttc0;
+            logic signed [23:0] cur_du, cur_dv;
+            s0     = ctx_stg[retire_ptr];
+            o0     = tev_order[s0[3:1]];
+            tmap0  = stg_get_map(s0, o0);
+            ttc0   = stg_get_tc(s0, o0);
+            cur_du = ind_du_c + (c0_icmd[20] ? ind_du_prev : 24'sd0);
+            cur_dv = ind_dv_c + (c0_icmd[20] ? ind_dv_prev : 24'sd0);
+            ind_du_prev <= cur_du;
+            ind_dv_prev <= cur_dv;
+            tex_req_map <= tmap0;
+            tex_req_u   <= $signed(ctx_u[retire_ptr][ttc0]) + cur_du;
+            tex_req_v   <= $signed(ctx_v[retire_ptr][ttc0]) + cur_dv;
+            tex_req_lod <= ctx_lod[retire_ptr][ttc0];
+        end else if (tex_pick_v && tex_req_ready) begin
+            logic [3:0]  ps;
+            logic [23:0] po, picmd;
+            logic [2:0]  pmap, ptc, iref_map, iref_tc;
+            logic [3:0]  iref_ss, iref_ts;
+            ps    = ctx_stg[tex_pick_id];
+            po    = tev_order[ps[3:1]];
+            pmap  = stg_get_map(ps, po);
+            ptc   = stg_get_tc(ps, po);
+            picmd = ind_cmd[ps];
+            if (tex_pick_is_ind) begin
+                case (picmd[1:0])
+                    2'd0: begin iref_map = ras1_iref[2:0];   iref_tc = ras1_iref[5:3];   iref_ss = ras1_ss0[3:0];   iref_ts = ras1_ss0[7:4];   end
+                    2'd1: begin iref_map = ras1_iref[8:6];   iref_tc = ras1_iref[11:9];  iref_ss = ras1_ss0[11:8];  iref_ts = ras1_ss0[15:12]; end
+                    2'd2: begin iref_map = ras1_iref[14:12]; iref_tc = ras1_iref[17:15]; iref_ss = ras1_ss1[3:0];   iref_ts = ras1_ss1[7:4];   end
+                    2'd3: begin iref_map = ras1_iref[20:18]; iref_tc = ras1_iref[23:21]; iref_ss = ras1_ss1[11:8];  iref_ts = ras1_ss1[15:12]; end
+                endcase
+                tex_req_map <= iref_map;
+                tex_req_u   <= $signed(ctx_u[tex_pick_id][iref_tc]) >>> iref_ss;
+                tex_req_v   <= $signed(ctx_v[tex_pick_id][iref_tc]) >>> iref_ts;
+                tex_req_lod <= 4'd0;
+            end else if (ind_mode_c && picmd[20]) begin
+                tex_req_map <= pmap;
+                tex_req_u   <= $signed(ctx_u[tex_pick_id][ptc]) + ind_du_prev;
+                tex_req_v   <= $signed(ctx_v[tex_pick_id][ptc]) + ind_dv_prev;
+                tex_req_lod <= ctx_lod[tex_pick_id][ptc];
+            end else begin
+                tex_req_map <= pmap;
+                tex_req_u   <= $signed(ctx_u[tex_pick_id][ptc]);
+                tex_req_v   <= $signed(ctx_v[tex_pick_id][ptc]);
+                tex_req_lod <= ctx_lod[tex_pick_id][ptc];
+            end
+        end
+
+        // 4. TEX Return -> ctx_tex
+        if (tex_resp_valid && !tex_ind_fifo[tex_rd_ptr]) begin
+            ctx_tex[tex_id_fifo[tex_rd_ptr]] <= {tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a};
+        end
+
+        // 5. ALU2 Writeback -> ctx_cr/cg/cb/ca & ctx_out_*
+        if (alu2_v) begin
+            ctx_cr[alu2_id][cenv_r2[23:22]] <= next_r;
+            ctx_cg[alu2_id][cenv_r2[23:22]] <= next_g;
+            ctx_cb[alu2_id][cenv_r2[23:22]] <= next_b;
+            ctx_ca[alu2_id][aenv_r2[23:22]] <= next_a;
+            if (alu2_stg == num_stages_m1) begin
+                ctx_out_rgba[alu2_id]  <= {a2_fin_r, a2_fin_g, a2_fin_b, a2_fin_a};
+                ctx_out_ztex[alu2_id]  <= a2_ztex_c;
+                ctx_out_apass[alu2_id] <= apass_c;
+            end
+        end
+
+        // 6. In-Order Retire Output Data
+        if (ctx_st[retire_ptr] == CS_DONE) begin
+            {out_r, out_g, out_b, out_a} <= ctx_out_rgba[retire_ptr];
+            out_ztex <= ctx_out_ztex[retire_ptr];
+        end else if (ctx_st[retire_ptr] == CS_WAIT_FOG && ctx_fog_done[retire_ptr]) begin
+            out_r    <= fog_blend8(ctx_out_rgba[retire_ptr][31:24], bp_fog_col[23:16], ctx_fog_q8[retire_ptr]);
+            out_g    <= fog_blend8(ctx_out_rgba[retire_ptr][23:16], bp_fog_col[15:8],  ctx_fog_q8[retire_ptr]);
+            out_b    <= fog_blend8(ctx_out_rgba[retire_ptr][15:8],  bp_fog_col[7:0],   ctx_fog_q8[retire_ptr]);
+            out_a    <= ctx_out_rgba[retire_ptr][7:0];
+            out_ztex <= ctx_out_ztex[retire_ptr];
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Main Control / Context State / Handshake Registers (Async Reset)
+    // -------------------------------------------------------------------------
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            tst            <= TEV_IDLE;
-            stg            <= 4'd0;
+            for (int c = 0; c < 8; c = c + 1) begin
+                ctx_st[c]        <= CS_FREE;
+                ctx_stg[c]       <= 4'd0;
+                ctx_tex_valid[c] <= 1'b0;
+                ctx_tex_map[c]   <= 3'd0;
+                ctx_tex_tc[c]    <= 3'd0;
+                ctx_tex_ind[c]   <= 1'b0;
+                ctx_fog_done[c]  <= 1'b0;
+            end
+            alloc_ptr      <= 3'd0;
+            retire_ptr     <= 3'd0;
+            tex_wr_ptr     <= 4'd0;
+            tex_rd_ptr     <= 4'd0;
+            for (int q = 0; q < 16; q = q + 1) begin
+                tex_id_fifo[q]  <= 3'd0;
+                tex_ind_fifo[q] <= 1'b0;
+            end
+            alu1_v         <= 1'b0;
+            alu2_v         <= 1'b0;
+            f1_v <= 1'b0; f2_v <= 1'b0; f3_v <= 1'b0; f4_v <= 1'b0;
+            tex_req_valid  <= 1'b0;
             out_valid      <= 1'b0;
             out_alpha_pass <= 1'b1;
-            l_tex_r <= 8'hFF; l_tex_g <= 8'hFF; l_tex_b <= 8'hFF; l_tex_a <= 8'hFF;
-            tex_req_valid  <= 1'b0;
-            tex_valid_cur  <= 1'b0;
-            tex_map_cur    <= 3'd0;
-            tex_coord_cur  <= 3'd0;
-            tex_was_ind    <= 1'b0;
-            fog_pipe_st    <= 3'd0;
-            fog_is_ortho   <= 1'b0;
-            fog_special    <= 2'd0;
         end else begin
-            out_valid     <= 1'b0;
             tex_req_valid <= 1'b0;
+            out_valid     <= 1'b0;
 
-            // ---- Concurrent Fog Pipeline Control (runs in parallel with TEV!) ----
-            if (fog_pipe_st == 3'd1) begin
-                fog_pipe_st <= fog_is_ortho ? 3'd4 : 3'd2;
-            end else if (fog_pipe_st == 3'd2) begin
-                fog_pipe_st <= 3'd3;
-            end else if (fog_pipe_st == 3'd3) begin
-                fog_pipe_st <= 3'd4;
-            end else if (fog_pipe_st == 3'd4) begin
-                // TEV-1b: u_tev_fog_curve_rom reads fog_factor_q8 synchronously on this edge!
-                fog_pipe_st <= 3'd5;
-            end
+            // Fog pipeline valid advance
+            f1_v <= in_fire && fog_en_c;
+            f2_v <= f1_v;
+            f3_v <= f2_v;
+            f4_v <= f3_v;
+            if (f4_v) ctx_fog_done[f4_id] <= 1'b1;
 
-            case (tst)
-                TEV_IDLE: begin
-                    if (pix_valid) begin
-                        tex_valid_cur <= 1'b0;
-                        tex_was_ind   <= 1'b0;
-                        if (bp_fog_p3[23:21] != 3'd0) begin
-                            fog_is_ortho <= bp_fog_p3[20];
-                            if (bp_fog_p3[20]) begin
-                                fog_special <= (bp_fog_p0[18:11] == 8'd0) ? 2'd2 : 2'd0;
-                                fog_pipe_st <= 3'd1;
-                            end else begin
-                                if (fog_denom_s_c <= 26'sd0) begin
-                                    fog_special <= 2'd1;
-                                    fog_pipe_st <= 3'd4;
-                                end else if (bp_fog_p0[18:11] == 8'd0) begin
-                                    fog_special <= 2'd2;
-                                    fog_pipe_st <= 3'd3;
-                                end else begin
-                                    fog_special <= 2'd0;
-                                    fog_pipe_st <= 3'd1;
-                                end
-                            end
-                        end else begin
-                            fog_pipe_st <= 3'd5;
-                        end
-                        stg <= 4'd0;
-                        tst <= TEV_CHECK_TEX;
-                    end
-                end
+            // ALU pipeline valid advance
+            alu1_v <= alu0_pick_v;
+            alu2_v <= alu1_v;
 
-                // Collapsed Check-Tex + Load-In + Zero-Bterm Skip
-                TEV_CHECK_TEX: begin
-                    if (stg_tex_en) begin
-                        if (tev_ind_active) begin
-                            tex_req_valid <= 1'b1;
-                            tst           <= TEV_WAIT_IND;
-                        end else if ((num_ind_stages != 3'd0) && cur_ind_cmd[20]) begin
-                            tex_req_valid <= 1'b1;
-                            tex_map_cur   <= stg_tex_map;
-                            tex_coord_cur <= stg_tex_tc;
-                            tex_was_ind   <= 1'b1;
-                            tst           <= TEV_WAIT_TEX;
-                        end else if (!tex_valid_cur || (tex_map_cur != stg_tex_map) || (tex_coord_cur != stg_tex_tc) || tex_was_ind) begin
-                            tex_req_valid <= 1'b1;
-                            tex_map_cur   <= stg_tex_map;
-                            tex_coord_cur <= stg_tex_tc;
-                            tex_was_ind   <= 1'b0;
-                            tst           <= TEV_WAIT_TEX;
-                        end else begin
-                            tst <= stg_skip_mul ? TEV_EXEC : TEV_MUL;
-                        end
-                    end else begin
-                        tst <= stg_skip_mul ? TEV_EXEC : TEV_MUL;
-                    end
-                end
-
-                TEV_WAIT_IND: begin
-                    if (tex_resp_valid)
-                        tst <= TEV_IND_MUL;
-                end
-
-                TEV_IND_MUL: begin
-                    tst <= TEV_IND_CALC;
-                end
-
-                TEV_IND_CALC: begin
-                    tex_req_valid <= 1'b1;
-                    tex_map_cur   <= stg_tex_map;
-                    tex_coord_cur <= stg_tex_tc;
-                    tex_was_ind   <= 1'b1;
-                    tst           <= TEV_WAIT_TEX;
-                end
-
-                TEV_WAIT_TEX: begin
-                    if (tex_resp_valid) begin
-                        l_tex_r       <= tex_resp_r;
-                        l_tex_g       <= tex_resp_g;
-                        l_tex_b       <= tex_resp_b;
-                        l_tex_a       <= tex_resp_a;
-                        tex_valid_cur <= 1'b1;
-                        tst           <= TEV_LOAD_IN;
-                    end
-                end
-
-                TEV_LOAD_IN: begin
-                    tst <= stg_skip_mul ? TEV_EXEC : TEV_MUL;
-                end
-
-                TEV_MUL: begin
-                    tst <= TEV_EXEC;
-                end
-
-                TEV_EXEC: begin
-                    if (stg == num_stages_m1) begin
-                        if (tev_fast_exit_c) begin
-                            // Unfogged final PREV stage: emit directly from TEV_EXEC (-1 cycle/pixel!)
-                            fog_pipe_st    <= 3'd0;
-                            out_alpha_pass <= apass_c;
-                            out_valid      <= 1'b1;
-                            tst            <= TEV_IDLE;
-                        end else if (fog_pipe_st >= 3'd4) begin
-                            tst <= TEV_FINAL;
-                        end else begin
-                            tst <= TEV_FOG_WAIT;
-                        end
-                    end else begin
-                        stg <= stg + 4'd1;
-                        tst <= TEV_CHECK_TEX;
-                    end
-                end
-
-                TEV_FOG_WAIT: begin
-                    if (fog_pipe_st >= 3'd4)
-                        tst <= TEV_FINAL;
-                end
-
-                TEV_FINAL: begin
-                    fog_pipe_st    <= 3'd0;
-                    out_alpha_pass <= apass_c;
-                    out_valid      <= 1'b1;
-                    tst            <= TEV_IDLE;
-                end
-                default: tst <= TEV_IDLE;
-            endcase
-        end
-    end
-
-    // Block 2: Reset-Free Datapath Registers (~876 FFs stripped of async reset!)
-    always_ff @(posedge clk) begin
-        integer             idx2;
-        logic [7:0]         fin_r, fin_g, fin_b, fin_a;
-        logic [2:0]         iref_map, iref_tc;
-        logic [3:0]         iref_ss, iref_ts;
-        logic signed [23:0] cur_du, cur_dv;
-        logic signed [9:0]  f_sh;
-        logic signed [15:0] az_q8, ze_s;
-
-        // ---- Concurrent Fog Datapath ----
-        if (fog_pipe_st == 3'd1 && fog_is_ortho) begin
-            if (fog_special == 2'd2) begin
-                az_q8 = 16'sd0;
-            end else begin
-                f_sh = $signed({2'b00, bp_fog_p0[18:11]}) - 10'sd134;
-                if (f_sh >= 10'sd0)
-                    az_q8 = (f_sh > 10'sd10) ? 16'sd32767 : $signed(16'(fog_ortho_prod[35:20] << f_sh[3:0]));
+            // 1. Pixel Ingress
+            if (in_fire) begin
+                ctx_stg[alloc_ptr]       <= 4'd0;
+                ctx_tex_valid[alloc_ptr] <= 1'b0;
+                ctx_tex_ind[alloc_ptr]   <= 1'b0;
+                ctx_fog_done[alloc_ptr]  <= !fog_en_c;
+                if (s0_tex_en)
+                    ctx_st[alloc_ptr] <= s0_ind_act ? CS_NEED_IND : CS_NEED_TEX;
                 else
-                    az_q8 = ((-f_sh) > 10'sd16) ? 16'sd0 : $signed(16'(fog_ortho_prod[35:20] >> (-f_sh)));
-                if (bp_fog_p0[19]) az_q8 = -az_q8;
+                    ctx_st[alloc_ptr] <= CS_READY_ALU;
+                alloc_ptr <= alloc_ptr + 3'd1;
             end
-            ze_s      = az_q8 - fog_c_q8;
-            fog_ze_r <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
-        end else if (fog_pipe_st == 3'd3) begin
-            if (fog_special == 2'd2) begin
-                ze_s = -fog_c_q8;
-            end else begin
-                f_sh = $signed({2'b00, bp_fog_p0[18:11]}) + $signed({5'b00000, fog_lz}) - 10'sd145;
-                if (f_sh >= 10'sd0) begin
-                    if (f_sh > 10'sd15 || (({4'd0, fog_persp_prod} << f_sh[3:0]) >= 32'd32767))
-                        az_q8 = 16'sd32767;
-                    else
-                        az_q8 = $signed(16'(fog_persp_prod << f_sh[3:0]));
+
+            // 2. INDTEX Micro-Steps (only ctx[0] when ind_mode_c)
+            if (ctx_st[retire_ptr] == CS_IND_MUL) begin
+                ctx_st[retire_ptr] <= CS_IND_CALC;
+            end else if (ctx_st[retire_ptr] == CS_IND_CALC && tex_req_ready) begin
+                logic [3:0]  s0;
+                logic [23:0] o0;
+                s0 = ctx_stg[retire_ptr];
+                o0 = tev_order[s0[3:1]];
+                tex_req_valid            <= 1'b1;
+                tex_id_fifo[tex_wr_ptr]  <= retire_ptr;
+                tex_ind_fifo[tex_wr_ptr] <= 1'b0;
+                tex_wr_ptr               <= tex_wr_ptr + 4'd1;
+                ctx_tex_map[retire_ptr]  <= stg_get_map(s0, o0);
+                ctx_tex_tc[retire_ptr]   <= stg_get_tc(s0, o0);
+                ctx_tex_ind[retire_ptr]  <= 1'b1;
+                ctx_st[retire_ptr]       <= CS_WAIT_TEX;
+            end else if (tex_pick_v && tex_req_ready) begin
+                // 3. TEX Issue (standard or indirect)
+                logic [3:0]  ps;
+                logic [23:0] po, picmd;
+                ps    = ctx_stg[tex_pick_id];
+                po    = tev_order[ps[3:1]];
+                picmd = ind_cmd[ps];
+                tex_req_valid            <= 1'b1;
+                tex_id_fifo[tex_wr_ptr]  <= tex_pick_id;
+                tex_ind_fifo[tex_wr_ptr] <= tex_pick_is_ind;
+                tex_wr_ptr               <= tex_wr_ptr + 4'd1;
+                if (tex_pick_is_ind) begin
+                    ctx_st[tex_pick_id] <= CS_WAIT_IND;
                 end else begin
-                    if ((-f_sh) > 10'sd28)
-                        az_q8 = 16'sd0;
-                    else if ((fog_persp_prod >> (-f_sh)) >= 28'd32767)
-                        az_q8 = 16'sd32767;
-                    else
-                        az_q8 = $signed(16'(fog_persp_prod >> (-f_sh)));
+                    ctx_tex_map[tex_pick_id] <= stg_get_map(ps, po);
+                    ctx_tex_tc[tex_pick_id]  <= stg_get_tc(ps, po);
+                    ctx_tex_ind[tex_pick_id] <= (ind_mode_c && picmd[20]);
+                    ctx_st[tex_pick_id]      <= CS_WAIT_TEX;
                 end
-                if (bp_fog_p0[19]) az_q8 = -az_q8;
-                ze_s = az_q8 - fog_c_q8;
             end
-            fog_ze_r <= (ze_s <= 16'sd0) ? 8'd0 : (ze_s >= 16'sd255) ? 8'd255 : ze_s[7:0];
+
+            // 4. TEX Return
+            if (tex_resp_valid) begin
+                logic [2:0] rid;
+                rid = tex_id_fifo[tex_rd_ptr];
+                tex_rd_ptr <= tex_rd_ptr + 4'd1;
+                if (tex_ind_fifo[tex_rd_ptr]) begin
+                    ctx_st[rid] <= CS_IND_MUL;
+                end else begin
+                    ctx_tex_valid[rid] <= 1'b1;
+                    ctx_st[rid]        <= CS_READY_ALU;
+                end
+            end
+
+            // 5. ALU0 Issue
+            if (alu0_pick_v) begin
+                ctx_st[alu0_pick_id] <= CS_IN_ALU;
+            end
+
+            // 6. ALU2 Completion -> Next Stage or Done/Wait-Fog
+            if (alu2_v) begin
+                if (alu2_stg == num_stages_m1) begin
+                    ctx_st[alu2_id] <= fog_en_c ? CS_WAIT_FOG : CS_DONE;
+                end else begin
+                    ctx_stg[alu2_id] <= a2_nxt_stg;
+                    if (a2_nxt_tex_en && a2_nxt_ind_act)
+                        ctx_st[alu2_id] <= CS_NEED_IND;
+                    else if (a2_nxt_need_tx)
+                        ctx_st[alu2_id] <= CS_NEED_TEX;
+                    else
+                        ctx_st[alu2_id] <= CS_READY_ALU;
+                end
+            end
+
+            // 7. In-Order Retire
+            if (ctx_st[retire_ptr] == CS_DONE ||
+               (ctx_st[retire_ptr] == CS_WAIT_FOG && ctx_fog_done[retire_ptr])) begin
+                out_valid          <= 1'b1;
+                out_alpha_pass     <= ctx_out_apass[retire_ptr];
+                ctx_st[retire_ptr] <= CS_FREE;
+                retire_ptr         <= retire_ptr + 3'd1;
+            end
         end
-
-        case (tst)
-            TEV_IDLE: begin
-                if (pix_valid) begin
-                    l_ras0_r <= ras_r;  l_ras0_g <= ras_g;  l_ras0_b <= ras_b;  l_ras0_a <= ras_a;
-                    l_ras1_r <= ras1_r; l_ras1_g <= ras1_g; l_ras1_b <= ras1_b; l_ras1_a <= ras1_a;
-                    l_u      <= pix_u_texel;
-                    l_v      <= pix_v_texel;
-                    l_lod    <= pix_lod;
-                    l_z      <= pix_z;
-                    ind_du_prev <= 24'sd0;
-                    ind_dv_prev <= 24'sd0;
-                    ind_bump_a  <= 8'd0;
-                    for (idx2 = 0; idx2 < 4; idx2 = idx2 + 1) begin
-                        cr[idx2] <= creg_init_r[idx2];
-                        cg[idx2] <= creg_init_g[idx2];
-                        cb[idx2] <= creg_init_b[idx2];
-                        ca[idx2] <= creg_init_a[idx2];
-                    end
-                    if (bp_fog_p3[23:21] != 3'd0 && !bp_fog_p3[20]) begin
-                        if (fog_denom_s_c <= 26'sd0)
-                            fog_ze_r <= 8'd255;
-                        else if (bp_fog_p0[18:11] != 8'd0)
-                            fog_lz <= fog_lz_c;
-                    end
-                end
-            end
-
-            TEV_CHECK_TEX: begin
-                if (stg_tex_en) begin
-                    if (tev_ind_active) begin
-                        case (ind_bt)
-                            2'd0: begin iref_map = ras1_iref[2:0];   iref_tc = ras1_iref[5:3];   iref_ss = ras1_ss0[3:0];   iref_ts = ras1_ss0[7:4];   end
-                            2'd1: begin iref_map = ras1_iref[8:6];   iref_tc = ras1_iref[11:9];  iref_ss = ras1_ss0[11:8];  iref_ts = ras1_ss0[15:12]; end
-                            2'd2: begin iref_map = ras1_iref[14:12]; iref_tc = ras1_iref[17:15]; iref_ss = ras1_ss1[3:0];   iref_ts = ras1_ss1[7:4];   end
-                            2'd3: begin iref_map = ras1_iref[20:18]; iref_tc = ras1_iref[23:21]; iref_ss = ras1_ss1[11:8];  iref_ts = ras1_ss1[15:12]; end
-                        endcase
-                        tex_req_map <= iref_map;
-                        tex_req_u   <= $signed(l_u[iref_tc]) >>> iref_ss;
-                        tex_req_v   <= $signed(l_v[iref_tc]) >>> iref_ts;
-                        tex_req_lod <= 4'd0;
-                    end else if ((num_ind_stages != 3'd0) && cur_ind_cmd[20]) begin
-                        tex_req_map <= stg_tex_map;
-                        tex_req_u   <= $signed(l_u[stg_tex_tc]) + ind_du_prev;
-                        tex_req_v   <= $signed(l_v[stg_tex_tc]) + ind_dv_prev;
-                        tex_req_lod <= l_lod[stg_tex_tc];
-                    end else if (!tex_valid_cur || (tex_map_cur != stg_tex_map) || (tex_coord_cur != stg_tex_tc) || tex_was_ind) begin
-                        tex_req_map <= stg_tex_map;
-                        tex_req_u   <= $signed(l_u[stg_tex_tc]);
-                        tex_req_v   <= $signed(l_v[stg_tex_tc]);
-                        tex_req_lod <= l_lod[stg_tex_tc];
-                    end
-                end
-            end
-
-            TEV_WAIT_IND: begin
-                if (tex_resp_valid) begin
-                    case (cur_ind_cmd[8:7])
-                        2'd1: ind_bump_a <= tex_resp_a;
-                        2'd2: ind_bump_a <= tex_resp_b;
-                        2'd3: ind_bump_a <= tex_resp_g;
-                        default: ind_bump_a <= 8'd0;
-                    endcase
-                end
-            end
-
-            TEV_IND_CALC: begin
-                cur_du = ind_du_c + (cur_ind_cmd[20] ? ind_du_prev : 24'sd0);
-                cur_dv = ind_dv_c + (cur_ind_cmd[20] ? ind_dv_prev : 24'sd0);
-                ind_du_prev <= cur_du;
-                ind_dv_prev <= cur_dv;
-                tex_req_map <= stg_tex_map;
-                tex_req_u   <= $signed(l_u[stg_tex_tc]) + cur_du;
-                tex_req_v   <= $signed(l_v[stg_tex_tc]) + cur_dv;
-                tex_req_lod <= l_lod[stg_tex_tc];
-            end
-
-            TEV_EXEC: begin
-                cr[cenv_r[23:22]] <= next_r;
-                cg[cenv_r[23:22]] <= next_g;
-                cb[cenv_r[23:22]] <= next_b;
-                ca[aenv_r[23:22]] <= next_a;
-                if ((stg == num_stages_m1) && tev_fast_exit_c) begin
-                    out_r    <= clamp8_s12(next_r);
-                    out_g    <= clamp8_s12(next_g);
-                    out_b    <= clamp8_s12(next_b);
-                    out_a    <= clamp8_s12(next_a);
-                    out_ztex <= out_ztex_c;
-                end
-            end
-
-            TEV_FINAL: begin
-                fin_r = clamp8_s12(cr[0]);
-                fin_g = clamp8_s12(cg[0]);
-                fin_b = clamp8_s12(cb[0]);
-                fin_a = clamp8_s12(ca[0]);
-                if (bp_fog_p3[23:21] != 3'd0) begin
-                    out_r <= fog_blend8(fin_r, bp_fog_col[23:16], fog_factor_q8);
-                    out_g <= fog_blend8(fin_g, bp_fog_col[15:8],  fog_factor_q8);
-                    out_b <= fog_blend8(fin_b, bp_fog_col[7:0],   fog_factor_q8);
-                end else begin
-                    out_r <= fin_r;
-                    out_g <= fin_g;
-                    out_b <= fin_b;
-                end
-                out_a    <= fin_a;
-                out_ztex <= out_ztex_c;
-            end
-            default: ;
-        endcase
     end
 
-    assign dbg_tev_st = tst;
+    assign dbg_tev_st = ctx_st[retire_ptr];
 
 endmodule

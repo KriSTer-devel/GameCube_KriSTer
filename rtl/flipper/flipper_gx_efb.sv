@@ -148,6 +148,7 @@ module flipper_gx_efb
 
     // TEV Handshake (to flipper_gx_tev)
     output logic        tev_pix_valid,
+    input  logic        tev_pix_ready = 1'b1,
     output logic [7:0]  tev_ras_r,  tev_ras_g,  tev_ras_b,  tev_ras_a,
     output logic [7:0]  tev_ras1_r, tev_ras1_g, tev_ras1_b, tev_ras1_a,
     output logic [7:0][23:0] tev_u_texel,
@@ -661,16 +662,22 @@ module flipper_gx_efb
     } efb_st_t;
 
     (* MAX_FANOUT = 128 *) efb_st_t st;
-    // GX-P1: Decoupled Backend TEV + Concurrent 2-Stage Reset-Free DSP48E2 Blender!
-    localparam logic       BE_IDLE = 1'b0, BE_TEV_WAIT = 1'b1;
-    localparam logic [1:0] BL_IDLE = 2'd0, BL_S1 = 2'd1, BL_WR = 2'd2;
-    logic       be_st;
-    logic [1:0] bl_st;
-    logic       row_hit;
-    wire        be_wants_uram = (bl_st == BL_WR);
-    assign efb_busy   = (st != ST_IDLE) || (be_st != BE_IDLE) || (bl_st != BL_IDLE);
+    // GX-P3: 8-Entry Streaming TEV Meta FIFO + II=1 Pipelined 2-Stage DSP48E2 Blender!
+    logic [9:0]  meta_px      [0:7];
+    logic [9:0]  meta_py      [0:7];
+    logic [23:0] meta_pix_z   [0:7];
+    logic [23:0] meta_dst_rgb [0:7];
+    logic [23:0] meta_dst_raw [0:7];
+    logic [23:0] meta_dst_z   [0:7];
+    logic [7:0]  meta_dst_a   [0:7];
+    logic [2:0]  meta_wr_ptr, meta_rd_ptr;
+    logic [3:0]  meta_cnt;
+    logic        bl_s1_v, bl_s2_v;
+    logic        row_hit;
+    wire         be_wants_uram = bl_s2_v;
+    assign efb_busy   = (st != ST_IDLE) || (meta_cnt != 4'd0) || bl_s1_v || bl_s2_v;
     assign dbg_efb_st = st[4:0];
-    assign tri_ready  = (st == ST_IDLE) && (be_st == BE_IDLE) && (bl_st == BL_IDLE) && !copy_start && !cpu_efb_req;
+    assign tri_ready  = (st == ST_IDLE) && (meta_cnt == 4'd0) && !bl_s1_v && !bl_s2_v && !copy_start && !cpu_efb_req;
 
     // -------------------------------------------------------------------------
     // Datapath Registers (Reset-free so Vivado packs DSP48E2 AREG/BREG/MREG/PREG with 0 DPIR-2!)
@@ -778,12 +785,17 @@ module flipper_gx_efb
     logic [7:0][23:0]   p10_u_q4, p10_v_q4;
     logic [23:0]        pix_z_final;
     logic [7:0]         tev_r_lat, tev_g_lat, tev_b_lat, tev_a_lat;
-    logic [9:0]         be_px, be_py;
-    logic [23:0]        be_pix_z, be_dst_rgb, be_dst_raw_c24, be_dst_z;
-    logic [7:0]         be_dst_a;
-    // GX-P1: Reset-free 2-stage DSP48E2 Alpha Blender (runs concurrently with next pixel's TEV!)
-    logic [9:0]         bl_px, bl_py;
-    logic [23:0]        bl_dst_rgb, bl_dst_raw_c24;
+    wire  [9:0]         be_px          = meta_px[meta_rd_ptr];
+    wire  [9:0]         be_py          = meta_py[meta_rd_ptr];
+    wire  [23:0]        be_pix_z       = meta_pix_z[meta_rd_ptr];
+    wire  [23:0]        be_dst_rgb     = meta_dst_rgb[meta_rd_ptr];
+    wire  [23:0]        be_dst_raw_c24 = meta_dst_raw[meta_rd_ptr];
+    wire  [23:0]        be_dst_z       = meta_dst_z[meta_rd_ptr];
+    wire  [7:0]         be_dst_a       = meta_dst_a[meta_rd_ptr];
+    // GX-P3: II=1 Pipelined 2-stage reset-free DSP48E2 Alpha Blender
+    logic [9:0]         bl_px, bl_py, bl2_px, bl2_py;
+    logic [23:0]        bl_dst_rgb, bl_dst_raw_c24, bl2_dst_rgb, bl2_dst_raw_c24, bl2_z;
+    logic [7:0]         bl2_r, bl2_g, bl2_b, bl2_a;
     logic [8:0]         bl_sfr_r, bl_dfr_r, bl_sfg_r, bl_dfg_r, bl_sfb_r, bl_dfb_r;
     (* use_dsp = "yes" *) logic [16:0] bl_sr_r, bl_dr_r, bl_sg_r, bl_dg_r, bl_sb_r, bl_db_r;
 
@@ -855,7 +867,9 @@ module flipper_gx_efb
     logic [23:0] rcp_rom_q;
 
     wire p8_src_v      = tri_is_persp ? fp_v[7] : fp_v[1];
-    wire be_can_launch = (be_st == BE_IDLE) && (bl_st != BL_S1);
+    wire be_can_launch = tev_pix_ready && (meta_cnt < 4'd8);
+    wire meta_push     = (st == ST_TRI_RUN) && fp_v[10] && be_can_launch;
+    wire meta_pop      = (meta_cnt != 4'd0) && tev_out_valid;
     wire fe_out_stall  = fp_v[10] && !be_can_launch;
     wire fe_tc_stall   = p8_src_v && ({1'b0, tc_sub_idx} + 4'd2 < active_tc_cnt);
     wire fe_pipe_stall = fe_out_stall || fe_tc_stall;
@@ -1001,8 +1015,11 @@ module flipper_gx_efb
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st                 <= ST_IDLE;
-            be_st              <= BE_IDLE;
-            bl_st              <= BL_IDLE;
+            meta_wr_ptr        <= 3'd0;
+            meta_rd_ptr        <= 3'd0;
+            meta_cnt           <= 4'd0;
+            bl_s1_v            <= 1'b0;
+            bl_s2_v            <= 1'b0;
             row_hit            <= 1'b0;
             uram_en            <= 1'b0; uram_wr_all4 <= 1'b0; uram_wr_color <= 1'b0; uram_wr_z <= 1'b0;
             uram_x             <= 10'd0; uram_y <= 10'd0;
@@ -1205,12 +1222,11 @@ module flipper_gx_efb
                     if (fp_v[10] && be_can_launch) begin
                         prev_pix_valid <= 1'b1;
                         tev_pix_valid  <= 1'b1;
-                        be_st          <= BE_TEV_WAIT;
                     end
 
-                    // D. Triangle completion (scanner + URAM pipe + QFIFO + FE pipe + BE + BL all drained!)
+                    // D. Triangle completion (scanner + URAM pipe + QFIFO + FE pipe + meta FIFO + BL all drained!)
                     if (scan_done && (ez_q_v == 4'd0) && (q_cnt == 3'd0) &&
-                        (fp_v == 11'd0) && (be_st == BE_IDLE) && (bl_st == BL_IDLE)) begin
+                        (fp_v == 11'd0) && (meta_cnt == 4'd0) && !bl_s1_v && !bl_s2_v) begin
                         st <= ST_IDLE;
                     end
                 end
@@ -1588,22 +1604,23 @@ module flipper_gx_efb
                 default: st <= ST_IDLE;
             endcase
 
-            // Concurrent Backend TEV FSM & Independent 2-Stage DSP48E2 Blend FSM
-            if (bl_st == BL_S1) begin
-                bl_st <= BL_WR;
-            end else if (bl_st == BL_WR) begin
+            // GX-P3: Streaming TEV Meta FIFO + II=1 Pipelined 2-Stage DSP48E2 Blender
+            if (meta_push) meta_wr_ptr <= meta_wr_ptr + 3'd1;
+            if (meta_pop)  meta_rd_ptr <= meta_rd_ptr + 3'd1;
+            case ({meta_push, meta_pop})
+                2'b10:   meta_cnt <= meta_cnt + 4'd1;
+                2'b01:   meta_cnt <= meta_cnt - 4'd1;
+                default: ;
+            endcase
+
+            bl_s1_v <= meta_pop && tev_out_alpha_pass && late_z_pass_c;
+            bl_s2_v <= bl_s1_v;
+            if (bl_s2_v) begin
                 uram_en       <= 1'b1;
-                uram_x        <= bl_px;
-                uram_y        <= bl_py;
+                uram_x        <= bl2_px;
+                uram_y        <= bl2_py;
                 uram_wr_color <= is_rgba6 ? (bp_color_update || bp_alpha_update) : bp_color_update;
                 uram_wr_z     <= bp_z_update && bp_z_enable;
-                bl_st         <= BL_IDLE;
-            end
-
-            if (be_st == BE_TEV_WAIT && tev_out_valid) begin
-                be_st <= BE_IDLE;
-                if (tev_out_alpha_pass && late_z_pass_c)
-                    bl_st <= BL_S1;
             end
         end
     end
@@ -2089,17 +2106,17 @@ module flipper_gx_efb
                     tev_v_texel <= p10_v_q4;
                     tev_pix_z   <= fp_pz[10];
 
-                    be_px          <= fp_x[10];
-                    be_py          <= fp_y[10];
-                    be_pix_z       <= fp_pz[10];
-                    be_dst_raw_c24 <= fp_dcol[10];
-                    be_dst_rgb     <= is_rgba6 ? {
+                    meta_px[meta_wr_ptr]      <= fp_x[10];
+                    meta_py[meta_wr_ptr]      <= fp_y[10];
+                    meta_pix_z[meta_wr_ptr]   <= fp_pz[10];
+                    meta_dst_raw[meta_wr_ptr] <= fp_dcol[10];
+                    meta_dst_rgb[meta_wr_ptr] <= is_rgba6 ? {
                         fp_dcol[10][23:18], fp_dcol[10][23:22],
                         fp_dcol[10][17:12], fp_dcol[10][17:16],
                         fp_dcol[10][11:6],  fp_dcol[10][11:10]
                     } : fp_dcol[10];
-                    be_dst_a       <= is_rgba6 ? {fp_dcol[10][5:0], fp_dcol[10][5:4]} : 8'hFF;
-                    be_dst_z       <= fp_dz[10];
+                    meta_dst_a[meta_wr_ptr]   <= is_rgba6 ? {fp_dcol[10][5:0], fp_dcol[10][5:4]} : 8'hFF;
+                    meta_dst_z[meta_wr_ptr]   <= fp_dz[10];
                 end
             end
 
@@ -2512,40 +2529,50 @@ module flipper_gx_efb
             default: ;
         endcase
         // GX-P1: Concurrent Backend TEV Capture + Independent 2-Stage Reset-Free DSP48E2 Blender!
-        if (bl_st == BL_S1) begin
-            // Stage 1 (PREG=1): 6 reset-free DSP48E2 products (0 DPIR-2!)
-            bl_sr_r <= 17'(tev_r_lat)         * 17'(bl_sfr_r);
-            bl_dr_r <= 17'(bl_dst_rgb[23:16]) * 17'(bl_dfr_r);
-            bl_sg_r <= 17'(tev_g_lat)         * 17'(bl_sfg_r);
-            bl_dg_r <= 17'(bl_dst_rgb[15:8])  * 17'(bl_dfg_r);
-            bl_sb_r <= 17'(tev_b_lat)         * 17'(bl_sfb_r);
-            bl_db_r <= 17'(bl_dst_rgb[7:0])   * 17'(bl_dfb_r);
-        end else if (bl_st == BL_WR) begin
-            // Stage 2: Pure 17-bit add/sub + saturate + pack_efb_col (~5 logic levels @ 135 MHz!)
+        if (bl_s1_v) begin
+            // Stage 1 (PREG=1): 6 reset-free DSP48E2 products + pipeline metadata to Stage 2 (II=1!)
+            bl_sr_r         <= 17'(tev_r_lat)         * 17'(bl_sfr_r);
+            bl_dr_r         <= 17'(bl_dst_rgb[23:16]) * 17'(bl_dfr_r);
+            bl_sg_r         <= 17'(tev_g_lat)         * 17'(bl_sfg_r);
+            bl_dg_r         <= 17'(bl_dst_rgb[15:8])  * 17'(bl_dfg_r);
+            bl_sb_r         <= 17'(tev_b_lat)         * 17'(bl_sfb_r);
+            bl_db_r         <= 17'(bl_dst_rgb[7:0])   * 17'(bl_dfb_r);
+            bl2_px          <= bl_px;
+            bl2_py          <= bl_py;
+            bl2_dst_rgb     <= bl_dst_rgb;
+            bl2_dst_raw_c24 <= bl_dst_raw_c24;
+            bl2_r           <= tev_r_lat;
+            bl2_g           <= tev_g_lat;
+            bl2_b           <= tev_b_lat;
+            bl2_a           <= tev_a_lat;
+            bl2_z           <= pix_z_final;
+        end
+        if (bl_s2_v) begin
+            // Stage 2: Pure 17-bit add/sub + saturate + pack_efb_col (~5 logic levels @ 135 MHz, II=1!)
             logic [7:0] bl_r, bl_g, bl_b, bl_a;
             if (!blend_en && logic_en) begin
-                bl_r = logic_op8(tev_r_lat, bl_dst_rgb[23:16], logic_op);
-                bl_g = logic_op8(tev_g_lat, bl_dst_rgb[15:8],  logic_op);
-                bl_b = logic_op8(tev_b_lat, bl_dst_rgb[7:0],   logic_op);
+                bl_r = logic_op8(bl2_r, bl2_dst_rgb[23:16], logic_op);
+                bl_g = logic_op8(bl2_g, bl2_dst_rgb[15:8],  logic_op);
+                bl_b = logic_op8(bl2_b, bl2_dst_rgb[7:0],   logic_op);
             end else if (!blend_en) begin
-                bl_r = tev_r_lat;
-                bl_g = tev_g_lat;
-                bl_b = tev_b_lat;
+                bl_r = bl2_r;
+                bl_g = bl2_g;
+                bl_b = bl2_b;
             end else if (blend_sub) begin
-                bl_r = clamp8_s($signed({11'd0, bl_dst_rgb[23:16]}) - $signed({11'd0, tev_r_lat}));
-                bl_g = clamp8_s($signed({11'd0, bl_dst_rgb[15:8]})  - $signed({11'd0, tev_g_lat}));
-                bl_b = clamp8_s($signed({11'd0, bl_dst_rgb[7:0]})   - $signed({11'd0, tev_b_lat}));
+                bl_r = clamp8_s($signed({11'd0, bl2_dst_rgb[23:16]}) - $signed({11'd0, bl2_r}));
+                bl_g = clamp8_s($signed({11'd0, bl2_dst_rgb[15:8]})  - $signed({11'd0, bl2_g}));
+                bl_b = clamp8_s($signed({11'd0, bl2_dst_rgb[7:0]})   - $signed({11'd0, bl2_b}));
             end else begin
                 bl_r = clamp8_s(($signed({2'b00, bl_sr_r}) + $signed({2'b00, bl_dr_r}) + 19'sd128) >>> 8);
                 bl_g = clamp8_s(($signed({2'b00, bl_sg_r}) + $signed({2'b00, bl_dg_r}) + 19'sd128) >>> 8);
                 bl_b = clamp8_s(($signed({2'b00, bl_sb_r}) + $signed({2'b00, bl_db_r}) + 19'sd128) >>> 8);
             end
-            bl_a = bp_const_alpha_en ? bp_const_alpha : tev_a_lat;
+            bl_a = bp_const_alpha_en ? bp_const_alpha : bl2_a;
 
-            uram_wcolor <= pack_efb_col(is_rgba6, bl_r, bl_g, bl_b, bl_a, bl_dst_raw_c24, bp_color_update, bp_alpha_update);
-            uram_wz     <= pix_z_final;
+            uram_wcolor <= pack_efb_col(is_rgba6, bl_r, bl_g, bl_b, bl_a, bl2_dst_raw_c24, bp_color_update, bp_alpha_update);
+            uram_wz     <= bl2_z;
         end
-        if (be_st == BE_TEV_WAIT && tev_out_valid && tev_out_alpha_pass && late_z_pass_c) begin
+        if (meta_pop && tev_out_alpha_pass && late_z_pass_c) begin
             bl_px          <= be_px;
             bl_py          <= be_py;
             bl_dst_rgb     <= be_dst_rgb;
