@@ -128,48 +128,66 @@ module gekko_btb_ras (
     output logic        pred_taken,
     output logic [31:0] pred_target,
     output logic        pred_hit,
+    output logic        pred_way,
     output logic [1:0]  pred_cnt,
 
-    // EX branch resolution / training (carries IF0 pred_hit/pred_cnt to avoid 2nd LUTRAM read port!)
+    // RAS top-of-stack for ID-stage static blr redirect
+    output logic        ras_nonempty,
+    output logic [31:0] ras_top_pc,
+
+    // EX branch resolution / training (carries IF0 pred_hit/pred_way/pred_cnt to avoid 2nd LUTRAM read port!)
     input  logic        upd_valid,
-    input  logic        upd_is_br,      // 1 = branch instruction, 0 = non-branch (clear stale SMC entry!)
-    input  logic        upd_is_call,    // 1 = bl / bcl (push RAS)
-    input  logic        upd_is_ret,     // 1 = blr (pop RAS)
+    input  logic        upd_is_br,
+    input  logic        upd_is_call,
+    input  logic        upd_is_ret,
     input  logic        upd_taken,
     input  logic        upd_old_hit,
+    input  logic        upd_old_way,
     input  logic [1:0]  upd_old_cnt,
     input  logic [31:0] upd_pc,
     input  logic [31:0] upd_target
 );
-    // 64-entry 1R1W SDP LUTRAM: {tag[23:0], target[29:0], pred[1:0], is_ret} = 57 bits
-    (* ram_style = "distributed" *) logic [56:0] btb_mem [0:63];
-    logic [63:0] btb_valid;
+    // 512-entry (256 sets x 2 ways) 1R1W SDP LUTRAM:
+    // {tag[21:0] = pc[31:10], target[29:0] = tgt[31:2], pred[1:0], is_ret} = 55 bits
+    (* ram_style = "distributed" *) logic [54:0] btb_w0 [0:255];
+    (* ram_style = "distributed" *) logic [54:0] btb_w1 [0:255];
+    logic [255:0] btb_v0, btb_v1, btb_plru;
 
-    // 8-entry Return Address Stack
-    logic [29:0] ras [0:7];
-    logic [2:0]  ras_ptr;
-    logic [3:0]  ras_cnt;
+    // 16-entry Return Address Stack
+    logic [29:0] ras [0:15];
+    logic [3:0]  ras_ptr;
+    logic [4:0]  ras_cnt;
 
-    wire [5:0]  lk_idx  = lookup_pc[7:2];
-    wire [56:0] lk_ent  = btb_mem[lk_idx];
-    wire [23:0] lk_tag  = lk_ent[56:33];
-    wire [29:0] lk_tgt  = lk_ent[32:3];
-    wire [1:0]  lk_pred = lk_ent[2:1];
-    wire        lk_ret  = lk_ent[0];
+    wire [7:0]  lk_idx   = lookup_pc[9:2];
+    wire [54:0] lk_ent0  = btb_w0[lk_idx];
+    wire [54:0] lk_ent1  = btb_w1[lk_idx];
+    wire        lk_hit0  = btb_v0[lk_idx] && (lk_ent0[54:33] == lookup_pc[31:10]);
+    wire        lk_hit1  = btb_v1[lk_idx] && (lk_ent1[54:33] == lookup_pc[31:10]);
+    wire        lk_hit   = lk_hit0 || lk_hit1;
+    wire        lk_way   = lk_hit1 && !lk_hit0;
+    wire [54:0] lk_ent   = lk_way ? lk_ent1 : lk_ent0;
+    wire [29:0] lk_tgt   = lk_ent[32:3];
+    wire [1:0]  lk_pred  = lk_ent[2:1];
+    wire        lk_ret   = lk_ent[0];
 
-    wire lk_hit = btb_valid[lk_idx] && (lk_tag == lookup_pc[31:8]);
-    wire [2:0] ras_top_idx = ras_ptr - 3'd1;
-    wire [29:0] ras_top    = ras[ras_top_idx];
+    wire [3:0]  ras_top_idx = ras_ptr - 4'd1;
+    wire [29:0] ras_top     = ras[ras_top_idx];
+
+    assign ras_nonempty = (ras_cnt != 5'd0);
+    assign ras_top_pc   = {ras_top, 2'b00};
 
     assign pred_hit    = lk_hit;
+    assign pred_way    = lk_way;
     assign pred_cnt    = lk_pred;
     assign pred_taken  = lk_hit && lk_pred[1];
-    assign pred_target = (lk_ret && (ras_cnt != 4'd0)) ? {ras_top, 2'b00} : {lk_tgt, 2'b00};
+    assign pred_target = (lk_ret && ras_nonempty) ? {ras_top, 2'b00} : {lk_tgt, 2'b00};
 
-    // Update counter using pipelined IF0 lookup hit/counter (zero extra LUTRAM read port!)
-    wire [5:0]  up_idx   = upd_pc[7:2];
-    wire        up_hit   = upd_old_hit && btb_valid[up_idx];
-    wire [1:0]  up_cnt_o = upd_old_cnt;
+    wire [7:0]  up_idx       = upd_pc[9:2];
+    wire        up_v_sel     = upd_old_way ? btb_v1[up_idx] : btb_v0[up_idx];
+    wire        up_hit       = upd_old_hit && up_v_sel;
+    wire [1:0]  up_cnt_o     = upd_old_cnt;
+    wire        up_alloc_way = !btb_v0[up_idx] ? 1'b0 : (!btb_v1[up_idx] ? 1'b1 : btb_plru[up_idx]);
+    wire        up_wr_way    = up_hit ? upd_old_way : up_alloc_way;
 
     logic [1:0] up_cnt_n;
     always_comb begin
@@ -179,7 +197,6 @@ module gekko_btb_ras (
             else
                 up_cnt_n = (up_cnt_o == 2'b00) ? 2'b00 : (up_cnt_o - 2'b01);
         end else begin
-            // Newly allocated taken branch starts at weakly taken (2'b10) so loops predict immediately!
             up_cnt_n = upd_taken ? 2'b10 : 2'b01;
         end
     end
@@ -188,34 +205,47 @@ module gekko_btb_ras (
 
     always_ff @(posedge clk) begin
         if (btb_we) begin
-            btb_mem[up_idx] <= {upd_pc[31:8], upd_target[31:2], up_cnt_n, upd_is_ret};
+            if (!up_wr_way)
+                btb_w0[up_idx] <= {upd_pc[31:10], upd_target[31:2], up_cnt_n, upd_is_ret};
+            else
+                btb_w1[up_idx] <= {upd_pc[31:10], upd_target[31:2], up_cnt_n, upd_is_ret};
         end
     end
 
     integer ri;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            btb_valid <= 64'd0;
-            ras_ptr   <= 3'd0;
-            ras_cnt   <= 4'd0;
-            for (ri = 0; ri < 8; ri = ri + 1) ras[ri] <= 30'd0;
+            btb_v0   <= 256'd0;
+            btb_v1   <= 256'd0;
+            btb_plru <= 256'd0;
+            ras_ptr  <= 4'd0;
+            ras_cnt  <= 5'd0;
+            for (ri = 0; ri < 16; ri = ri + 1) ras[ri] <= 30'd0;
         end else if (inval_all) begin
-            btb_valid <= 64'd0;
-            ras_ptr   <= 3'd0;
-            ras_cnt   <= 4'd0;
+            btb_v0   <= 256'd0;
+            btb_v1   <= 256'd0;
+            btb_plru <= 256'd0;
+            ras_ptr  <= 4'd0;
+            ras_cnt  <= 5'd0;
         end else if (upd_valid) begin
             if (!upd_is_br) begin
-                // Self-modifying code cleared a former branch -> clear stale BTB entry!
-                if (up_hit) btb_valid[up_idx] <= 1'b0;
+                if (up_hit) begin
+                    if (!upd_old_way) btb_v0[up_idx] <= 1'b0;
+                    else              btb_v1[up_idx] <= 1'b0;
+                end
             end else begin
-                if (upd_taken) btb_valid[up_idx] <= 1'b1;
+                if (upd_taken || up_hit) begin
+                    if (!up_wr_way) btb_v0[up_idx] <= 1'b1;
+                    else            btb_v1[up_idx] <= 1'b1;
+                    btb_plru[up_idx] <= ~up_wr_way;
+                end
                 if (upd_is_call && upd_taken) begin
                     ras[ras_ptr] <= upd_pc[31:2] + 30'd1;
-                    ras_ptr      <= ras_ptr + 3'd1;
-                    if (ras_cnt < 4'd8) ras_cnt <= ras_cnt + 4'd1;
-                end else if (upd_is_ret && upd_taken && (ras_cnt != 4'd0)) begin
-                    ras_ptr <= ras_ptr - 3'd1;
-                    ras_cnt <= ras_cnt - 4'd1;
+                    ras_ptr      <= ras_ptr + 4'd1;
+                    if (ras_cnt < 5'd16) ras_cnt <= ras_cnt + 5'd1;
+                end else if (upd_is_ret && upd_taken && (ras_cnt != 5'd0)) begin
+                    ras_ptr <= ras_ptr - 4'd1;
+                    ras_cnt <= ras_cnt - 5'd1;
                 end
             end
         end

@@ -675,13 +675,15 @@ module gekko_cpu
     // 64-Entry Zero-Bubble BTB + 8-Entry RAS
     // -------------------------------------------------------------------------
     logic [31:0] pc_fetch;
-    logic        btb_pred_taken, btb_pred_hit;
+    logic        btb_pred_taken, btb_pred_hit, btb_pred_way;
+    logic        btb_ras_nonempty;
+    logic [31:0] btb_ras_top_pc;
     logic [1:0]  btb_pred_cnt;
     logic [31:0] btb_pred_target;
     logic        btb_inval_all;
     logic        btb_upd_valid, btb_upd_is_br, btb_upd_is_call, btb_upd_is_ret, btb_upd_taken;
     logic [31:0] btb_upd_pc, btb_upd_target;
-    logic        ex_pred_hit;
+    logic        ex_pred_hit, ex_pred_way;
     logic [1:0]  ex_pred_cnt;
 
     gekko_btb_ras u_btb (
@@ -692,13 +694,17 @@ module gekko_cpu
         .pred_taken  (btb_pred_taken),
         .pred_target (btb_pred_target),
         .pred_hit    (btb_pred_hit),
+        .pred_way    (btb_pred_way),
         .pred_cnt    (btb_pred_cnt),
+        .ras_nonempty(btb_ras_nonempty),
+        .ras_top_pc  (btb_ras_top_pc),
         .upd_valid   (btb_upd_valid),
         .upd_is_br   (btb_upd_is_br),
         .upd_is_call (btb_upd_is_call),
         .upd_is_ret  (btb_upd_is_ret),
         .upd_taken   (btb_upd_taken),
         .upd_old_hit (ex_pred_hit),
+        .upd_old_way (ex_pred_way),
         .upd_old_cnt (ex_pred_cnt),
         .upd_pc      (btb_upd_pc),
         .upd_target  (btb_upd_target)
@@ -858,27 +864,27 @@ module gekko_cpu
     // --- Stage 1: IF ---
     logic        if_v;             // BRAM read for if_pc is returning this cycle
     logic [31:0] if_pc, if_pa;
-    logic        if_cached, if_pred_taken, if_pred_hit;
+    logic        if_cached, if_pred_taken, if_pred_hit, if_pred_way;
     logic [1:0]  if_pred_cnt;
     logic [31:0] if_pred_target;
 
     logic        if_skid_v;        // 1-entry skid buffer when ID stalls
     logic [31:0] if_skid_pc, if_skid_insn, if_skid_pred_target;
-    logic        if_skid_pred_taken, if_skid_pred_hit;
+    logic        if_skid_pred_taken, if_skid_pred_hit, if_skid_pred_way;
     logic [1:0]  if_skid_pred_cnt;
 
     logic        ic_miss_active;   // Waiting for L2/DDR4 I$ miss fill
     logic        ic_miss_req;      // Handshake to Bus Arbiter
     logic        ic_miss_way;      // Pre-selected victim way from IF tag lookup
     logic [31:0] ic_miss_pc, ic_miss_pa, ic_miss_pred_target;
-    logic        ic_miss_cached, ic_miss_pred_taken, ic_miss_pred_hit;
+    logic        ic_miss_cached, ic_miss_pred_taken, ic_miss_pred_hit, ic_miss_pred_way;
     logic [1:0]  ic_miss_pred_cnt;
     logic        ic_miss_flushed;  // Redirect occurred while I$ miss in flight -> discard on return
 
     // --- Stage 2: ID ---
     logic        id_v;
     logic [31:0] id_pc, id_insn, id_pred_target;
-    logic        id_pred_taken, id_pred_hit;
+    logic        id_pred_taken, id_pred_hit, id_pred_way;
     logic [1:0]  id_pred_cnt;
 
     // --- Stage 3: EX ---
@@ -1055,6 +1061,18 @@ module gekko_cpu
     wire        ic_lru_val  = (ic_lru_we && (ic_lru_waddr == if_pa[13:5])) ? ic_lru_wdata : ic_lru_mem[if_pa[13:5]];
 
     wire        fe_blocked  = id_stall || ex_stall_nomem || mem_stall;
+    // B9-3: ID-stage static branch redirect on BTB miss (1-cycle taken penalty vs 3-cycle EX flush)
+    wire        id_br_uncond   = (id_insn[31:26] == 6'd18);
+    wire        id_br_cond_bwd = (id_insn[31:26] == 6'd16) && id_insn[15]; // backward bc/bdnz (BD < 0)
+    wire        id_br_blr      = (id_insn[31:26] == 6'd19) && (id_insn[10:1] == 10'd16) && id_insn[25] && id_insn[23] && btb_ras_nonempty;
+    wire [31:0] id_br_li_sext  = {{6{id_insn[25]}}, id_insn[25:2], 2'b00};
+    wire [31:0] id_br_bd_sext  = {{16{id_insn[15]}}, id_insn[15:2], 2'b00};
+    wire [31:0] id_static_tgt  = id_br_uncond   ? (id_insn[1] ? id_br_li_sext : (id_pc + id_br_li_sext)) :
+                                 id_br_cond_bwd ? (id_insn[1] ? id_br_bd_sext : (id_pc + id_br_bd_sext)) :
+                                                  btb_ras_top_pc;
+    wire        id_static_redir = id_v && !id_pred_taken && !ex_flush_fe && !fe_blocked &&
+                                  !irq_drain && !irq_pending && if_can_run &&
+                                  (id_br_uncond || id_br_cond_bwd || id_br_blr);
     wire        if_can_run  = rst_clr_done && ic_scrub_done && dc_scrub_done && !ic_wrap_req && !dc_wrap_req && cpu_enable && !dbg_halted && !irq_drain && !(mem_v && mem_is_halt);
     wire        if_feeding  = if_can_run && !ex_flush_fe && !fe_blocked && !ic_miss_active;
     wire        ic_tag_port_busy = snp_ic_inv_any || ic_victim_inval_pend;
@@ -1088,7 +1106,7 @@ module gekko_cpu
 
         // Data BRAM Read Port (IF0 fetch — also primes pc_fetch while draining if_skid -> 0 extra bubble!)
         ic_d_re    = if_can_run && !ic_miss_active && !fe_blocked && !ic_tag_port_busy &&
-                     !(if_v && !if_ic_hit) && !ex_flush_fe;
+                     !(if_v && !if_ic_hit) && !ex_flush_fe && !id_static_redir;
         ic_d_raddr = if0_pa[13:3];
 
         // Tag BRAM Port A (priority: wrap scrub > snoop inval > victim inval > fill commit > IF0 read)
@@ -2846,18 +2864,18 @@ module gekko_cpu
 
             irq_drain <= 1'b0;
             if_v <= 1'b0; if_pc <= RESET_PC; if_pa <= 32'd0; if_cached <= 1'b0;
-            if_pred_taken <= 1'b0; if_pred_hit <= 1'b0; if_pred_cnt <= 2'd0; if_pred_target <= RESET_PC;
+            if_pred_taken <= 1'b0; if_pred_hit <= 1'b0; if_pred_way <= 1'b0; if_pred_cnt <= 2'd0; if_pred_target <= RESET_PC;
             if_skid_v <= 1'b0; if_skid_pc <= RESET_PC; if_skid_insn <= 32'h6000_0000;
-            if_skid_pred_taken <= 1'b0; if_skid_pred_hit <= 1'b0; if_skid_pred_cnt <= 2'd0; if_skid_pred_target <= RESET_PC;
+            if_skid_pred_taken <= 1'b0; if_skid_pred_hit <= 1'b0; id_pred_way <= 1'b0; if_skid_pred_way <= 1'b0; if_skid_pred_cnt <= 2'd0; if_skid_pred_target <= RESET_PC;
             ic_miss_active <= 1'b0; ic_miss_req <= 1'b0; ic_miss_way <= 1'b0; ic_miss_pc <= RESET_PC;
-            ic_miss_pa <= 32'd0; ic_miss_cached <= 1'b0; ic_miss_pred_taken <= 1'b0; ic_miss_pred_hit <= 1'b0; ic_miss_pred_cnt <= 2'd0;
+            ic_miss_pa <= 32'd0; ic_miss_cached <= 1'b0; ic_miss_pred_taken <= 1'b0; ic_miss_pred_hit <= 1'b0; ic_miss_pred_way <= 1'b0; ic_miss_pred_cnt <= 2'd0;
             ic_miss_pred_target <= RESET_PC; ic_miss_flushed <= 1'b0;
 
             id_v <= 1'b0; id_pc <= RESET_PC; id_insn <= 32'h6000_0000;
             id_pred_taken <= 1'b0; id_pred_hit <= 1'b0; id_pred_cnt <= 2'd0; id_pred_target <= RESET_PC;
 
             ex_v <= 1'b0; ex_pc <= RESET_PC; ex_insn <= 32'h6000_0000;
-            ex_pred_taken <= 1'b0; ex_pred_hit <= 1'b0; ex_pred_cnt <= 2'd0; ex_pred_target <= RESET_PC; ex_cls <= CLS_NOP;
+            ex_pred_taken <= 1'b0; ex_pred_hit <= 1'b0; ex_pred_way <= 1'b0; ex_pred_cnt <= 2'd0; ex_pred_target <= RESET_PC; ex_cls <= CLS_NOP;
             ex_ra <= 5'd0; ex_rb <= 5'd0; ex_rs <= 5'd0; ex_dst <= 5'd0;
             ex_uses_ra <= 1'b0; ex_ra_is_ra0 <= 1'b0; ex_uses_rb <= 1'b0; ex_uses_rs <= 1'b0;
             ex_gpr_we <= 1'b0; ex_upd_we <= 1'b0;
@@ -3233,6 +3251,7 @@ module gekko_cpu
                                         id_insn        <= bus_rdata;
                                         id_pred_taken  <= ic_miss_pred_taken;
                                         id_pred_hit    <= ic_miss_pred_hit;
+                                        id_pred_way    <= ic_miss_pred_way;
                                         id_pred_cnt    <= ic_miss_pred_cnt;
                                         id_pred_target <= ic_miss_pred_target;
                                     end else begin
@@ -3241,6 +3260,7 @@ module gekko_cpu
                                         if_skid_insn        <= bus_rdata;
                                         if_skid_pred_taken  <= ic_miss_pred_taken;
                                         if_skid_pred_hit    <= ic_miss_pred_hit;
+                                        if_skid_pred_way    <= ic_miss_pred_way;
                                         if_skid_pred_cnt    <= ic_miss_pred_cnt;
                                         if_skid_pred_target <= ic_miss_pred_target;
                                     end
@@ -5096,10 +5116,11 @@ module gekko_cpu
                     ex_v               <= 1'b1;
                     ex_pc              <= id_pc;
                     ex_insn            <= id_insn;
-                    ex_pred_taken      <= id_pred_taken;
+                    ex_pred_taken      <= id_pred_taken || id_static_redir;
                     ex_pred_hit        <= id_pred_hit;
+                    ex_pred_way        <= id_pred_way;
                     ex_pred_cnt        <= id_pred_cnt;
-                    ex_pred_target     <= id_pred_target;
+                    ex_pred_target     <= id_static_redir ? id_static_tgt : id_pred_target;
                     ex_cls             <= dec_cls;
                     ex_ra              <= id_rA;
                     ex_rb              <= id_rB;
@@ -5168,6 +5189,21 @@ module gekko_cpu
                         ic_miss_flushed <= 1'b1;
                     end
                 end
+            end else if (id_static_redir) begin
+                // B9-3: ID-stage static branch redirect (1-cycle taken penalty on BTB miss!)
+                id_v      <= 1'b0;
+                if_v      <= 1'b0;
+                if_skid_v <= 1'b0;
+                pc_fetch  <= id_static_tgt;
+                if (ic_miss_active && !(bus_owner == BO_IC_MISS && bus_ready)) begin
+                    if (ic_miss_req) begin
+                        ic_miss_req     <= 1'b0;
+                        ic_miss_active  <= 1'b0;
+                        ic_miss_flushed <= 1'b0;
+                    end else begin
+                        ic_miss_flushed <= 1'b1;
+                    end
+                end
             end else if (irq_drain) begin
                 // Drain in-flight instructions to exact architectural boundary, then vector to 0x0500/0x0900!
                 if (!id_v && !ex_v && !mem_v && !wb_v && !fpu_busy_eff && (mm_st == MM_IDLE) && !ic_miss_active) begin
@@ -5215,6 +5251,7 @@ module gekko_cpu
                         id_insn        <= if_skid_insn;
                         id_pred_taken  <= if_skid_pred_taken;
                         id_pred_hit    <= if_skid_pred_hit;
+                        id_pred_way    <= if_skid_pred_way;
                         id_pred_cnt    <= if_skid_pred_cnt;
                         id_pred_target <= if_skid_pred_target;
                         if_skid_v      <= 1'b0;
@@ -5225,6 +5262,7 @@ module gekko_cpu
                             if_cached      <= if0_cached;
                             if_pred_taken  <= btb_pred_taken;
                             if_pred_hit    <= btb_pred_hit;
+                            if_pred_way    <= btb_pred_way;
                             if_pred_cnt    <= btb_pred_cnt;
                             if_pred_target <= btb_pred_target;
                             pc_fetch       <= btb_pred_taken ? btb_pred_target : (pc_fetch + 32'd4);
@@ -5243,6 +5281,7 @@ module gekko_cpu
                             id_insn        <= if_hit_insn;
                             id_pred_taken  <= if_pred_taken;
                             id_pred_hit    <= if_pred_hit;
+                            id_pred_way    <= if_pred_way;
                             id_pred_cnt    <= if_pred_cnt;
                             id_pred_target <= if_pred_target;
                             if (!ic_tag_port_busy) begin
@@ -5253,6 +5292,7 @@ module gekko_cpu
                                 if_cached      <= if0_cached;
                                 if_pred_taken  <= btb_pred_taken;
                                 if_pred_hit    <= btb_pred_hit;
+                            if_pred_way    <= btb_pred_way;
                                 if_pred_cnt    <= btb_pred_cnt;
                                 if_pred_target <= btb_pred_target;
                                 pc_fetch       <= btb_pred_taken ? btb_pred_target : (pc_fetch + 32'd4);
@@ -5266,6 +5306,7 @@ module gekko_cpu
                             if_skid_insn        <= if_hit_insn;
                             if_skid_pred_taken  <= if_pred_taken;
                             if_skid_pred_hit    <= if_pred_hit;
+                            if_skid_pred_way    <= if_pred_way;
                             if_skid_pred_cnt    <= if_pred_cnt;
                             if_skid_pred_target <= if_pred_target;
                             if_v                <= 1'b0;
@@ -5283,6 +5324,7 @@ module gekko_cpu
                         ic_miss_cached      <= if_cached && is_mem1_pa(if_pa);
                         ic_miss_pred_taken  <= if_pred_taken;
                         ic_miss_pred_hit    <= if_pred_hit;
+                        ic_miss_pred_way    <= if_pred_way;
                         ic_miss_pred_cnt    <= if_pred_cnt;
                         ic_miss_pred_target <= if_pred_target;
                     end
@@ -5297,6 +5339,7 @@ module gekko_cpu
                             if_cached      <= if0_cached;
                             if_pred_taken  <= btb_pred_taken;
                             if_pred_hit    <= btb_pred_hit;
+                            if_pred_way    <= btb_pred_way;
                             if_pred_cnt    <= btb_pred_cnt;
                             if_pred_target <= btb_pred_target;
                             pc_fetch       <= btb_pred_taken ? btb_pred_target : (pc_fetch + 32'd4);
