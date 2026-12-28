@@ -711,22 +711,22 @@ module flipper_gx_efb
     } efb_st_t;
 
     (* MAX_FANOUT = 128 *) efb_st_t st;
-    // GX-P3: 8-Entry Streaming TEV Meta FIFO + II=1 Pipelined 2-Stage DSP48E2 Blender!
-    logic [9:0]  meta_px      [0:7];
-    logic [9:0]  meta_py      [0:7];
-    logic [23:0] meta_pix_z   [0:7];
-    logic [23:0] meta_dst_rgb [0:7];
-    logic [23:0] meta_dst_raw [0:7];
-    logic [23:0] meta_dst_z   [0:7];
-    logic [7:0]  meta_dst_a   [0:7];
-    logic [2:0]  meta_wr_ptr, meta_rd_ptr;
-    logic [3:0]  meta_cnt;
+    // GX-V1: 16-Entry Streaming TEV Meta FIFO (SDP Distributed LUTRAM for bulk arrays) + II=1 Pipelined 2-Stage DSP48E2 Blender!
+    logic [9:0]  meta_px      [0:15];
+    logic [9:0]  meta_py      [0:15];
+    (* ram_style = "distributed" *) logic [23:0] meta_pix_z   [0:15];
+    (* ram_style = "distributed" *) logic [23:0] meta_dst_rgb [0:15];
+    (* ram_style = "distributed" *) logic [23:0] meta_dst_raw [0:15];
+    (* ram_style = "distributed" *) logic [23:0] meta_dst_z   [0:15];
+    (* ram_style = "distributed" *) logic [7:0]  meta_dst_a   [0:15];
+    logic [3:0]  meta_wr_ptr, meta_rd_ptr;
+    logic [4:0]  meta_cnt;
     logic        bl_s1_v, bl_s2_v;
     logic        row_hit;
     wire         be_wants_uram = bl_s2_v;
-    assign efb_busy   = (st != ST_IDLE) || (meta_cnt != 4'd0) || bl_s1_v || bl_s2_v;
+    assign efb_busy   = (st != ST_IDLE) || (meta_cnt != 5'd0) || bl_s1_v || bl_s2_v;
     assign dbg_efb_st = st[4:0];
-    assign tri_ready  = (st == ST_IDLE) && (meta_cnt == 4'd0) && !bl_s1_v && !bl_s2_v && !copy_start && !(cpu_efb_req && cpu_efb_we);
+    assign tri_ready  = (st == ST_IDLE) && (meta_cnt == 5'd0) && !bl_s1_v && !bl_s2_v && !copy_start && !(cpu_efb_req && cpu_efb_we);
 
     // -------------------------------------------------------------------------
     // Datapath Registers (Reset-free so Vivado packs DSP48E2 AREG/BREG/MREG/PREG with 0 DPIR-2!)
@@ -916,9 +916,9 @@ module flipper_gx_efb
     logic [23:0] rcp_rom_q;
 
     wire p8_src_v      = tri_is_persp ? fp_v[7] : fp_v[1];
-    wire be_can_launch = tev_pix_ready && (meta_cnt < 4'd8);
+    wire be_can_launch = tev_pix_ready && (meta_cnt < 5'd16);
     wire meta_push     = (st == ST_TRI_RUN) && fp_v[10] && be_can_launch;
-    wire meta_pop      = (meta_cnt != 4'd0) && tev_out_valid;
+    wire meta_pop      = (meta_cnt != 5'd0) && tev_out_valid;
     wire fe_out_stall  = fp_v[10] && !be_can_launch;
     wire fe_tc_stall   = p8_src_v && ({1'b0, tc_sub_idx} + 4'd2 < active_tc_cnt);
     wire fe_pipe_stall = fe_out_stall || fe_tc_stall;
@@ -1051,8 +1051,8 @@ module flipper_gx_efb
     logic       peek_meta_haz;
     always_comb begin
         peek_meta_haz = 1'b0;
-        if (meta_cnt != 4'd0) begin
-            for (int mk = 0; mk < 8; mk = mk + 1) begin
+        if (meta_cnt != 5'd0) begin
+            for (int mk = 0; mk < 16; mk = mk + 1) begin
                 if ((meta_px[mk] == cx_p_c) && (meta_py[mk] == cy_p_c))
                     peek_meta_haz = 1'b1;
             end
@@ -1101,9 +1101,9 @@ module flipper_gx_efb
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st                 <= ST_IDLE;
-            meta_wr_ptr        <= 3'd0;
-            meta_rd_ptr        <= 3'd0;
-            meta_cnt           <= 4'd0;
+            meta_wr_ptr        <= 4'd0;
+            meta_rd_ptr        <= 4'd0;
+            meta_cnt           <= 5'd0;
             bl_s1_v            <= 1'b0;
             bl_s2_v            <= 1'b0;
             row_hit            <= 1'b0;
@@ -1333,7 +1333,7 @@ module flipper_gx_efb
 
                     // D. Triangle completion (scanner + URAM pipe + QFIFO + FE pipe + meta FIFO + BL all drained!)
                     if (scan_done && (ez_q_v == 4'd0) && (q_cnt == 3'd0) &&
-                        (fp_v == 11'd0) && (meta_cnt == 4'd0) && !bl_s1_v && !bl_s2_v) begin
+                        (fp_v == 11'd0) && (meta_cnt == 5'd0) && !bl_s1_v && !bl_s2_v) begin
                         st <= ST_IDLE;
                     end
                 end
@@ -1711,12 +1711,12 @@ module flipper_gx_efb
                 default: st <= ST_IDLE;
             endcase
 
-            // GX-P3: Streaming TEV Meta FIFO + II=1 Pipelined 2-Stage DSP48E2 Blender
-            if (meta_push) meta_wr_ptr <= meta_wr_ptr + 3'd1;
-            if (meta_pop)  meta_rd_ptr <= meta_rd_ptr + 3'd1;
+            // GX-V1: 16-Entry Streaming TEV Meta FIFO + II=1 Pipelined 2-Stage DSP48E2 Blender
+            if (meta_push) meta_wr_ptr <= meta_wr_ptr + 4'd1;
+            if (meta_pop)  meta_rd_ptr <= meta_rd_ptr + 4'd1;
             case ({meta_push, meta_pop})
-                2'b10:   meta_cnt <= meta_cnt + 4'd1;
-                2'b01:   meta_cnt <= meta_cnt - 4'd1;
+                2'b10:   meta_cnt <= meta_cnt + 5'd1;
+                2'b01:   meta_cnt <= meta_cnt - 5'd1;
                 default: ;
             endcase
 
