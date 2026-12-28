@@ -65,17 +65,20 @@ module gekko_fpu_ps (
     assign fpr_rd_ps1_f32 = fpr_ps1[fpr_rd_idx];
 
     // -------------------------------------------------------------------------
-    // Exact IEEE-754 FP32 <-> FP64 Conversion Helpers (fast, <2 ns)
+    // Exact IEEE-754 FP32 <-> FP64 Conversion Helpers (flat binary-tree CLZ, <2 ns)
     // -------------------------------------------------------------------------
     function automatic logic [63:0] fp32_to_fp64(input logic [31:0] f);
         logic        s;
         logic [7:0]  e;
         logic [22:0] m;
         logic [10:0] e64;
+        logic [31:0] m32;
+        logic [15:0] v16;
+        logic [7:0]  v8;
+        logic [3:0]  v4;
+        logic [1:0]  v2;
         logic [4:0]  lz;
-        logic        found;
         logic [22:0] m_norm;
-        integer      k;
         begin
             s = f[31]; e = f[30:23]; m = f[22:0];
             if (e == 8'hFF) begin
@@ -84,14 +87,17 @@ module gekko_fpu_ps (
                 if (m == 23'd0) begin
                     fp32_to_fp64 = {s, 63'd0};
                 end else begin
-                    // Subnormal FP32 -> normal FP64
-                    lz = 5'd0; found = 1'b0;
-                    for (k = 22; k >= 0; k = k - 1) begin
-                        if (!found) begin
-                            if (m[k]) found = 1'b1;
-                            else      lz = lz + 5'd1;
-                        end
-                    end
+                    // Subnormal FP32 -> normal FP64 (flat 5-level binary-tree CLZ)
+                    m32   = {m, 9'd0};
+                    lz[4] = ~(|m32[31:16]);
+                    v16   = lz[4] ? m32[15:0] : m32[31:16];
+                    lz[3] = ~(|v16[15:8]);
+                    v8    = lz[3] ? v16[7:0]  : v16[15:8];
+                    lz[2] = ~(|v8[7:4]);
+                    v4    = lz[2] ? v8[3:0]   : v8[7:4];
+                    lz[1] = ~(|v4[3:2]);
+                    v2    = lz[1] ? v4[1:0]   : v4[3:2];
+                    lz[0] = ~v2[1];
                     m_norm = m << (lz + 5'd1);
                     e64    = 11'd896 - {6'd0, lz};
                     fp32_to_fp64 = {s, e64, m_norm, 29'd0};
@@ -163,7 +169,7 @@ module gekko_fpu_ps (
     assign fpr_rd_ps0_f32 = fpr_ps0_f32[fpr_rd_idx];
 
     // -------------------------------------------------------------------------
-    // FP64 Compare & Convert Helpers
+    // FP64 & FP32 Compare Helpers (fp32_cmp avoids converting PS1 operands to FP64!)
     // -------------------------------------------------------------------------
     function automatic logic [3:0] fp64_cmp(input logic [63:0] a, input logic [63:0] b);
         logic a_nan, b_nan, a_zero, b_zero;
@@ -181,129 +187,93 @@ module gekko_fpu_ps (
         end
     endfunction
 
-    function automatic logic [31:0] fp64_to_i32(input logic [63:0] a, input logic trunc_zero);
-        logic        s;
-        logic [10:0] e;
-        logic [52:0] m;
-        int          sh;
-        logic [31:0] mag;
-        logic        r_bit, sticky;
+    function automatic logic [3:0] fp32_cmp(input logic [31:0] a, input logic [31:0] b);
+        logic a_nan, b_nan, a_zero, b_zero;
         begin
-            s = a[63]; e = a[62:52]; m = {1'b1, a[51:0]};
-            if (e == 11'h7FF) begin
-                fp64_to_i32 = (a[51:0] != 0 || s) ? 32'h8000_0000 : 32'h7FFF_FFFF;
-            end else if (e < 11'd1022) begin
-                fp64_to_i32 = 32'd0;
-            end else if (e == 11'd1022) begin
-                // |x| in [0.5, 1.0)
-                if (!trunc_zero && (a[51:0] != 52'd0))
-                    fp64_to_i32 = s ? 32'hFFFF_FFFF : 32'd1;
-                else
-                    fp64_to_i32 = 32'd0;
-            end else if (e >= 11'd1054) begin
-                // |x| >= 2^31
-                fp64_to_i32 = s ? 32'h8000_0000 : 32'h7FFF_FFFF;
-            end else begin
-                sh  = int'(e) - 1023; // 0..30
-                mag = 32'(m >> (52 - sh));
-                if (!trunc_zero) begin
-                    r_bit  = m[51 - sh];
-                    sticky = |(m & ((53'd1 << (51 - sh)) - 53'd1));
-                    if (r_bit && (sticky || mag[0]))
-                        mag = mag + 32'd1;
-                end
-                if (s)
-                    fp64_to_i32 = (~mag) + 32'd1;
-                else if (mag[31])
-                    fp64_to_i32 = 32'h7FFF_FFFF;
-                else
-                    fp64_to_i32 = mag;
-            end
+            a_nan  = (a[30:23] == 8'hFF) && (a[22:0] != 23'd0);
+            b_nan  = (b[30:23] == 8'hFF) && (b[22:0] != 23'd0);
+            a_zero = (a[30:0] == 31'd0);
+            b_zero = (b[30:0] == 31'd0);
+            if (a_nan || b_nan)          fp32_cmp = 4'b0001; // Unordered
+            else if (a_zero && b_zero)   fp32_cmp = 4'b0010; // Equal
+            else if (a[31] != b[31])     fp32_cmp = a[31] ? 4'b1000 : 4'b0100;
+            else if (a[30:0] == b[30:0]) fp32_cmp = 4'b0010;
+            else if (!a[31])             fp32_cmp = (a[30:0] < b[30:0]) ? 4'b1000 : 4'b0100;
+            else                         fp32_cmp = (a[30:0] > b[30:0]) ? 4'b1000 : 4'b0100;
         end
     endfunction
 
-    // 128-entry 1/sqrt(x) LUT (12-bit mantissa precision, satisfies both frsqrte & ps_rsqrte!)
-    function automatic logic [11:0] rsqrt_lut(input logic [6:0] idx);
-        // idx[6] = exp_odd (0: m in [1,2), 1: 2m in [2,4)), idx[5:0] = m[51:46]
-        // Exact precomputed floor((1/sqrt(v) - 0.5) * 8192) mapped cleanly to IEEE mantissa bits [51:40]
-        logic [11:0] lut [0:127];
-        begin
-            // Values for exp_odd==0 (v = 1 + (i+0.5)/64 in [1,2), res = 1/sqrt(v) in (0.7071, 1.0], norm to [1,2): res*2 - 1)
-            lut[  0]=12'hFE0; lut[  1]=12'hFA2; lut[  2]=12'hF65; lut[  3]=12'hF29;
-            lut[  4]=12'hEEF; lut[  5]=12'hEB5; lut[  6]=12'hE7D; lut[  7]=12'hE46;
-            lut[  8]=12'hE10; lut[  9]=12'hDDB; lut[ 10]=12'hDA7; lut[ 11]=12'hD73;
-            lut[ 12]=12'hD41; lut[ 13]=12'hD0F; lut[ 14]=12'hCDF; lut[ 15]=12'hCAF;
-            lut[ 16]=12'hC80; lut[ 17]=12'hC51; lut[ 18]=12'hC24; lut[ 19]=12'hBF7;
-            lut[ 20]=12'hBCB; lut[ 21]=12'hB9F; lut[ 22]=12'hB75; lut[ 23]=12'hB4B;
-            lut[ 24]=12'hB21; lut[ 25]=12'hAF9; lut[ 26]=12'hAD1; lut[ 27]=12'hAA9;
-            lut[ 28]=12'hA83; lut[ 29]=12'hA5D; lut[ 30]=12'hA37; lut[ 31]=12'hA12;
-            lut[ 32]=12'h9EE; lut[ 33]=12'h9CA; lut[ 34]=12'h9A7; lut[ 35]=12'h985;
-            lut[ 36]=12'h963; lut[ 37]=12'h941; lut[ 38]=12'h920; lut[ 39]=12'h8FF;
-            lut[ 40]=12'h8DF; lut[ 41]=12'h8C0; lut[ 42]=12'h8A0; lut[ 43]=12'h882;
-            lut[ 44]=12'h863; lut[ 45]=12'h845; lut[ 46]=12'h828; lut[ 47]=12'h80B;
-            lut[ 48]=12'h7EE; lut[ 49]=12'h7D2; lut[ 50]=12'h7B6; lut[ 51]=12'h79B;
-            lut[ 52]=12'h780; lut[ 53]=12'h765; lut[ 54]=12'h74A; lut[ 55]=12'h730;
-            lut[ 56]=12'h716; lut[ 57]=12'h6FD; lut[ 58]=12'h6E4; lut[ 59]=12'h6CB;
-            lut[ 60]=12'h6B3; lut[ 61]=12'h69B; lut[ 62]=12'h683; lut[ 63]=12'h66B;
-            // Values for exp_odd==1 (v = 2*(1 + (i+0.5)/64) in [2,4), res = 1/sqrt(v) in (0.5, 0.7071], norm: res*2 - 1)
-            lut[ 64]=12'h654; lut[ 65]=12'h629; lut[ 66]=12'h5FE; lut[ 67]=12'h5D4;
-            lut[ 68]=12'h5AB; lut[ 69]=12'h582; lut[ 70]=12'h55B; lut[ 71]=12'h534;
-            lut[ 72]=12'h50E; lut[ 73]=12'h4E9; lut[ 74]=12'h4C4; lut[ 75]=12'h4A0;
-            lut[ 76]=12'h47D; lut[ 77]=12'h45A; lut[ 78]=12'h438; lut[ 79]=12'h416;
-            lut[ 80]=12'h3F5; lut[ 81]=12'h3D5; lut[ 82]=12'h3B5; lut[ 83]=12'h396;
-            lut[ 84]=12'h377; lut[ 85]=12'h359; lut[ 86]=12'h33B; lut[ 87]=12'h31E;
-            lut[ 88]=12'h301; lut[ 89]=12'h2E5; lut[ 90]=12'h2C9; lut[ 91]=12'h2AE;
-            lut[ 92]=12'h293; lut[ 93]=12'h278; lut[ 94]=12'h25E; lut[ 95]=12'h244;
-            lut[ 96]=12'h22B; lut[ 97]=12'h212; lut[ 98]=12'h1F9; lut[ 99]=12'h1E1;
-            lut[100]=12'h1C9; lut[101]=12'h1B2; lut[102]=12'h19A; lut[103]=12'h184;
-            lut[104]=12'h16D; lut[105]=12'h157; lut[106]=12'h141; lut[107]=12'h12C;
-            lut[108]=12'h117; lut[109]=12'h102; lut[110]=12'h0ED; lut[111]=12'h0D9;
-            lut[112]=12'h0C5; lut[113]=12'h0B1; lut[114]=12'h09E; lut[115]=12'h08B;
-            lut[116]=12'h078; lut[117]=12'h066; lut[118]=12'h053; lut[119]=12'h041;
-            lut[120]=12'h030; lut[121]=12'h01E; lut[122]=12'h00D; lut[123]=12'h000;
-            lut[124]=12'h000; lut[125]=12'h000; lut[126]=12'h000; lut[127]=12'h000;
-            rsqrt_lut = lut[idx];
-        end
-    endfunction
-
-    // 128-entry Piecewise-Linear Reciprocal LUT for fres & ps_res: {y0[13:0], dy[7:0]}
-    // Accurate to ~1.18e-4 (2.1x tighter than PowerPC Gekko's 1/4096 = 2.44e-4 spec!) in 1 cycle!
-    function automatic logic [21:0] fres_lut(input logic [6:0] idx);
-        case (idx)
-            7'd  0: fres_lut = 22'h3FFFFD; 7'd  1: fres_lut = 22'h3F02FA; 7'd  2: fres_lut = 22'h3E08F6; 7'd  3: fres_lut = 22'h3D12F3;
-            7'd  4: fres_lut = 22'h3C1FEF; 7'd  5: fres_lut = 22'h3B30EB; 7'd  6: fres_lut = 22'h3A45E8; 7'd  7: fres_lut = 22'h395DE5;
-            7'd  8: fres_lut = 22'h3878E1; 7'd  9: fres_lut = 22'h3797DD; 7'd 10: fres_lut = 22'h36BADB; 7'd 11: fres_lut = 22'h35DFD8;
-            7'd 12: fres_lut = 22'h3507D4; 7'd 13: fres_lut = 22'h3433D2; 7'd 14: fres_lut = 22'h3361CE; 7'd 15: fres_lut = 22'h3293CC;
-            7'd 16: fres_lut = 22'h31C7C9; 7'd 17: fres_lut = 22'h30FEC6; 7'd 18: fres_lut = 22'h3038C3; 7'd 19: fres_lut = 22'h2F75C1;
-            7'd 20: fres_lut = 22'h2EB4BE; 7'd 21: fres_lut = 22'h2DF6BC; 7'd 22: fres_lut = 22'h2D3AB9; 7'd 23: fres_lut = 22'h2C81B7;
-            7'd 24: fres_lut = 22'h2BCAB4; 7'd 25: fres_lut = 22'h2B16B2; 7'd 26: fres_lut = 22'h2A64B0; 7'd 27: fres_lut = 22'h29B4AD;
-            7'd 28: fres_lut = 22'h2907AC; 7'd 29: fres_lut = 22'h285BA9; 7'd 30: fres_lut = 22'h27B2A7; 7'd 31: fres_lut = 22'h270BA5;
-            7'd 32: fres_lut = 22'h2666A2; 7'd 33: fres_lut = 22'h25C4A1; 7'd 34: fres_lut = 22'h25239F; 7'd 35: fres_lut = 22'h24849D;
-            7'd 36: fres_lut = 22'h23E79B; 7'd 37: fres_lut = 22'h234C99; 7'd 38: fres_lut = 22'h22B397; 7'd 39: fres_lut = 22'h221C96;
-            7'd 40: fres_lut = 22'h218694; 7'd 41: fres_lut = 22'h20F292; 7'd 42: fres_lut = 22'h206090; 7'd 43: fres_lut = 22'h1FD08F;
-            7'd 44: fres_lut = 22'h1F418C; 7'd 45: fres_lut = 22'h1EB58C; 7'd 46: fres_lut = 22'h1E298A; 7'd 47: fres_lut = 22'h1D9F88;
-            7'd 48: fres_lut = 22'h1D1786; 7'd 49: fres_lut = 22'h1C9185; 7'd 50: fres_lut = 22'h1C0C84; 7'd 51: fres_lut = 22'h1B8882;
-            7'd 52: fres_lut = 22'h1B0681; 7'd 53: fres_lut = 22'h1A857F; 7'd 54: fres_lut = 22'h1A067E; 7'd 55: fres_lut = 22'h19887D;
-            7'd 56: fres_lut = 22'h190B7B; 7'd 57: fres_lut = 22'h18907A; 7'd 58: fres_lut = 22'h181679; 7'd 59: fres_lut = 22'h179D77;
-            7'd 60: fres_lut = 22'h172676; 7'd 61: fres_lut = 22'h16B075; 7'd 62: fres_lut = 22'h163B73; 7'd 63: fres_lut = 22'h15C873;
-            7'd 64: fres_lut = 22'h155571; 7'd 65: fres_lut = 22'h14E470; 7'd 66: fres_lut = 22'h14746F; 7'd 67: fres_lut = 22'h14056D;
-            7'd 68: fres_lut = 22'h13986D; 7'd 69: fres_lut = 22'h132B6C; 7'd 70: fres_lut = 22'h12BF6A; 7'd 71: fres_lut = 22'h125569;
-            7'd 72: fres_lut = 22'h11EC69; 7'd 73: fres_lut = 22'h118367; 7'd 74: fres_lut = 22'h111C66; 7'd 75: fres_lut = 22'h10B666;
-            7'd 76: fres_lut = 22'h105064; 7'd 77: fres_lut = 22'h0FEC63; 7'd 78: fres_lut = 22'h0F8963; 7'd 79: fres_lut = 22'h0F2661;
-            7'd 80: fres_lut = 22'h0EC561; 7'd 81: fres_lut = 22'h0E645F; 7'd 82: fres_lut = 22'h0E055F; 7'd 83: fres_lut = 22'h0DA65E;
-            7'd 84: fres_lut = 22'h0D485C; 7'd 85: fres_lut = 22'h0CEC5C; 7'd 86: fres_lut = 22'h0C905C; 7'd 87: fres_lut = 22'h0C345A;
-            7'd 88: fres_lut = 22'h0BDA59; 7'd 89: fres_lut = 22'h0B8159; 7'd 90: fres_lut = 22'h0B2858; 7'd 91: fres_lut = 22'h0AD057;
-            7'd 92: fres_lut = 22'h0A7956; 7'd 93: fres_lut = 22'h0A2356; 7'd 94: fres_lut = 22'h09CD54; 7'd 95: fres_lut = 22'h097954;
-            7'd 96: fres_lut = 22'h092554; 7'd 97: fres_lut = 22'h08D152; 7'd 98: fres_lut = 22'h087F52; 7'd 99: fres_lut = 22'h082D51;
-            7'd100: fres_lut = 22'h07DC50; 7'd101: fres_lut = 22'h078C50; 7'd102: fres_lut = 22'h073C4F; 7'd103: fres_lut = 22'h06ED4E;
-            7'd104: fres_lut = 22'h069F4E; 7'd105: fres_lut = 22'h06514D; 7'd106: fres_lut = 22'h06044C; 7'd107: fres_lut = 22'h05B84C;
-            7'd108: fres_lut = 22'h056C4B; 7'd109: fres_lut = 22'h05214A; 7'd110: fres_lut = 22'h04D74A; 7'd111: fres_lut = 22'h048D49;
-            7'd112: fres_lut = 22'h044448; 7'd113: fres_lut = 22'h03FC48; 7'd114: fres_lut = 22'h03B447; 7'd115: fres_lut = 22'h036D47;
-            7'd116: fres_lut = 22'h032646; 7'd117: fres_lut = 22'h02E046; 7'd118: fres_lut = 22'h029A45; 7'd119: fres_lut = 22'h025544;
-            7'd120: fres_lut = 22'h021144; 7'd121: fres_lut = 22'h01CD44; 7'd122: fres_lut = 22'h018943; 7'd123: fres_lut = 22'h014642;
-            7'd124: fres_lut = 22'h010442; 7'd125: fres_lut = 22'h00C241; 7'd126: fres_lut = 22'h008141; 7'd127: fres_lut = 22'h004040;
-        endcase
-    endfunction
+    // GK-5: Shared 256 x 22-bit Block ROM (1 x RAMB18E2) for fres/ps_res (0..127) & frsqrte/ps_rsqrte (128..255)
+    // Read synchronously during FS_DECODE_LANE -> ready in FS_DECODE_EXEC with 0 extra cycles!
+    (* ram_style = "block" *) logic [21:0] fpu_lut_rom [0:255];
+    initial begin
+        // 0..127: fres_lut (128-entry PWL reciprocal: {y0[13:0], dy[7:0]}, err ~1.18e-4)
+        fpu_lut_rom[  0]=22'h3FFFFD; fpu_lut_rom[  1]=22'h3F02FA; fpu_lut_rom[  2]=22'h3E08F6; fpu_lut_rom[  3]=22'h3D12F3;
+        fpu_lut_rom[  4]=22'h3C1FEF; fpu_lut_rom[  5]=22'h3B30EB; fpu_lut_rom[  6]=22'h3A45E8; fpu_lut_rom[  7]=22'h395DE5;
+        fpu_lut_rom[  8]=22'h3878E1; fpu_lut_rom[  9]=22'h3797DD; fpu_lut_rom[ 10]=22'h36BADB; fpu_lut_rom[ 11]=22'h35DFD8;
+        fpu_lut_rom[ 12]=22'h3507D4; fpu_lut_rom[ 13]=22'h3433D2; fpu_lut_rom[ 14]=22'h3361CE; fpu_lut_rom[ 15]=22'h3293CC;
+        fpu_lut_rom[ 16]=22'h31C7C9; fpu_lut_rom[ 17]=22'h30FEC6; fpu_lut_rom[ 18]=22'h3038C3; fpu_lut_rom[ 19]=22'h2F75C1;
+        fpu_lut_rom[ 20]=22'h2EB4BE; fpu_lut_rom[ 21]=22'h2DF6BC; fpu_lut_rom[ 22]=22'h2D3AB9; fpu_lut_rom[ 23]=22'h2C81B7;
+        fpu_lut_rom[ 24]=22'h2BCAB4; fpu_lut_rom[ 25]=22'h2B16B2; fpu_lut_rom[ 26]=22'h2A64B0; fpu_lut_rom[ 27]=22'h29B4AD;
+        fpu_lut_rom[ 28]=22'h2907AC; fpu_lut_rom[ 29]=22'h285BA9; fpu_lut_rom[ 30]=22'h27B2A7; fpu_lut_rom[ 31]=22'h270BA5;
+        fpu_lut_rom[ 32]=22'h2666A2; fpu_lut_rom[ 33]=22'h25C4A1; fpu_lut_rom[ 34]=22'h25239F; fpu_lut_rom[ 35]=22'h24849D;
+        fpu_lut_rom[ 36]=22'h23E79B; fpu_lut_rom[ 37]=22'h234C99; fpu_lut_rom[ 38]=22'h22B397; fpu_lut_rom[ 39]=22'h221C96;
+        fpu_lut_rom[ 40]=22'h218694; fpu_lut_rom[ 41]=22'h20F292; fpu_lut_rom[ 42]=22'h206090; fpu_lut_rom[ 43]=22'h1FD08F;
+        fpu_lut_rom[ 44]=22'h1F418C; fpu_lut_rom[ 45]=22'h1EB58C; fpu_lut_rom[ 46]=22'h1E298A; fpu_lut_rom[ 47]=22'h1D9F88;
+        fpu_lut_rom[ 48]=22'h1D1786; fpu_lut_rom[ 49]=22'h1C9185; fpu_lut_rom[ 50]=22'h1C0C84; fpu_lut_rom[ 51]=22'h1B8882;
+        fpu_lut_rom[ 52]=22'h1B0681; fpu_lut_rom[ 53]=22'h1A857F; fpu_lut_rom[ 54]=22'h1A067E; fpu_lut_rom[ 55]=22'h19887D;
+        fpu_lut_rom[ 56]=22'h190B7B; fpu_lut_rom[ 57]=22'h18907A; fpu_lut_rom[ 58]=22'h181679; fpu_lut_rom[ 59]=22'h179D77;
+        fpu_lut_rom[ 60]=22'h172676; fpu_lut_rom[ 61]=22'h16B075; fpu_lut_rom[ 62]=22'h163B73; fpu_lut_rom[ 63]=22'h15C873;
+        fpu_lut_rom[ 64]=22'h155571; fpu_lut_rom[ 65]=22'h14E470; fpu_lut_rom[ 66]=22'h14746F; fpu_lut_rom[ 67]=22'h14056D;
+        fpu_lut_rom[ 68]=22'h13986D; fpu_lut_rom[ 69]=22'h132B6C; fpu_lut_rom[ 70]=22'h12BF6A; fpu_lut_rom[ 71]=22'h125569;
+        fpu_lut_rom[ 72]=22'h11EC69; fpu_lut_rom[ 73]=22'h118367; fpu_lut_rom[ 74]=22'h111C66; fpu_lut_rom[ 75]=22'h10B666;
+        fpu_lut_rom[ 76]=22'h105064; fpu_lut_rom[ 77]=22'h0FEC63; fpu_lut_rom[ 78]=22'h0F8963; fpu_lut_rom[ 79]=22'h0F2661;
+        fpu_lut_rom[ 80]=22'h0EC561; fpu_lut_rom[ 81]=22'h0E645F; fpu_lut_rom[ 82]=22'h0E055F; fpu_lut_rom[ 83]=22'h0DA65E;
+        fpu_lut_rom[ 84]=22'h0D485C; fpu_lut_rom[ 85]=22'h0CEC5C; fpu_lut_rom[ 86]=22'h0C905C; fpu_lut_rom[ 87]=22'h0C345A;
+        fpu_lut_rom[ 88]=22'h0BDA59; fpu_lut_rom[ 89]=22'h0B8159; fpu_lut_rom[ 90]=22'h0B2858; fpu_lut_rom[ 91]=22'h0AD057;
+        fpu_lut_rom[ 92]=22'h0A7956; fpu_lut_rom[ 93]=22'h0A2356; fpu_lut_rom[ 94]=22'h09CD54; fpu_lut_rom[ 95]=22'h097954;
+        fpu_lut_rom[ 96]=22'h092554; fpu_lut_rom[ 97]=22'h08D152; fpu_lut_rom[ 98]=22'h087F52; fpu_lut_rom[ 99]=22'h082D51;
+        fpu_lut_rom[100]=22'h07DC50; fpu_lut_rom[101]=22'h078C50; fpu_lut_rom[102]=22'h073C4F; fpu_lut_rom[103]=22'h06ED4E;
+        fpu_lut_rom[104]=22'h069F4E; fpu_lut_rom[105]=22'h06514D; fpu_lut_rom[106]=22'h06044C; fpu_lut_rom[107]=22'h05B84C;
+        fpu_lut_rom[108]=22'h056C4B; fpu_lut_rom[109]=22'h05214A; fpu_lut_rom[110]=22'h04D74A; fpu_lut_rom[111]=22'h048D49;
+        fpu_lut_rom[112]=22'h044448; fpu_lut_rom[113]=22'h03FC48; fpu_lut_rom[114]=22'h03B447; fpu_lut_rom[115]=22'h036D47;
+        fpu_lut_rom[116]=22'h032646; fpu_lut_rom[117]=22'h02E046; fpu_lut_rom[118]=22'h029A45; fpu_lut_rom[119]=22'h025544;
+        fpu_lut_rom[120]=22'h021144; fpu_lut_rom[121]=22'h01CD44; fpu_lut_rom[122]=22'h018943; fpu_lut_rom[123]=22'h014642;
+        fpu_lut_rom[124]=22'h010442; fpu_lut_rom[125]=22'h00C241; fpu_lut_rom[126]=22'h008141; fpu_lut_rom[127]=22'h004040;
+        // 128..255: rsqrt_lut (128-entry 1/sqrt(x) 12-bit mantissa in bits [11:0])
+        fpu_lut_rom[128]=22'h000FE0; fpu_lut_rom[129]=22'h000FA2; fpu_lut_rom[130]=22'h000F65; fpu_lut_rom[131]=22'h000F29;
+        fpu_lut_rom[132]=22'h000EEF; fpu_lut_rom[133]=22'h000EB5; fpu_lut_rom[134]=22'h000E7D; fpu_lut_rom[135]=22'h000E46;
+        fpu_lut_rom[136]=22'h000E10; fpu_lut_rom[137]=22'h000DDB; fpu_lut_rom[138]=22'h000DA7; fpu_lut_rom[139]=22'h000D73;
+        fpu_lut_rom[140]=22'h000D41; fpu_lut_rom[141]=22'h000D0F; fpu_lut_rom[142]=22'h000CDF; fpu_lut_rom[143]=22'h000CAF;
+        fpu_lut_rom[144]=22'h000C80; fpu_lut_rom[145]=22'h000C51; fpu_lut_rom[146]=22'h000C24; fpu_lut_rom[147]=22'h000BF7;
+        fpu_lut_rom[148]=22'h000BCB; fpu_lut_rom[149]=22'h000B9F; fpu_lut_rom[150]=22'h000B75; fpu_lut_rom[151]=22'h000B4B;
+        fpu_lut_rom[152]=22'h000B21; fpu_lut_rom[153]=22'h000AF9; fpu_lut_rom[154]=22'h000AD1; fpu_lut_rom[155]=22'h000AA9;
+        fpu_lut_rom[156]=22'h000A83; fpu_lut_rom[157]=22'h000A5D; fpu_lut_rom[158]=22'h000A37; fpu_lut_rom[159]=22'h000A12;
+        fpu_lut_rom[160]=22'h0009EE; fpu_lut_rom[161]=22'h0009CA; fpu_lut_rom[162]=22'h0009A7; fpu_lut_rom[163]=22'h000985;
+        fpu_lut_rom[164]=22'h000963; fpu_lut_rom[165]=22'h000941; fpu_lut_rom[166]=22'h000920; fpu_lut_rom[167]=22'h0008FF;
+        fpu_lut_rom[168]=22'h0008DF; fpu_lut_rom[169]=22'h0008C0; fpu_lut_rom[170]=22'h0008A0; fpu_lut_rom[171]=22'h000882;
+        fpu_lut_rom[172]=22'h000863; fpu_lut_rom[173]=22'h000845; fpu_lut_rom[174]=22'h000828; fpu_lut_rom[175]=22'h00080B;
+        fpu_lut_rom[176]=22'h0007EE; fpu_lut_rom[177]=22'h0007D2; fpu_lut_rom[178]=22'h0007B6; fpu_lut_rom[179]=22'h00079B;
+        fpu_lut_rom[180]=22'h000780; fpu_lut_rom[181]=22'h000765; fpu_lut_rom[182]=22'h00074A; fpu_lut_rom[183]=22'h000730;
+        fpu_lut_rom[184]=22'h000716; fpu_lut_rom[185]=22'h0006FD; fpu_lut_rom[186]=22'h0006E4; fpu_lut_rom[187]=22'h0006CB;
+        fpu_lut_rom[188]=22'h0006B3; fpu_lut_rom[189]=22'h00069B; fpu_lut_rom[190]=22'h000683; fpu_lut_rom[191]=22'h00066B;
+        fpu_lut_rom[192]=22'h000654; fpu_lut_rom[193]=22'h000629; fpu_lut_rom[194]=22'h0005FE; fpu_lut_rom[195]=22'h0005D4;
+        fpu_lut_rom[196]=22'h0005AB; fpu_lut_rom[197]=22'h000582; fpu_lut_rom[198]=22'h00055B; fpu_lut_rom[199]=22'h000534;
+        fpu_lut_rom[200]=22'h00050E; fpu_lut_rom[201]=22'h0004E9; fpu_lut_rom[202]=22'h0004C4; fpu_lut_rom[203]=22'h0004A0;
+        fpu_lut_rom[204]=22'h00047D; fpu_lut_rom[205]=22'h00045A; fpu_lut_rom[206]=22'h000438; fpu_lut_rom[207]=22'h000416;
+        fpu_lut_rom[208]=22'h0003F5; fpu_lut_rom[209]=22'h0003D5; fpu_lut_rom[210]=22'h0003B5; fpu_lut_rom[211]=22'h000396;
+        fpu_lut_rom[212]=22'h000377; fpu_lut_rom[213]=22'h000359; fpu_lut_rom[214]=22'h00033B; fpu_lut_rom[215]=22'h00031E;
+        fpu_lut_rom[216]=22'h000301; fpu_lut_rom[217]=22'h0002E5; fpu_lut_rom[218]=22'h0002C9; fpu_lut_rom[219]=22'h0002AE;
+        fpu_lut_rom[220]=22'h000293; fpu_lut_rom[221]=22'h000278; fpu_lut_rom[222]=22'h00025E; fpu_lut_rom[223]=22'h000244;
+        fpu_lut_rom[224]=22'h00022B; fpu_lut_rom[225]=22'h000212; fpu_lut_rom[226]=22'h0001F9; fpu_lut_rom[227]=22'h0001E1;
+        fpu_lut_rom[228]=22'h0001C9; fpu_lut_rom[229]=22'h0001B2; fpu_lut_rom[230]=22'h00019A; fpu_lut_rom[231]=22'h000184;
+        fpu_lut_rom[232]=22'h00016D; fpu_lut_rom[233]=22'h000157; fpu_lut_rom[234]=22'h000141; fpu_lut_rom[235]=22'h00012C;
+        fpu_lut_rom[236]=22'h000117; fpu_lut_rom[237]=22'h000102; fpu_lut_rom[238]=22'h0000ED; fpu_lut_rom[239]=22'h0000D9;
+        fpu_lut_rom[240]=22'h0000C5; fpu_lut_rom[241]=22'h0000B1; fpu_lut_rom[242]=22'h00009E; fpu_lut_rom[243]=22'h00008B;
+        fpu_lut_rom[244]=22'h000078; fpu_lut_rom[245]=22'h000066; fpu_lut_rom[246]=22'h000053; fpu_lut_rom[247]=22'h000041;
+        fpu_lut_rom[248]=22'h000030; fpu_lut_rom[249]=22'h00001E; fpu_lut_rom[250]=22'h00000D; fpu_lut_rom[251]=22'h000000;
+        fpu_lut_rom[252]=22'h000000; fpu_lut_rom[253]=22'h000000; fpu_lut_rom[254]=22'h000000; fpu_lut_rom[255]=22'h000000;
+    end
 
     // -------------------------------------------------------------------------
     // Pipelined Unified IEEE-754 FP64/FP32/PS Execution FSM
@@ -311,10 +281,12 @@ module gekko_fpu_ps (
     typedef enum logic [4:0] {
         FS_IDLE,
         FS_DECODE_LANE,
+        FS_DECODE_LA1,
         FS_DECODE_EXEC,
         FS_MUL_P1,
         FS_MUL_P2,
-        FS_MUL_NORM,
+        FS_MUL_NORM1,
+        FS_MUL_NORM2,
         FS_ADD_PREP,
         FS_ADD_ALIGN,
         FS_ADD_SUM,
@@ -324,6 +296,7 @@ module gekko_fpu_ps (
         FS_DIV_NORM,
         FS_LANE_DONE,
         FS_CTIW,
+        FS_CTIW_SHIFT,
         FS_CTIW_WB,
         FS_LANE_WB,
         FS_FRSP,
@@ -343,38 +316,39 @@ module gekko_fpu_ps (
     logic        r_is_f32;
     logic        r_lane;       // 0 = ps0 / scalar, 1 = ps1
     logic [63:0] r_a0, r_b0, r_c0;
-    logic [31:0] r_a1, r_b1, r_c1;
+    logic [31:0] r_a1, r_b1;
 
     // Active scalar FP64 operands for current lane
     logic [63:0] op_a, op_b, op_c;
-    logic [63:0] op_a_v, op_b_v, op_c_v;
     logic [63:0] lane_res;
     logic [31:0] ps0_res_f32;
     logic        do_fma;       // After MUL, continue into ADD with op_b
     logic        sub_b;        // Flip sign of op_b in ADD
     logic        neg_final;    // Flip sign of final result (nmadd/nmsub)
 
-    // Pipelined 53x53 DSP48 Multiplier registers
+    // Sequential 1-DSP48E2 53x53 FP64 Multiplier registers (reset-free DSP PREG!)
     logic        m_sign;
     logic signed [12:0] m_exp;
     logic        m_special;
     logic [63:0] m_special_val;
-    (* use_dsp = "yes" *) logic [53:0] p_ll;
-    (* use_dsp = "yes" *) logic [52:0] p_lh;
-    (* use_dsp = "yes" *) logic [52:0] p_hl;
-    (* use_dsp = "yes" *) logic [51:0] p_hh;
+    logic [2:0]  m_step;
+    (* use_dsp = "yes" *) logic signed [44:0] fp64_mul_p; // 27s x 18s -> 1 DSP48E2!
     logic [105:0] prod106;
+    // FS_MUL_NORM1 -> FS_MUL_NORM2 pipeline registers (cuts -2.204 ns timing path!)
+    logic signed [12:0] m_norm_exp;
+    logic [51:0] m_norm_frac;
+    logic        m_norm_rbit, m_norm_sticky;
 
-    // Pipelined FP64 Adder registers
+    // Pipelined FP64 Adder registers (iterative 16/4/1 alignment & normalization -> -1.2K LUTs!)
     logic [63:0] add_x, add_y;
     logic        a_s_big, a_s_sml;
-    logic [10:0] a_e_big, a_e_sml;
+    logic [10:0] a_e_big;
+    logic signed [12:0] a_e_cur;
     logic [55:0] a_m_big, a_m_sml;
     logic [10:0] a_ediff;
     logic        a_special;
     logic [63:0] a_special_val;
     logic [56:0] a_sum;
-    logic [5:0]  a_lz;
     logic        a_is_zero;
 
     // Iterative 56-cycle FP64 Divider registers
@@ -386,24 +360,15 @@ module gekko_fpu_ps (
     logic [55:0] d_quot;
 
     // Scratch vars for combinational calc inside always_ff
-    logic [52:0] ma_t, mc_t;
-    logic [53:0] p_mid_t;
     logic [51:0] m_frac_t;
     logic        r_bit_t, sticky_t, r_inc_t;
     logic [53:0] m_rnd_t;
     logic signed [12:0] e_tmp;
     logic [56:0] d_sub;
-    logic [55:0] aligned_m;
-    logic        align_sticky;
-    logic [5:0]  lz_c;
-    logic        lz_found;
-    logic [55:0] norm_m;
     logic [63:0] res_fp64;
     logic [31:0] res_fp32;
     logic [10:0] rs_e;
-    logic        rs_odd;
-    logic [11:0] rs_m12;
-    integer      i, k;
+    integer      k;
 
     // Shared FPR read wires & shared FP conversion/compare units (reclaims ~15K LUTs)
     wire [63:0] ra_ps0_w     = fpr_ps0[req_fra];
@@ -417,7 +382,6 @@ module gekko_fpu_ps (
     wire [31:0] rc_ps1_w     = fpr_ps1[req_frc];
 
     wire [31:0] wr_f32_in  = (fpr_wr_mode == 2'd0) ? fpr_wr_data[31:0] : fpr_wr_data[63:32];
-    wire [63:0] wr_f64_w   = fp32_to_fp64(wr_f32_in);
     wire [31:0] wr_lfd_f32 = fp64_to_fp32(fpr_wr_data);
 
     // 1 shared fp64_to_fp32 unit for FSM (LANE_DONE, FRSP)
@@ -425,20 +389,27 @@ module gekko_fpu_ps (
     wire [31:0] f64_to_f32_w    = fp64_to_fp32(f64_to_f32_in);
     wire [63:0] f64_to_f32_d64  = fp32_norm_to_fp64(f64_to_f32_w); // 1-LUT normal-only expand, breaks 11.958 ns chain!
 
-    // 3 shared fp32_to_fp64 units (A, B, C) — completely decoupled from f64_to_f32_w!
-    wire [31:0] f32_a_in = (fst == FS_IDLE)        ? ra_ps1_w :
-                           (fst == FS_LANE_DONE)   ? ps0_res_f32 : r_a1;
-    wire [31:0] f32_b_in = (fst == FS_IDLE) ? rb_ps1_w : r_b1;
-    wire [31:0] f32_c_in = r_c1;
-    wire [63:0] f32_a_w  = fp32_to_fp64(f32_a_in);
-    wire [63:0] f32_b_w  = fp32_to_fp64(f32_b_in);
-    wire [63:0] f32_c_w  = fp32_to_fp64(f32_c_in);
+    // GK-5: 1 SINGLE shared fp32_to_fp64 converter (collapses 5 instances -> 1!)
+    // Mutual exclusion: fpr_wr_en never fires while fst != FS_IDLE (CPU stalls in MM_FPU_WAIT),
+    // and FS_IDLE request acceptance is already gated by !fpr_wr_en.
+    wire [31:0] f32_conv_in = fpr_wr_en             ? wr_f32_in :
+                              (fst == FS_IDLE)      ? ra_ps1_w  :
+                              (fst == FS_DECODE_LA1)? r_a1      : r_b1;
+    wire [63:0] f32_to_f64_w = fp32_to_fp64(f32_conv_in);
 
-    // 1 shared fp64_cmp unit for fcmpu/fcmpo/ps_cmpu0/ps_cmpo0/ps_cmpu1/ps_cmpo1 (registered inputs in FS_CMP!)
+    // Shared fres / rsqrt RAMB18E2 ROM synchronous read during FS_DECODE_LANE
+    wire [63:0] lut_op_b  = (r_is_ps && r_lane) ? f32_to_f64_w : r_b0;
+    wire [7:0]  lut_raddr = (r_xo[4:0] == 5'd26) ? {1'b1, ~lut_op_b[52], lut_op_b[51:46]}
+                                                 : {1'b0,  lut_op_b[51:45]};
+    logic [21:0] lut_rdata;
+    always_ff @(posedge clk) begin
+        if (fst == FS_DECODE_LANE)
+            lut_rdata <= fpu_lut_rom[lut_raddr];
+    end
+
+    // Shared compare unit: direct fp32_cmp for PS1 (no fp32_to_fp64 needed!) and fp64_cmp for PS0/FP64
     wire        cmp_use_ps1 = (r_opcd == 6'd4) && (r_xo == 10'd64 || r_xo == 10'd96);
-    wire [63:0] cmp_a_in    = cmp_use_ps1 ? f32_a_w : r_a0;
-    wire [63:0] cmp_b_in    = cmp_use_ps1 ? f32_b_w : r_b0;
-    wire [3:0]  cmp_res_w   = fp64_cmp(cmp_a_in, cmp_b_in);
+    wire [3:0]  cmp_res_w   = cmp_use_ps1 ? fp32_cmp(r_a1, r_b1) : fp64_cmp(r_a0, r_b0);
 
     // =========================================================================
     // WAVE 2 (W2-3a): Dual-Lane Pipelined FP32 / Paired-Single FMA Engine
@@ -716,7 +687,8 @@ module gekko_fpu_ps (
 
             always_ff @(posedge clk) begin
                 if (!pipe_stall) begin
-                    logic [50:0] sml51, sh_m, st_mask;
+                    logic [50:0] sml51, sh0, sh1, sh2, sh3, sh4, sh5;
+                    logic        st0, st1, st2, st3, st4, st5;
                     s3_special     <= s2_special;
                     s3_special_val <= s2_special_val;
                     s3_neg_fin     <= s2_neg_fin;
@@ -731,14 +703,25 @@ module gekko_fpu_ps (
                     end else if (s2_ediff >= 6'd51) begin
                         s3_sml <= 51'd1;
                     end else begin
-                        sh_m    = sml51 >> s2_ediff;
-                        st_mask = (51'd1 << s2_ediff) - 51'd1;
-                        s3_sml <= {sh_m[50:1], sh_m[0] | (|(sml51 & st_mask))};
+                        // Logarithmic shift-with-sticky (deletes 51-bit sticky mask barrel shifter + subtractor!)
+                        sh0 = s2_ediff[5] ? {32'd0, sml51[50:32]} : sml51;
+                        st0 = s2_ediff[5] & (|sml51[31:0]);
+                        sh1 = s2_ediff[4] ? {16'd0, sh0[50:16]}   : sh0;
+                        st1 = st0 | (s2_ediff[4] & (|sh0[15:0]));
+                        sh2 = s2_ediff[3] ? {8'd0,  sh1[50:8]}    : sh1;
+                        st2 = st1 | (s2_ediff[3] & (|sh1[7:0]));
+                        sh3 = s2_ediff[2] ? {4'd0,  sh2[50:4]}    : sh2;
+                        st3 = st2 | (s2_ediff[2] & (|sh2[3:0]));
+                        sh4 = s2_ediff[1] ? {2'd0,  sh3[50:2]}    : sh3;
+                        st4 = st3 | (s2_ediff[1] & (|sh3[1:0]));
+                        sh5 = s2_ediff[0] ? {1'd0,  sh4[50:1]}    : sh4;
+                        st5 = st4 | (s2_ediff[0] & sh4[0]);
+                        s3_sml <= {sh5[50:1], sh5[0] | st5};
                     end
                 end
             end
 
-            // --- Stage 4: 51-bit Add/Sub + Leading-Zero Count ---
+            // --- Stage 4: 51-bit Add/Sub + Flat 6-Level Binary-Tree Leading-Zero Count ---
             logic        s4_special, s4_neg_fin, s4_sign, s4_is_zero;
             logic [31:0] s4_special_val;
             logic signed [10:0] s4_exp;
@@ -748,19 +731,27 @@ module gekko_fpu_ps (
             always_ff @(posedge clk) begin
                 if (!pipe_stall) begin
                     logic [51:0] sum_c;
+                    logic [63:0] z64;
+                    logic [31:0] z32;
+                    logic [15:0] z16;
+                    logic [7:0]  z8;
+                    logic [3:0]  z4;
+                    logic [1:0]  z2;
                     logic [5:0]  lzc;
-                    logic        lzf;
-                    integer      bi;
                     sum_c = s3_eff_sub ? ({1'b0, s3_big} - {1'b0, s3_sml})
                                        : ({1'b0, s3_big} + {1'b0, s3_sml});
-                    lzc = 6'd0;
-                    lzf = 1'b0;
-                    for (bi = 50; bi >= 0; bi = bi - 1) begin
-                        if (!lzf) begin
-                            if (sum_c[bi]) lzf = 1'b1;
-                            else           lzc = lzc + 6'd1;
-                        end
-                    end
+                    z64    = {sum_c[50:0], 13'd0};
+                    lzc[5] = ~(|z64[63:32]);
+                    z32    = lzc[5] ? z64[31:0] : z64[63:32];
+                    lzc[4] = ~(|z32[31:16]);
+                    z16    = lzc[4] ? z32[15:0] : z32[31:16];
+                    lzc[3] = ~(|z16[15:8]);
+                    z8     = lzc[3] ? z16[7:0]  : z16[15:8];
+                    lzc[2] = ~(|z8[7:4]);
+                    z4     = lzc[2] ? z8[3:0]   : z8[7:4];
+                    lzc[1] = ~(|z4[3:2]);
+                    z2     = lzc[1] ? z4[1:0]   : z4[3:2];
+                    lzc[0] = ~z2[1];
                     s4_special     <= s3_special;
                     s4_special_val <= s3_special_val;
                     s4_neg_fin     <= s3_neg_fin;
@@ -768,7 +759,7 @@ module gekko_fpu_ps (
                     s4_exp         <= s3_exp;
                     s4_sum         <= sum_c;
                     s4_is_zero     <= (sum_c == 52'd0);
-                    s4_lz          <= lzc;
+                    s4_lz          <= (sum_c[50:0] == 51'd0) ? 6'd51 : lzc;
                 end
             end
 
@@ -842,7 +833,7 @@ module gekko_fpu_ps (
         if (fpr_wr_en) begin
             ps0_we        = 1'b1;
             ps0_widx      = fpr_wr_idx;
-            ps0_wdata     = (fpr_wr_mode == 2'd1) ? fpr_wr_data : wr_f64_w;
+            ps0_wdata     = (fpr_wr_mode == 2'd1) ? fpr_wr_data : f32_to_f64_w;
             ps0_f32_wdata = (fpr_wr_mode == 2'd1) ? wr_lfd_f32  : wr_f32_in;
             if (fpr_wr_mode != 2'd1) begin
                 ps1_we    = 1'b1;
@@ -902,11 +893,11 @@ module gekko_fpu_ps (
                             ps0_f32_wdata = ra_ps0_f32_w;
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps1_w;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd592) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = f32_a_w;
+                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = f32_to_f64_w;
                             ps0_f32_wdata = ra_ps1_w;
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps0_f32_w;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd624) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = f32_a_w;
+                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = f32_to_f64_w;
                             ps0_f32_wdata = ra_ps1_w;
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps1_w;
                         end
@@ -945,20 +936,55 @@ module gekko_fpu_ps (
         if (ps1_we) fpr_ps1[ps1_widx] <= ps1_wdata;
     end
 
-    // Reset-free DSP48E2 multiplier output registers (allows Vivado DSP48E2 PREG absorption!)
-    wire [52:0] fpu_ma_w   = {1'b1, op_a[51:0]};
-    wire [52:0] fpu_mc_w   = {1'b1, op_c[51:0]};
-    wire [53:0] fpu_pmid_w = {1'b0, p_lh} + {1'b0, p_hl};
+    // GK-5: Reset-free 1x DSP48E2 Sequential 53x53 FP64 Multiplier (clears DPIR-2, saves 9 DSPs!)
+    // Exact decomposition: A = 2^52 + a_hi*2^26 + a_lo, C = 2^52 + c51*2^51 + c2*2^34 + c1*2^17 + c0
+    // 6 unsigned 26x17 steps (27s x 18s = 1 DSP48E2 with PREG absorbed!) + initial top-bit sum.
+    logic [25:0] fp64_mul_a;
+    logic [16:0] fp64_mul_c;
+    logic [105:0] prod_addend;
+    always_comb begin
+        fp64_mul_a = (m_step >= 3'd3) ? op_a[51:26] : op_a[25:0];
+        case (m_step)
+            3'd0, 3'd3: fp64_mul_c = op_c[16:0];
+            3'd1, 3'd4: fp64_mul_c = op_c[33:17];
+            default:    fp64_mul_c = op_c[50:34];
+        endcase
+        case (m_step)
+            3'd1:    prod_addend = {63'd0, fp64_mul_p[42:0]};
+            3'd2:    prod_addend = {46'd0, fp64_mul_p[42:0], 17'd0};
+            3'd3:    prod_addend = {29'd0, fp64_mul_p[42:0], 34'd0};
+            3'd4:    prod_addend = {37'd0, fp64_mul_p[42:0], 26'd0};
+            3'd5:    prod_addend = {20'd0, fp64_mul_p[42:0], 43'd0};
+            default: prod_addend = {3'd0,  fp64_mul_p[42:0], 60'd0};
+        endcase
+    end
 
+    // Reset-free datapath registers feeding DSP48E2 / RAMB18E2 (0 reset fanout on wide datapath!)
     always_ff @(posedge clk) begin
-        if (fst == FS_MUL_P1) begin
-            p_ll <= fpu_ma_w[26:0]  * fpu_mc_w[26:0];
-            p_lh <= fpu_ma_w[26:0]  * fpu_mc_w[52:27];
-            p_hl <= fpu_ma_w[52:27] * fpu_mc_w[26:0];
-            p_hh <= fpu_ma_w[52:27] * fpu_mc_w[52:27];
-        end
-        if (fst == FS_MUL_P2) begin
-            prod106 <= {p_hh, p_ll} + {25'd0, fpu_pmid_w, 27'd0};
+        fp64_mul_p <= $signed({1'b0, fp64_mul_a}) * $signed({1'b0, fp64_mul_c});
+
+        if (fst == FS_IDLE && req_valid && !req_is_pipe_op && !pipe_any_v && !fpr_wr_en) begin
+            r_a0 <= ra_ps0_w;
+            r_b0 <= rb_ps0_w;
+            r_c0 <= rc_ps0_w;
+            r_a1 <= ra_ps1_w;
+            r_b1 <= rb_ps1_w;
+        end else if (fst == FS_DECODE_LANE) begin
+            if (r_is_ps && r_lane) begin
+                op_b <= f32_to_f64_w;
+            end else begin
+                op_a <= r_a0;
+                op_b <= r_b0;
+                op_c <= r_c0;
+            end
+        end else if (fst == FS_DECODE_LA1) begin
+            op_a <= f32_to_f64_w;
+        end else if (fst == FS_MUL_P1) begin
+            prod106 <= {1'b0, 1'b1, op_c[51:0], 52'd0} +
+                       {2'b00, op_a[51:0], 52'd0} +
+                       (op_c[51] ? {3'b000, op_a[51:0], 51'd0} : 106'd0);
+        end else if (fst == FS_MUL_P2) begin
+            prod106 <= prod106 + prod_addend;
         end
     end
 
@@ -972,17 +998,16 @@ module gekko_fpu_ps (
             resp_cr_val   <= 4'd0;
             r_opcd <= 0; r_xo <= 0; r_frd <= 0; r_fm <= 0; r_imm <= 0; r_rc <= 0;
             r_is_ps <= 0; r_is_f32 <= 0; r_lane <= 0;
-            r_a0 <= 0; r_b0 <= 0; r_c0 <= 0;
-            r_a1 <= 0; r_b1 <= 0; r_c1 <= 0;
-            op_a <= 0; op_b <= 0; op_c <= 0;
             lane_res <= 0; ps0_res_f32 <= 0;
             do_fma <= 0; sub_b <= 0; neg_final <= 0;
-            m_sign <= 0; m_exp <= 0; m_special <= 0; m_special_val <= 0;
+            m_sign <= 0; m_exp <= 0; m_special <= 0; m_special_val <= 0; m_step <= 0;
+            m_norm_exp <= 0; m_norm_frac <= 0; m_norm_rbit <= 0; m_norm_sticky <= 0;
             add_x <= 0; add_y <= 0;
-            a_s_big <= 0; a_s_sml <= 0; a_e_big <= 0; a_e_sml <= 0;
+            a_s_big <= 0; a_s_sml <= 0; a_e_big <= 0; a_e_cur <= 0;
             a_m_big <= 0; a_m_sml <= 0; a_ediff <= 0;
-            a_special <= 0; a_special_val <= 0; a_sum <= 0; a_lz <= 0; a_is_zero <= 0;
+            a_special <= 0; a_special_val <= 0; a_sum <= 0; a_is_zero <= 0;
             d_sign <= 0; d_exp <= 0; d_cnt <= 0; d_rem <= 0; d_den <= 0; d_quot <= 0;
+            ctiw_res <= 0; wb_ps0 <= 0; wb_ps0_f32 <= 0; wb_ps1 <= 0; wb_ps1_we <= 0;
         end else begin
             resp_valid <= 1'b0;
             resp_cr_we <= 1'b0;
@@ -1012,12 +1037,6 @@ module gekko_fpu_ps (
                         r_is_ps  <= (req_opcd == 6'd4);
                         r_is_f32 <= (req_opcd == 6'd59) || (req_opcd == 6'd4);
                         r_lane   <= 1'b0;
-                        r_a0     <= ra_ps0_w;
-                        r_b0     <= rb_ps0_w;
-                        r_c0     <= rc_ps0_w;
-                        r_a1     <= ra_ps1_w;
-                        r_b1     <= rb_ps1_w;
-                        r_c1     <= rc_ps1_w;
 
                         // Fast 1-cycle operations (cmp, moves, converts, FPSCR, merges)
                         if (req_opcd == 6'd63 && (req_xo == 10'd0 || req_xo == 10'd32)) begin
@@ -1025,14 +1044,9 @@ module gekko_fpu_ps (
                             fst           <= FS_CMP;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd12) begin
                             // frsp: pipeline 1 cycle after FPR mux for >108 MHz timing closure
-                            r_frd <= req_frd;
-                            r_b0  <= rb_ps0_w;
                             fst   <= FS_FRSP;
                         end else if (req_opcd == 6'd63 && (req_xo == 10'd14 || req_xo == 10'd15)) begin
-                            // fctiw (14) / fctiwz (15): pipeline 1 cycle after FPR mux for >108 MHz closure
-                            r_frd <= req_frd;
-                            r_xo  <= req_xo;
-                            r_b0  <= rb_ps0_w;
+                            // fctiw (14) / fctiwz (15): iterative shift in FS_CTIW / FS_CTIW_SHIFT
                             fst   <= FS_CTIW;
                         end else if (req_opcd == 6'd63 && req_xo == 10'd40) begin // fneg
                             if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
@@ -1124,210 +1138,204 @@ module gekko_fpu_ps (
                 end
 
                 // -------------------------------------------------------------
-                // DECODE LANE: Select lane 0 or lane 1 operands and route to MUL/ADD/DIV/SEL/RSQRTE
+                // DECODE LANE: Load operands (reset-free block above) & read fres/rsqrt BRAM ROM
+                // Only op 63 (FP64), op 59 (fdivs/fres), and op 4 (ps_div/ps_res/ps_rsqrte) reach here!
                 // -------------------------------------------------------------
                 FS_DECODE_LANE: begin
                     do_fma    <= 1'b0;
                     sub_b     <= 1'b0;
                     neg_final <= 1'b0;
+                    if (r_is_ps && r_lane && (r_xo[4:0] == 5'd18))
+                        fst <= FS_DECODE_LA1; // Convert r_a1 via shared fp32_to_fp64 for ps_div lane 1
+                    else
+                        fst <= FS_DECODE_EXEC;
+                end
 
-                    // Select lane operands as FP64
-                    if (r_is_ps) begin
-                        if (r_lane == 1'b0) begin
-                            op_a_v = r_a0;
-                            op_b_v = (r_xo[4:0] == 5'd10) ? f32_b_w : r_b0;
-                            op_c_v = (r_xo[4:0] == 5'd13 || r_xo[4:0] == 5'd15) ? f32_c_w : r_c0;
-                        end else begin
-                            op_a_v = (r_xo[4:0] == 5'd11) ? r_a0 : f32_a_w;
-                            op_b_v = f32_b_w;
-                            op_c_v = (r_xo[4:0] == 5'd12 || r_xo[4:0] == 5'd14) ? r_c0 : f32_c_w;
-                        end
-                    end else begin
-                        op_a_v = r_a0;
-                        op_b_v = r_b0;
-                        op_c_v = r_c0;
-                    end
-                    op_a <= op_a_v;
-                    op_b <= op_b_v;
-                    op_c <= op_c_v;
+                FS_DECODE_LA1: begin
                     fst <= FS_DECODE_EXEC;
                 end
 
                 FS_DECODE_EXEC: begin
-
-                    // Special pass-through lanes for ps_sum0 (lane1=c1) & ps_sum1 (lane0=c0)
-                    if (r_is_ps && r_xo[4:0] == 5'd10 && r_lane == 1'b1) begin
-                        lane_res <= fp32_to_fp64(r_c1);
-                        fst      <= FS_LANE_DONE;
-                    end else if (r_is_ps && r_xo[4:0] == 5'd11 && r_lane == 1'b0) begin
-                        lane_res <= r_c0;
-                        fst      <= FS_LANE_DONE;
-                    end else begin
-                        case (r_xo[4:0])
-                            5'd10, 5'd11, 5'd21: begin // ps_sum0/1, fadd/fadds/ps_add
-                                add_x <= op_a;
-                                add_y <= op_b;
-                                fst   <= FS_ADD_PREP;
-                            end
-                            5'd20: begin // fsub/fsubs/ps_sub
-                                add_x <= op_a;
-                                add_y <= {~op_b[63], op_b[62:0]};
-                                fst   <= FS_ADD_PREP;
-                            end
-                            5'd23: begin // fsel / ps_sel: (a >= 0.0) ? c : b (NaN -> b)
-                                if ((op_a[62:52] == 11'h7FF && op_a[51:0] != 0) || (op_a[63] && op_a[62:0] != 0))
-                                    lane_res <= op_b;
-                                else
-                                    lane_res <= op_c;
-                                fst <= FS_LANE_DONE;
-                            end
-                            5'd12, 5'd13, 5'd25: begin // fmul/fmuls/ps_mul/ps_muls0/1
-                                fst <= FS_MUL_P1;
-                            end
-                            5'd14, 5'd15, 5'd29: begin // fmadd/fmadds/ps_madd/ps_madds0/1
-                                do_fma <= 1'b1;
-                                fst    <= FS_MUL_P1;
-                            end
-                            5'd28: begin // fmsub/fmsubs/ps_msub
-                                do_fma <= 1'b1;
-                                sub_b  <= 1'b1;
-                                fst    <= FS_MUL_P1;
-                            end
-                            5'd30: begin // fnmsub/fnmsubs/ps_nmsub
-                                do_fma    <= 1'b1;
-                                sub_b     <= 1'b1;
-                                neg_final <= 1'b1;
-                                fst       <= FS_MUL_P1;
-                            end
-                            5'd31: begin // fnmadd/fnmadds/ps_nmadd
-                                do_fma    <= 1'b1;
-                                neg_final <= 1'b1;
-                                fst       <= FS_MUL_P1;
-                            end
-                            5'd18: begin // fdiv / fdivs / ps_div (27-cycle FP32 fast path vs 56-cycle FP64!)
-                                d_sign <= op_a[63] ^ op_b[63];
-                                if ((op_a[62:52] == 11'h7FF && op_a[51:0] != 0) ||
-                                    (op_b[62:52] == 11'h7FF && op_b[51:0] != 0) ||
-                                    (op_a[62:0] == 0 && op_b[62:0] == 0) ||
-                                    (op_a[62:52] == 11'h7FF && op_b[62:52] == 11'h7FF)) begin
-                                    lane_res <= 64'h7FF8_0000_0000_0000; // qNaN
-                                    fst      <= FS_LANE_DONE;
-                                end else if (op_b[62:0] == 0 || op_a[62:52] == 11'h7FF) begin
-                                    lane_res <= {op_a[63] ^ op_b[63], 11'h7FF, 52'd0}; // Inf
-                                    fst      <= FS_LANE_DONE;
-                                end else if (op_a[62:0] == 0 || op_b[62:52] == 11'h7FF) begin
-                                    lane_res <= {op_a[63] ^ op_b[63], 63'd0}; // 0
-                                    fst      <= FS_LANE_DONE;
-                                end else begin
-                                    d_exp  <= $signed({2'b0, op_a[62:52]}) - $signed({2'b0, op_b[62:52]}) + 13'sd1023;
-                                    d_rem  <= {3'b001, op_a[51:0], 1'b0};
-                                    d_den  <= {3'b001, op_b[51:0], 1'b0};
-                                    d_quot <= 56'd0;
-                                    d_cnt  <= r_is_f32 ? 6'd27 : 6'd56;
-                                    fst    <= FS_DIV_LOOP;
-                                end
-                            end
-                            5'd24: begin // fres / ps_res: 1-cycle 128-entry PWL reciprocal LUT (<1/8000 err, ~6/8 cyc!)
-                                if (op_b[62:52] == 11'h7FF && op_b[51:0] != 52'd0) begin
-                                    lane_res <= 64'h7FF8_0000_0000_0000; // qNaN
-                                end else if (op_b[62:0] == 63'd0) begin
-                                    lane_res <= {op_b[63], 11'h7FF, 52'd0}; // +/-Inf
-                                end else if (op_b[62:52] == 11'h7FF) begin
-                                    lane_res <= {op_b[63], 63'd0}; // +/-0.0
-                                end else if (op_b[51:0] == 52'd0) begin
-                                    logic signed [12:0] re_p2;
-                                    re_p2 = 13'sd2046 - $signed({2'b00, op_b[62:52]});
-                                    if (re_p2 <= 13'sd0)        lane_res <= {op_b[63], 63'd0};
-                                    else if (re_p2 >= 13'sd2047) lane_res <= {op_b[63], 11'h7FF, 52'd0};
-                                    else                         lane_res <= {op_b[63], re_p2[10:0], 52'd0};
-                                end else begin
-                                    logic signed [12:0] re_n;
-                                    logic [21:0] fl_v;
-                                    logic [14:0] fl_df;
-                                    logic [13:0] fl_m14;
-                                    re_n   = 13'sd2045 - $signed({2'b00, op_b[62:52]});
-                                    fl_v   = fres_lut(op_b[51:45]);
-                                    fl_df  = {7'd0, fl_v[7:0]} * {8'd0, op_b[44:38]};
-                                    fl_m14 = (fl_v[21:8] > {6'd0, fl_df[14:7]}) ? (fl_v[21:8] - {6'd0, fl_df[14:7]}) : 14'd0;
-                                    if (re_n <= 13'sd0)         lane_res <= {op_b[63], 63'd0};
-                                    else if (re_n >= 13'sd2047) lane_res <= {op_b[63], 11'h7FF, 52'd0};
-                                    else                        lane_res <= {op_b[63], re_n[10:0], fl_m14, 38'd0};
-                                end
-                                fst <= FS_LANE_DONE;
-                            end
-                            5'd26: begin // frsqrte / ps_rsqrte: 1 / sqrt(op_b)
-                                if (op_b[62:0] == 0) begin
-                                    lane_res <= {op_b[63], 11'h7FF, 52'd0};
-                                end else if (op_b[63] || (op_b[62:52] == 11'h7FF && op_b[51:0] != 0)) begin
-                                    lane_res <= 64'h7FF8_0000_0000_0000;
-                                end else if (op_b[62:52] == 11'h7FF) begin
-                                    lane_res <= 64'd0;
-                                end else begin
-                                    // e_unb = op_b[62:52] - 1023; res_exp = 1022 - floor(e_unb / 2) = 1534 - ((op_b[62:52] + 1) >> 1)
-                                    rs_odd   = ~op_b[52]; // op_b[62:52] even => e_unb odd!
-                                    rs_e     = 11'd1534 - {1'b0, op_b[62:53]} - {10'd0, op_b[52]};
-                                    rs_m12   = rsqrt_lut({rs_odd, op_b[51:46]});
-                                    lane_res <= {1'b0, rs_e, rs_m12, 40'd0};
-                                end
-                                fst <= FS_LANE_DONE;
-                            end
-                            default: begin
-                                lane_res <= 64'd0;
+                    case (r_xo[4:0])
+                        5'd21: begin // fadd (FP64)
+                            add_x <= op_a;
+                            add_y <= op_b;
+                            fst   <= FS_ADD_PREP;
+                        end
+                        5'd20: begin // fsub (FP64)
+                            add_x <= op_a;
+                            add_y <= {~op_b[63], op_b[62:0]};
+                            fst   <= FS_ADD_PREP;
+                        end
+                        5'd23: begin // fsel (FP64): (a >= 0.0) ? c : b (NaN -> b)
+                            if ((op_a[62:52] == 11'h7FF && op_a[51:0] != 0) || (op_a[63] && op_a[62:0] != 0))
+                                lane_res <= op_b;
+                            else
+                                lane_res <= op_c;
+                            fst <= FS_LANE_DONE;
+                        end
+                        5'd25: begin // fmul (FP64)
+                            m_step <= 3'd0;
+                            fst    <= FS_MUL_P1;
+                        end
+                        5'd29: begin // fmadd (FP64)
+                            do_fma <= 1'b1;
+                            m_step <= 3'd0;
+                            fst    <= FS_MUL_P1;
+                        end
+                        5'd28: begin // fmsub (FP64)
+                            do_fma <= 1'b1;
+                            sub_b  <= 1'b1;
+                            m_step <= 3'd0;
+                            fst    <= FS_MUL_P1;
+                        end
+                        5'd30: begin // fnmsub (FP64)
+                            do_fma    <= 1'b1;
+                            sub_b     <= 1'b1;
+                            neg_final <= 1'b1;
+                            m_step    <= 3'd0;
+                            fst       <= FS_MUL_P1;
+                        end
+                        5'd31: begin // fnmadd (FP64)
+                            do_fma    <= 1'b1;
+                            neg_final <= 1'b1;
+                            m_step    <= 3'd0;
+                            fst       <= FS_MUL_P1;
+                        end
+                        5'd18: begin // fdiv / fdivs / ps_div (27-cycle FP32 fast path vs 56-cycle FP64!)
+                            d_sign <= op_a[63] ^ op_b[63];
+                            if ((op_a[62:52] == 11'h7FF && op_a[51:0] != 0) ||
+                                (op_b[62:52] == 11'h7FF && op_b[51:0] != 0) ||
+                                (op_a[62:0] == 0 && op_b[62:0] == 0) ||
+                                (op_a[62:52] == 11'h7FF && op_b[62:52] == 11'h7FF)) begin
+                                lane_res <= 64'h7FF8_0000_0000_0000; // qNaN
                                 fst      <= FS_LANE_DONE;
+                            end else if (op_b[62:0] == 0 || op_a[62:52] == 11'h7FF) begin
+                                lane_res <= {op_a[63] ^ op_b[63], 11'h7FF, 52'd0}; // Inf
+                                fst      <= FS_LANE_DONE;
+                            end else if (op_a[62:0] == 0 || op_b[62:52] == 11'h7FF) begin
+                                lane_res <= {op_a[63] ^ op_b[63], 63'd0}; // 0
+                                fst      <= FS_LANE_DONE;
+                            end else begin
+                                d_exp  <= $signed({2'b0, op_a[62:52]}) - $signed({2'b0, op_b[62:52]}) + 13'sd1023;
+                                d_rem  <= {3'b001, op_a[51:0], 1'b0};
+                                d_den  <= {3'b001, op_b[51:0], 1'b0};
+                                d_quot <= 56'd0;
+                                d_cnt  <= r_is_f32 ? 6'd27 : 6'd56;
+                                fst    <= FS_DIV_LOOP;
                             end
-                        endcase
-                    end
+                        end
+                        5'd24: begin // fres / ps_res: 1-cycle PWL reciprocal from shared RAMB18E2 ROM!
+                            if (op_b[62:52] == 11'h7FF && op_b[51:0] != 52'd0) begin
+                                lane_res <= 64'h7FF8_0000_0000_0000; // qNaN
+                            end else if (op_b[62:0] == 63'd0) begin
+                                lane_res <= {op_b[63], 11'h7FF, 52'd0}; // +/-Inf
+                            end else if (op_b[62:52] == 11'h7FF) begin
+                                lane_res <= {op_b[63], 63'd0}; // +/-0.0
+                            end else if (op_b[51:0] == 52'd0) begin
+                                logic signed [12:0] re_p2;
+                                re_p2 = 13'sd2046 - $signed({2'b00, op_b[62:52]});
+                                if (re_p2 <= 13'sd0)        lane_res <= {op_b[63], 63'd0};
+                                else if (re_p2 >= 13'sd2047) lane_res <= {op_b[63], 11'h7FF, 52'd0};
+                                else                         lane_res <= {op_b[63], re_p2[10:0], 52'd0};
+                            end else begin
+                                logic signed [12:0] re_n;
+                                logic [21:0] fl_v;
+                                logic [14:0] fl_df;
+                                logic [13:0] fl_m14;
+                                re_n   = 13'sd2045 - $signed({2'b00, op_b[62:52]});
+                                fl_v   = lut_rdata;
+                                fl_df  = {7'd0, fl_v[7:0]} * {8'd0, op_b[44:38]};
+                                fl_m14 = (fl_v[21:8] > {6'd0, fl_df[14:7]}) ? (fl_v[21:8] - {6'd0, fl_df[14:7]}) : 14'd0;
+                                if (re_n <= 13'sd0)         lane_res <= {op_b[63], 63'd0};
+                                else if (re_n >= 13'sd2047) lane_res <= {op_b[63], 11'h7FF, 52'd0};
+                                else                        lane_res <= {op_b[63], re_n[10:0], fl_m14, 38'd0};
+                            end
+                            fst <= FS_LANE_DONE;
+                        end
+                        5'd26: begin // frsqrte / ps_rsqrte: 1/sqrt(op_b) from shared RAMB18E2 ROM!
+                            if (op_b[62:0] == 0) begin
+                                lane_res <= {op_b[63], 11'h7FF, 52'd0};
+                            end else if (op_b[63] || (op_b[62:52] == 11'h7FF && op_b[51:0] != 0)) begin
+                                lane_res <= 64'h7FF8_0000_0000_0000;
+                            end else if (op_b[62:52] == 11'h7FF) begin
+                                lane_res <= 64'd0;
+                            end else begin
+                                rs_e     = 11'd1534 - {1'b0, op_b[62:53]} - {10'd0, op_b[52]};
+                                lane_res <= {1'b0, rs_e, lut_rdata[11:0], 40'd0};
+                            end
+                            fst <= FS_LANE_DONE;
+                        end
+                        default: begin
+                            lane_res <= 64'd0;
+                            fst      <= FS_LANE_DONE;
+                        end
+                    endcase
                 end
 
                 // -------------------------------------------------------------
-                // PIPELINED 53x53 FP64 MULTIPLIER (3 short stages -> <5 ns!)
+                // SEQUENTIAL 1-DSP48E2 53x53 FP64 MULTIPLIER + 2-STAGE NORMALIZE
                 // -------------------------------------------------------------
                 FS_MUL_P1: begin
                     m_sign    <= op_a[63] ^ op_c[63];
                     m_special <= 1'b0;
+                    m_step    <= 3'd1;
                     if ((op_a[62:52] == 11'h7FF && op_a[51:0] != 0) ||
                         (op_c[62:52] == 11'h7FF && op_c[51:0] != 0) ||
                         (op_a[62:52] == 11'h7FF && op_c[62:0] == 0) ||
                         (op_c[62:52] == 11'h7FF && op_a[62:0] == 0)) begin
                         m_special     <= 1'b1;
                         m_special_val <= 64'h7FF8_0000_0000_0000;
+                        fst           <= FS_MUL_NORM2;
                     end else if (op_a[62:52] == 11'h7FF || op_c[62:52] == 11'h7FF) begin
                         m_special     <= 1'b1;
                         m_special_val <= {op_a[63] ^ op_c[63], 11'h7FF, 52'd0};
+                        fst           <= FS_MUL_NORM2;
                     end else if (op_a[62:52] == 11'd0 || op_c[62:52] == 11'd0) begin
                         m_special     <= 1'b1;
                         m_special_val <= {op_a[63] ^ op_c[63], 63'd0};
+                        fst           <= FS_MUL_NORM2;
                     end else begin
                         m_exp <= $signed({2'b0, op_a[62:52]}) + $signed({2'b0, op_c[62:52]}) - 13'sd1023;
+                        fst   <= FS_MUL_P2;
                     end
-                    fst <= FS_MUL_P2;
                 end
 
                 FS_MUL_P2: begin
-                    fst <= FS_MUL_NORM;
+                    if (m_step == 3'd6) begin
+                        fst <= FS_MUL_NORM1;
+                    end else begin
+                        m_step <= m_step + 3'd1;
+                    end
                 end
 
-                FS_MUL_NORM: begin
+                // GK-5: Split FS_MUL_NORM -> NORM1 (shift + sticky) / NORM2 (round + pack)
+                FS_MUL_NORM1: begin
+                    if (prod106[105]) begin
+                        m_norm_exp    <= m_exp + 13'sd1;
+                        m_norm_frac   <= prod106[104:53];
+                        m_norm_rbit   <= prod106[52];
+                        m_norm_sticky <= |prod106[51:0];
+                    end else begin
+                        m_norm_exp    <= m_exp;
+                        m_norm_frac   <= prod106[103:52];
+                        m_norm_rbit   <= prod106[51];
+                        m_norm_sticky <= |prod106[50:0];
+                    end
+                    fst <= FS_MUL_NORM2;
+                end
+
+                FS_MUL_NORM2: begin
                     if (m_special) begin
                         res_fp64 = m_special_val;
                     end else begin
-                        if (prod106[105]) begin
-                            e_tmp    = m_exp + 13'sd1;
-                            m_frac_t = prod106[104:53];
-                            r_bit_t  = prod106[52];
-                            sticky_t = |prod106[51:0];
-                        end else begin
-                            e_tmp    = m_exp;
-                            m_frac_t = prod106[103:52];
-                            r_bit_t  = prod106[51];
-                            sticky_t = |prod106[50:0];
-                        end
-                        r_inc_t = r_bit_t && (sticky_t || m_frac_t[0]);
-                        m_rnd_t = {2'b01, m_frac_t} + {53'd0, r_inc_t};
+                        r_inc_t = m_norm_rbit && (m_norm_sticky || m_norm_frac[0]);
+                        m_rnd_t = {2'b01, m_norm_frac} + {53'd0, r_inc_t};
                         if (m_rnd_t[53]) begin
-                            e_tmp    = e_tmp + 13'sd1;
+                            e_tmp    = m_norm_exp + 13'sd1;
                             m_frac_t = m_rnd_t[52:1];
                         end else begin
+                            e_tmp    = m_norm_exp;
                             m_frac_t = m_rnd_t[51:0];
                         end
                         if (e_tmp <= 13'sd0)
@@ -1349,7 +1357,7 @@ module gekko_fpu_ps (
                 end
 
                 // -------------------------------------------------------------
-                // PIPELINED FP64 ADDER (5 short stages -> <5 ns!)
+                // ITERATIVE-SHIFT FP64 ADDER (saves ~1.2K LUTs on rare op 63!)
                 // -------------------------------------------------------------
                 FS_ADD_PREP: begin
                     a_special <= 1'b0;
@@ -1375,11 +1383,11 @@ module gekko_fpu_ps (
                         a_special_val <= add_x;
                     end else if (add_x[62:0] >= add_y[62:0]) begin
                         a_s_big <= add_x[63]; a_e_big <= add_x[62:52]; a_m_big <= {1'b1, add_x[51:0], 3'b000};
-                        a_s_sml <= add_y[63]; a_e_sml <= add_y[62:52]; a_m_sml <= {1'b1, add_y[51:0], 3'b000};
+                        a_s_sml <= add_y[63];                          a_m_sml <= {1'b1, add_y[51:0], 3'b000};
                         a_ediff <= add_x[62:52] - add_y[62:52];
                     end else begin
                         a_s_big <= add_y[63]; a_e_big <= add_y[62:52]; a_m_big <= {1'b1, add_y[51:0], 3'b000};
-                        a_s_sml <= add_x[63]; a_e_sml <= add_x[62:52]; a_m_sml <= {1'b1, add_x[51:0], 3'b000};
+                        a_s_sml <= add_x[63];                          a_m_sml <= {1'b1, add_x[51:0], 3'b000};
                         a_ediff <= add_y[62:52] - add_x[62:52];
                     end
                     fst <= FS_ADD_ALIGN;
@@ -1389,20 +1397,25 @@ module gekko_fpu_ps (
                     if (a_special) begin
                         lane_res <= neg_final ? {~a_special_val[63], a_special_val[62:0]} : a_special_val;
                         fst      <= FS_LANE_DONE;
-                    end else begin
-                        if (a_ediff >= 11'd56) begin
-                            aligned_m = 56'd1; // purely sticky
-                        end else begin
-                            align_sticky = |(a_m_sml & ((56'd1 << a_ediff[5:0]) - 56'd1));
-                            aligned_m    = (a_m_sml >> a_ediff[5:0]);
-                            aligned_m[0] = aligned_m[0] | align_sticky;
-                        end
-                        a_m_sml <= aligned_m;
+                    end else if (a_ediff >= 11'd56) begin
+                        a_m_sml <= 56'd1; // purely sticky
                         fst     <= FS_ADD_SUM;
+                    end else if (a_ediff >= 11'd16) begin
+                        a_m_sml <= {16'd0, a_m_sml[55:17], a_m_sml[16] | (|a_m_sml[15:0])};
+                        a_ediff <= a_ediff - 11'd16;
+                    end else if (a_ediff >= 11'd4) begin
+                        a_m_sml <= {4'd0, a_m_sml[55:5], a_m_sml[4] | (|a_m_sml[3:0])};
+                        a_ediff <= a_ediff - 11'd4;
+                    end else if (a_ediff != 11'd0) begin
+                        a_m_sml <= {1'd0, a_m_sml[55:2], a_m_sml[1] | a_m_sml[0]};
+                        a_ediff <= a_ediff - 11'd1;
+                    end else begin
+                        fst <= FS_ADD_SUM;
                     end
                 end
 
                 FS_ADD_SUM: begin
+                    a_e_cur <= $signed({2'b0, a_e_big});
                     if (a_s_big == a_s_sml)
                         a_sum <= {1'b0, a_m_big} + {1'b0, a_m_sml};
                     else
@@ -1411,47 +1424,48 @@ module gekko_fpu_ps (
                 end
 
                 FS_ADD_CLZ: begin
-                    a_is_zero <= (a_sum == 57'd0);
-                    lz_c      = 6'd0;
-                    lz_found  = 1'b0;
-                    for (k = 55; k >= 0; k = k - 1) begin
-                        if (!lz_found) begin
-                            if (a_sum[k]) lz_found = 1'b1;
-                            else          lz_c     = lz_c + 6'd1;
-                        end
+                    if (a_sum == 57'd0) begin
+                        a_is_zero <= 1'b1;
+                        fst       <= FS_ADD_NORM;
+                    end else if (a_sum[56]) begin
+                        a_sum     <= {1'b0, a_sum[56:2], a_sum[1] | a_sum[0]};
+                        a_e_cur   <= a_e_cur + 13'sd1;
+                        a_is_zero <= 1'b0;
+                        fst       <= FS_ADD_NORM;
+                    end else if (a_sum[55]) begin
+                        a_is_zero <= 1'b0;
+                        fst       <= FS_ADD_NORM;
+                    end else if (a_sum[55:40] == 16'd0) begin
+                        a_sum   <= {1'b0, a_sum[39:0], 16'd0};
+                        a_e_cur <= a_e_cur - 13'sd16;
+                    end else if (a_sum[55:52] == 4'd0) begin
+                        a_sum   <= {1'b0, a_sum[51:0], 4'd0};
+                        a_e_cur <= a_e_cur - 13'sd4;
+                    end else begin
+                        a_sum   <= {1'b0, a_sum[54:0], 1'b0};
+                        a_e_cur <= a_e_cur - 13'sd1;
                     end
-                    a_lz <= lz_c;
-                    fst  <= FS_ADD_NORM;
                 end
 
                 FS_ADD_NORM: begin
                     if (a_is_zero) begin
                         res_fp64 = 64'd0;
+                    end else if (a_e_cur <= 13'sd0) begin
+                        res_fp64 = {a_s_big, 63'd0};
                     end else begin
-                        if (a_sum[56]) begin
-                            e_tmp  = $signed({2'b0, a_e_big}) + 13'sd1;
-                            norm_m = {a_sum[56:2], a_sum[1] | a_sum[0]};
+                        r_bit_t  = a_sum[2];
+                        sticky_t = a_sum[1] | a_sum[0];
+                        r_inc_t  = r_bit_t && (sticky_t || a_sum[3]);
+                        m_rnd_t  = {1'b0, a_sum[55:3]} + {53'd0, r_inc_t};
+                        if (m_rnd_t[53]) begin
+                            e_tmp    = a_e_cur + 13'sd1;
+                            m_frac_t = m_rnd_t[52:1];
                         end else begin
-                            e_tmp  = $signed({2'b0, a_e_big}) - $signed({7'b0, a_lz});
-                            norm_m = a_sum[55:0] << a_lz;
+                            e_tmp    = a_e_cur;
+                            m_frac_t = m_rnd_t[51:0];
                         end
-
-                        if (e_tmp <= 13'sd0) begin
-                            res_fp64 = {a_s_big, 63'd0};
-                        end else begin
-                            r_bit_t  = norm_m[2];
-                            sticky_t = norm_m[1] | norm_m[0];
-                            r_inc_t  = r_bit_t && (sticky_t || norm_m[3]);
-                            m_rnd_t  = {1'b0, norm_m[55:3]} + {53'd0, r_inc_t};
-                            if (m_rnd_t[53]) begin
-                                e_tmp    = e_tmp + 13'sd1;
-                                m_frac_t = m_rnd_t[52:1];
-                            end else begin
-                                m_frac_t = m_rnd_t[51:0];
-                            end
-                            res_fp64 = (e_tmp >= 13'sd2047) ? {a_s_big, 11'h7FF, 52'd0}
-                                                            : {a_s_big, e_tmp[10:0], m_frac_t};
-                        end
+                        res_fp64 = (e_tmp >= 13'sd2047) ? {a_s_big, 11'h7FF, 52'd0}
+                                                        : {a_s_big, e_tmp[10:0], m_frac_t};
                     end
                     lane_res <= neg_final ? {~res_fp64[63], res_fp64[62:0]} : res_fp64;
                     fst      <= FS_LANE_DONE;
@@ -1546,8 +1560,8 @@ module gekko_fpu_ps (
                             r_lane      <= 1'b1;
                             fst         <= FS_DECODE_LANE;
                         end else begin
-                            // Register converted results; FPR write happens next cycle (timing)
-                            wb_ps0     <= f32_a_w;
+                            // Register converted results; ps0_res_f32 is from fp64_to_fp32 (never subnormal!)
+                            wb_ps0     <= fp32_norm_to_fp64(ps0_res_f32);
                             wb_ps0_f32 <= ps0_res_f32;
                             wb_ps1     <= f64_to_f32_w;
                             wb_ps1_we  <= 1'b1;
@@ -1588,8 +1602,54 @@ module gekko_fpu_ps (
                 end
 
                 FS_CTIW: begin
-                    ctiw_res <= {32'hFFF8_0000, fp64_to_i32(r_b0, r_xo == 10'd15)};
-                    fst      <= FS_CTIW_WB;
+                    // Iterative 16/4/1-bit shift fp64->i32 (deletes 53-bit barrel shifter + sticky mask!)
+                    if (r_b0[62:52] == 11'h7FF) begin
+                        ctiw_res <= {32'hFFF8_0000, (r_b0[51:0] != 52'd0 || r_b0[63]) ? 32'h8000_0000 : 32'h7FFF_FFFF};
+                        fst      <= FS_CTIW_WB;
+                    end else if (r_b0[62:52] < 11'd1022) begin
+                        ctiw_res <= {32'hFFF8_0000, 32'd0};
+                        fst      <= FS_CTIW_WB;
+                    end else if (r_b0[62:52] == 11'd1022) begin
+                        if ((r_xo != 10'd15) && (r_b0[51:0] != 52'd0))
+                            ctiw_res <= {32'hFFF8_0000, r_b0[63] ? 32'hFFFF_FFFF : 32'd1};
+                        else
+                            ctiw_res <= {32'hFFF8_0000, 32'd0};
+                        fst <= FS_CTIW_WB;
+                    end else if (r_b0[62:52] >= 11'd1054) begin
+                        ctiw_res <= {32'hFFF8_0000, r_b0[63] ? 32'h8000_0000 : 32'h7FFF_FFFF};
+                        fst      <= FS_CTIW_WB;
+                    end else begin
+                        // sh = e - 1023 (0..30), right-shift count = 52 - sh = 1075 - e (22..52)
+                        a_m_sml <= {1'b0, 1'b1, r_b0[51:0], 2'b00};
+                        a_ediff <= 11'd1075 - r_b0[62:52];
+                        fst     <= FS_CTIW_SHIFT;
+                    end
+                end
+
+                FS_CTIW_SHIFT: begin
+                    if (a_ediff >= 11'd16) begin
+                        a_m_sml <= {16'd0, a_m_sml[55:17], a_m_sml[16] | (|a_m_sml[15:0])};
+                        a_ediff <= a_ediff - 11'd16;
+                    end else if (a_ediff >= 11'd4) begin
+                        a_m_sml <= {4'd0, a_m_sml[55:5], a_m_sml[4] | (|a_m_sml[3:0])};
+                        a_ediff <= a_ediff - 11'd4;
+                    end else if (a_ediff != 11'd0) begin
+                        a_m_sml <= {1'd0, a_m_sml[55:2], a_m_sml[1] | a_m_sml[0]};
+                        a_ediff <= a_ediff - 11'd1;
+                    end else begin
+                        logic [31:0] mag_t, i32_t;
+                        mag_t = a_m_sml[33:2];
+                        if ((r_xo != 10'd15) && a_m_sml[1] && (a_m_sml[0] || mag_t[0]))
+                            mag_t = mag_t + 32'd1;
+                        if (r_b0[63])
+                            i32_t = (~mag_t) + 32'd1;
+                        else if (mag_t[31])
+                            i32_t = 32'h7FFF_FFFF;
+                        else
+                            i32_t = mag_t;
+                        ctiw_res <= {32'hFFF8_0000, i32_t};
+                        fst      <= FS_CTIW_WB;
+                    end
                 end
 
                 FS_CTIW_WB: begin

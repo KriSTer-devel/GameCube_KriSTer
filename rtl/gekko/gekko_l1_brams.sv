@@ -50,20 +50,26 @@ module gekko_l1_data_sdp_bram (
     end
 endmodule
 
-// 512 x 11-bit True Dual-Port Tag BRAM (1 x RAMB18E2 per way; NO distributed LUTRAM!)
-// Port A: CPU lookup / fill tag write. Port B: Snoop / DI range invalidation / icbi tag check.
+// 512 x 18-bit True Dual-Port Tag+Epoch BRAM (1 x RAMB18E2 per way; NO distributed LUTRAM!)
+// Word format: {epoch[6:0], tag[10:0]} — epoch==0 is always invalid; active epochs are 1..127.
+// Port A: CPU lookup / fill tag+epoch write / snoop & CPU invalidation / wrap scrub.
+// Port B: Snoop / DI range invalidation / icbi tag+epoch check.
 module gekko_l1_tag_tdp_bram (
     input  logic        clk,
     input  logic        a_en,
     input  logic        a_we,
     input  logic [8:0]  a_addr,
-    input  logic [10:0] a_wdata,
-    output logic [10:0] a_rdata,
+    input  logic [17:0] a_wdata,
+    output logic [17:0] a_rdata,
     input  logic        b_en,
     input  logic [8:0]  b_addr,
-    output logic [10:0] b_rdata
+    output logic [17:0] b_rdata
 );
-    (* ram_style = "block" *) logic [10:0] mem [0:511];
+    (* ram_style = "block" *) logic [17:0] mem [0:511];
+    integer ti;
+    initial begin
+        for (ti = 0; ti < 512; ti = ti + 1) mem[ti] = 18'd0;
+    end
     always_ff @(posedge clk) begin
         if (a_en) begin
             if (a_we) mem[a_addr] <= a_wdata;
@@ -77,7 +83,40 @@ module gekko_l1_tag_tdp_bram (
     end
 endmodule
 
+// 512 x 16-bit Simple Dual-Port Byte-Write D$ Dirty+Epoch BRAM (1 x RAMB18E2)
+// Byte 0 (bits 7:0):  Way 0 {epoch[6:0], dirty}
+// Byte 1 (bits 15:8): Way 1 {epoch[6:0], dirty}
+// Active dirty iff (byte[7:1] == dc_epoch) && byte[0].
+// Independent byte write-enables allow updating Way 0 or Way 1 without RMW.
+module gekko_l1_dirty_sdp_bram (
+    input  logic        clk,
+    input  logic        we_en,
+    input  logic [1:0]  we,
+    input  logic [8:0]  waddr,
+    input  logic [15:0] wdata,
+    input  logic        re,
+    input  logic [8:0]  raddr,
+    output logic [15:0] rdata
+);
+    (* ram_style = "block" *) logic [15:0] mem [0:511];
+    integer di, b;
+    initial begin
+        for (di = 0; di < 512; di = di + 1) mem[di] = 16'd0;
+    end
+    always_ff @(posedge clk) begin
+        if (we_en) begin
+            for (b = 0; b < 2; b = b + 1) begin
+                if (we[b])
+                    mem[waddr][b*8 +: 8] <= wdata[b*8 +: 8];
+            end
+        end
+        if (re)
+            rdata <= mem[raddr];
+    end
+endmodule
+
 // 64-Entry Zero-Bubble Branch Target Buffer + 8-Entry Return Address Stack (~70 LUTs)
+// GK-6: 1R1W SDP LUTRAM (eliminates 3rd SPO read port up_old -> packs into RAM64M8, clears RTGT-1#1!).
 // Combinational lookup in IF0 delivers 1.0-cycle taken branches (b, bl, bc, bdnz, blr)!
 module gekko_btb_ras (
     input  logic        clk,
@@ -88,17 +127,21 @@ module gekko_btb_ras (
     input  logic [31:0] lookup_pc,
     output logic        pred_taken,
     output logic [31:0] pred_target,
+    output logic        pred_hit,
+    output logic [1:0]  pred_cnt,
 
-    // EX branch resolution / training
+    // EX branch resolution / training (carries IF0 pred_hit/pred_cnt to avoid 2nd LUTRAM read port!)
     input  logic        upd_valid,
     input  logic        upd_is_br,      // 1 = branch instruction, 0 = non-branch (clear stale SMC entry!)
     input  logic        upd_is_call,    // 1 = bl / bcl (push RAS)
     input  logic        upd_is_ret,     // 1 = blr (pop RAS)
     input  logic        upd_taken,
+    input  logic        upd_old_hit,
+    input  logic [1:0]  upd_old_cnt,
     input  logic [31:0] upd_pc,
     input  logic [31:0] upd_target
 );
-    // 64-entry LUTRAM: {tag[23:0], target[29:0], pred[1:0], is_ret} = 57 bits (~60 LUT6)
+    // 64-entry 1R1W SDP LUTRAM: {tag[23:0], target[29:0], pred[1:0], is_ret} = 57 bits
     (* ram_style = "distributed" *) logic [56:0] btb_mem [0:63];
     logic [63:0] btb_valid;
 
@@ -118,14 +161,15 @@ module gekko_btb_ras (
     wire [2:0] ras_top_idx = ras_ptr - 3'd1;
     wire [29:0] ras_top    = ras[ras_top_idx];
 
+    assign pred_hit    = lk_hit;
+    assign pred_cnt    = lk_pred;
     assign pred_taken  = lk_hit && lk_pred[1];
     assign pred_target = (lk_ret && (ras_cnt != 4'd0)) ? {ras_top, 2'b00} : {lk_tgt, 2'b00};
 
-    // Read existing counter for EX update
+    // Update counter using pipelined IF0 lookup hit/counter (zero extra LUTRAM read port!)
     wire [5:0]  up_idx   = upd_pc[7:2];
-    wire [56:0] up_old   = btb_mem[up_idx];
-    wire        up_hit   = btb_valid[up_idx] && (up_old[56:33] == upd_pc[31:8]);
-    wire [1:0]  up_cnt_o = up_old[2:1];
+    wire        up_hit   = upd_old_hit && btb_valid[up_idx];
+    wire [1:0]  up_cnt_o = upd_old_cnt;
 
     logic [1:0] up_cnt_n;
     always_comb begin
