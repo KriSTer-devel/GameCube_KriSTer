@@ -855,7 +855,7 @@ module gekko_cpu
     logic        ex_stall, ex_stall_nomem, id_stall;
     (* MAX_FANOUT = 32 *) logic ex_flush_fe; // Branch mispredict / sc / rfi / FP trap / serial flush of IF & ID
     // Precomputed EX->MEM 1-cycle fast-hit / stall-eligibility flags (cuts 6+ LUT levels off u_dc_tag_w0 -> mem_stall!)
-    logic        mem_fast_dc_ld_elig_q, mem_fast_dc_st_elig_q;
+    logic        mem_fast_dc_ld_elig_q, mem_fast_dc_st_elig_q, mem_fast_wgp_32_elig_q;
     logic        mem_idle_always_stall_q, mem_idle_stall_on_miss_q;
     logic [31:0] ex_redirect_pc;
     logic        irq_drain;        // Drain pipeline before taking Ext/DEC IRQ
@@ -2373,7 +2373,8 @@ module gekko_cpu
     wire mem_fast_cache_noop = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_CACHE) && (mem_cache_op == 3'd4);
 
     wire mem_idle_needs_stall = (mm_st == MM_IDLE) && mem_v && (
-        mem_idle_always_stall_q || (mem_idle_stall_on_miss_q && !mem_dc_hit)
+        mem_idle_always_stall_q || (mem_idle_stall_on_miss_q && !mem_dc_hit) ||
+        (mem_fast_wgp_32_elig_q && !wgp_wr_ready)
     );
 
     assign mem_stall = (mm_st != MM_IDLE) || mem_idle_needs_stall;
@@ -2898,7 +2899,7 @@ module gekko_cpu
             mem_is_fp <= 1'b0; mem_is_fp64 <= 1'b0; mem_is_psq <= 1'b0; mem_is_lwarx <= 1'b0;
             mem_sign_ext <= 1'b0; mem_bswap <= 1'b0; mem_sz <= 3'd4;
             mem_psq_type <= 3'd0; mem_psq_scale <= 6'd0; mem_spans_dw <= 1'b0;
-            mem_fast_dc_ld_elig_q <= 1'b0; mem_fast_dc_st_elig_q <= 1'b0;
+            mem_fast_dc_ld_elig_q <= 1'b0; mem_fast_dc_st_elig_q <= 1'b0; mem_fast_wgp_32_elig_q <= 1'b0;
             mem_idle_always_stall_q <= 1'b0; mem_idle_stall_on_miss_q <= 1'b0;
             mem_mul_hi <= 1'b0; mem_mul_rc <= 1'b0; mem_mul_oe <= 1'b0;
             mem_fpu_opcd <= 6'd0; mem_fpu_xo <= 10'd0;
@@ -3545,7 +3546,25 @@ module gekko_cpu
                                         mm_beat <= 3'd0;
                                         mm_st   <= MM_PSQ_QUANT;
                                     end else if (mem_is_wgp) begin
-                                        mm_st <= MM_WGP_WAIT;
+                                        if (mem_fast_wgp_32_elig_q && wgp_wr_ready) begin
+                                            // B9-6: Zero-bubble 1-cycle 32-bit WGP store!
+                                            wgp_wr_en   <= 1'b1;
+                                            wgp_wr_size <= mem_sz;
+                                            wgp_wr_data <= mem_wval;
+                                            wb_v        <= 1'b1; wb_pc <= mem_pc; wb_insn <= mem_insn;
+                                            wb_gpr_we   <= mem_upd_we; wb_gpr_dst <= mem_ra; wb_gpr_val <= mem_ea;
+                                            mem_v       <= 1'b0;
+                                        end else if (mem_is_fp && mem_is_fp64 && wgp_wr_ready) begin
+                                            // B9-6: Issue word 0 immediately in MM_IDLE -> 2-cycle 64-bit WGP store!
+                                            wgp_wr_en   <= 1'b1;
+                                            wgp_wr_size <= mem_sz;
+                                            wgp_wr_data <= mem_wval;
+                                            mem_is_fp64 <= 1'b0;
+                                            mem_wval    <= mem_hi_word;
+                                            mm_st       <= MM_WGP_WAIT;
+                                        end else begin
+                                            mm_st <= MM_WGP_WAIT;
+                                        end
                                     end else if (mem_is_lcache) begin
                                         if (mem_is_fp && mem_is_psq) begin
                                             mm_st <= MM_LC_WR_LO;
@@ -4294,7 +4313,7 @@ module gekko_cpu
                     // Write-Gather Pipe Handshake (1 or 2 words)
                     // ---------------------------------------------------------
                     MM_WGP_WAIT: begin
-                        if (wgp_wr_ready && !wgp_wr_en) begin
+                        if (wgp_wr_ready) begin
                             wgp_wr_en   <= 1'b1;
                             wgp_wr_size <= mem_sz;
                             wgp_wr_data <= mem_wval;
@@ -4962,7 +4981,7 @@ module gekko_cpu
                         begin : b_ex_mem_stall_precomp
                             insn_cls_t  n_cls;
                             logic       n_spans_dw, n_psq_nz, n_fp64_ok;
-                            logic       n_fast_dc_ld, n_fast_dc_st, n_fast_lc_ld, n_fast_lc_st;
+                            logic       n_fast_dc_ld, n_fast_dc_st, n_fast_lc_ld, n_fast_lc_st, n_fast_wgp_32;
                             logic       n_cache_noop, n_serial_stall;
                             logic [2:0] n_gqi;
                             n_cls      = (ex_is_stwcx && !ex_stwcx_ok) ? CLS_NOP :
@@ -4983,6 +5002,8 @@ module gekko_cpu
                                              !(ex_is_fp_mem && ex_is_fp64) && !(ex_gpr_we && ex_upd_we);
                             n_fast_lc_st   = (n_cls == CLS_STORE) && ex_is_lcache && !n_psq_nz &&
                                              !(ex_is_fp_mem && ex_is_fp64);
+                            n_fast_wgp_32  = (n_cls == CLS_STORE) && ex_is_wgp && !n_psq_nz &&
+                                             !(ex_is_fp_mem && ex_is_fp64);
                             n_cache_noop   = (n_cls == CLS_CACHE) && (ex_xo10 != 10'd54) && (ex_xo10 != 10'd86) &&
                                              (ex_xo10 != 10'd470) && (ex_xo10 != 10'd1014);
                             n_serial_stall = (n_cls == CLS_SERIAL) && (ex_is_sync_op || ex_is_eieio_op || ex_is_halt_op ||
@@ -4990,8 +5011,9 @@ module gekko_cpu
                                               {ex_insn[15:11], ex_insn[20:16]} == 10'd923 && ex_val_rs[1]));
                             mem_fast_dc_ld_elig_q    <= n_fast_dc_ld;
                             mem_fast_dc_st_elig_q    <= n_fast_dc_st;
+                            mem_fast_wgp_32_elig_q   <= n_fast_wgp_32;
                             mem_idle_always_stall_q  <= (n_cls == CLS_LOAD  && !n_fast_dc_ld && !n_fast_lc_ld) ||
-                                                        (n_cls == CLS_STORE && !n_fast_dc_st && !n_fast_lc_st) ||
+                                                        (n_cls == CLS_STORE && !n_fast_dc_st && !n_fast_lc_st && !n_fast_wgp_32) ||
                                                         (n_cls == CLS_DIV) || (n_cls == CLS_FPU_SLOW) ||
                                                         (n_cls == CLS_CACHE && !n_cache_noop) ||
                                                         (n_cls == CLS_MULTI) || n_serial_stall;
