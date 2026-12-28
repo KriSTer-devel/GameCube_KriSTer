@@ -154,6 +154,7 @@ module flipper_di_dma (
                         disr[1] <= mmio_wdata[1];
                         if (mmio_wdata[0]) begin // BRK
                             host_read_req <= 1'b0;
+                            di_inval_wait <= 1'b0;
                             inq_active    <= 1'b0;
                             dma_req       <= 1'b0;
                             dicr[0]       <= 1'b0;

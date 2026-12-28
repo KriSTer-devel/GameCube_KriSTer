@@ -190,6 +190,10 @@ module gekko_l2_cache #(
     logic        di_inv_all_r;   // 1 = full L2 reset/overflow sweep (8192 lines)
     logic [24:5] di_inv_pa;
     logic [19:0] di_inv_rem;
+    // Queue slot so a Host DI range inval never aborts an active 8192-line full-L2 scrub!
+    logic        di_req_q_v;
+    logic [24:5] di_req_q_pa;
+    logic [19:0] di_req_q_rem;
 
     // =========================================================================
     // 2. Helper Functions (Big-Endian 64-bit Pack / Unpack)
@@ -328,7 +332,7 @@ module gekko_l2_cache #(
     // 4. Combinational Priority, Tag BRAM Control & 32B Burst Output
     // =========================================================================
     wire inv32_pending = !inv32_empty || inv32_ovf_sweep || cpu_inval_en;
-    wire sweep_pending = di_inv_pend || snoop_ovf_sweep || di_inval_req;
+    wire sweep_pending = di_inv_pend || di_req_q_v || snoop_ovf_sweep || di_inval_req;
     assign l2_epoch_bump_ovf = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !l2_upd_pend &&
                                !inv32_pending && !di_inv_pend && !di_inval_req && pw_bvalid_drained && snoop_ovf_sweep;
     wire idle_clear_for_cpu = (st == L2_IDLE) && !rst_bump_pend && !inv32_pending && !sweep_pending;
@@ -528,6 +532,9 @@ module gekko_l2_cache #(
             di_inv_all_r     <= 1'b0;
             di_inv_pa        <= 20'd0;
             di_inv_rem       <= 20'd0;
+            di_req_q_v       <= 1'b0;
+            di_req_q_pa      <= 20'd0;
+            di_req_q_rem     <= 20'd0;
             di_inval_done    <= 1'b0;
             di_ic_inval_en   <= 1'b0;
             di_ic_inval_addr <= 20'd0;
@@ -611,11 +618,18 @@ module gekko_l2_cache #(
                     st == L2_BURST_B1 || st == L2_BURST_B2 || st == L2_BURST_B3)
                     req_snoop_hit_r <= 1'b1;
                 di_lines_w   = (di_inval_len + {20'd0, di_inval_addr[4:0]} + 25'd31) >> 5;
-                di_inv_pa    <= di_inval_addr[24:5];
-                di_inv_rem   <= (di_lines_w == 25'd0) ? 20'd1 : di_lines_w[19:0];
-                di_inv_all_r <= 1'b0;
-                di_inv_pend  <= 1'b1;
-                di_inv_is_di <= 1'b1;
+                if (di_inv_pend && di_inv_all_r) begin
+                    // Never abort an active 8192-line full-L2 tag scrub: run DI range inval right after!
+                    di_req_q_v   <= 1'b1;
+                    di_req_q_pa  <= di_inval_addr[24:5];
+                    di_req_q_rem <= (di_lines_w == 25'd0) ? 20'd1 : di_lines_w[19:0];
+                end else begin
+                    di_inv_pa    <= di_inval_addr[24:5];
+                    di_inv_rem   <= (di_lines_w == 25'd0) ? 20'd1 : di_lines_w[19:0];
+                    di_inv_all_r <= 1'b0;
+                    di_inv_pend  <= 1'b1;
+                    di_inv_is_di <= 1'b1;
+                end
             end
 
             // -----------------------------------------------------------------
@@ -762,11 +776,21 @@ module gekko_l2_cache #(
                             di_ic_inval_addr <= di_inv_pa;
                         end
                         if (di_inv_rem <= 20'd1) begin
-                            di_inv_pend   <= 1'b0;
                             di_inval_done <= di_inv_is_di;
-                            di_inv_is_di  <= 1'b0;
-                            di_inv_all_r  <= 1'b0;
-                            st            <= L2_IDLE;
+                            if (di_req_q_v) begin
+                                di_req_q_v   <= 1'b0;
+                                di_inv_pa    <= di_req_q_pa;
+                                di_inv_rem   <= di_req_q_rem;
+                                di_inv_all_r <= 1'b0;
+                                di_inv_is_di <= 1'b1;
+                                di_inv_pend  <= 1'b1;
+                                st           <= L2_DI_INVAL;
+                            end else begin
+                                di_inv_pend  <= 1'b0;
+                                di_inv_is_di <= 1'b0;
+                                di_inv_all_r <= 1'b0;
+                                st           <= L2_IDLE;
+                            end
                         end else begin
                             di_inv_pa  <= di_inv_pa + 20'd1;
                             di_inv_rem <= di_inv_rem - 20'd1;

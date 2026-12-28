@@ -424,8 +424,7 @@ module gamecube_top
         (mmio_addr16[15:12] == 4'h3) ||       // PI (PI_CP_WPTR)
         (mmio_addr16[15:12] == 4'h5) ||       // DSP (AR_DMA / AI_DMA)
         (mmio_addr16[15:10] == 6'b0110_00) || // DI
-        (mmio_addr16[15:10] == 6'b0110_10) || // EXI
-        (mmio_addr16[15:10] == 6'b0110_11)    // AI
+        (mmio_addr16[15:10] == 6'b0110_10)    // EXI
     );
     wire mmio_posted_ok = !mmio_is_dma_kick || (!l2_wr_posted && !mi_gx_wr_outstanding);
 

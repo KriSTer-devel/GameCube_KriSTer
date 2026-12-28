@@ -163,7 +163,7 @@ module flipper_dsp (
     ar_state_t   ar_st;
     logic        ar_dir_to_mem; // 0=MEM1->ARAM, 1=ARAM->MEM1
     logic [24:0] ar_cur_mm;
-    logic [23:0] ar_cur_ar;
+    logic [25:0] ar_cur_ar;
     logic [24:0] ar_bytes_rem;
     logic [31:0] ar_buf_word;
     logic        ar_dma_req, ar_dma_we;
@@ -279,7 +279,7 @@ module flipper_dsp (
             ar_st             <= AR_IDLE;
             ar_dir_to_mem     <= 1'b0;
             ar_cur_mm         <= 25'd0;
-            ar_cur_ar         <= 24'd0;
+            ar_cur_ar         <= 26'd0;
             ar_bytes_rem      <= 25'd0;
             ar_buf_word       <= 32'd0;
             ar_dma_req        <= 1'b0;
@@ -334,16 +334,35 @@ module flipper_dsp (
                         if (ar_cnt[24:0] == 25'd0) begin
                             csr_arint <= 1'b1;
                         end else begin
+                            logic [25:0] ar_start_a;
+                            ar_start_a    = ar_araddr[25:0] & 26'h3FF_FFE0;
                             ar_dir_to_mem <= ar_cnt[31];
                             ar_cur_mm     <= ar_mmaddr[24:0] & 25'h1FF_FFE0;
-                            ar_cur_ar     <= ar_araddr[23:0] & 24'hFF_FFE0;
+                            ar_cur_ar     <= ar_start_a;
                             ar_bytes_rem  <= ar_cnt[24:0]    & 25'h1FF_FFE0;
-                            ar_st         <= AR_READ;
-                            ar_dma_req    <= 1'b1;
-                            ar_dma_we     <= 1'b0;
-                            // Source address: dir=0 -> MEM1 (bit25=0), dir=1 -> ARAM (bit25=1)
-                            ar_dma_addr   <= ar_cnt[31] ? {2'b10, ar_araddr[23:0] & 24'hFF_FFE0}
-                                                        : {1'b0,  ar_mmaddr[24:0] & 25'h1FF_FFE0};
+                            // Unpopulated ARAM >= 16MB (bit 25:24 != 0): reads return 0, writes are no-op (no 16MB wrap!)
+                            if (ar_cnt[31] && (ar_start_a[25:24] != 2'b00)) begin
+                                ar_buf_word  <= 32'd0;
+                                ar_dma_req   <= 1'b1;
+                                ar_dma_we    <= 1'b1;
+                                ar_dma_wdata <= 32'd0;
+                                ar_dma_addr  <= {1'b0, ar_mmaddr[24:0] & 25'h1FF_FFE0};
+                                ar_st        <= AR_WRITE;
+                            end else if (!ar_cnt[31] && (ar_start_a[25:24] != 2'b00)) begin
+                                ar_bytes_rem  <= 25'd0;
+                                ar_cnt[24:0]  <= 25'd0;
+                                ar_dma_req    <= 1'b0;
+                                ar_st         <= AR_IDLE;
+                                csr_arint     <= 1'b1;
+                                ar_done_pulse <= 1'b1;
+                            end else begin
+                                ar_st         <= AR_READ;
+                                ar_dma_req    <= 1'b1;
+                                ar_dma_we     <= 1'b0;
+                                // Source address: dir=0 -> MEM1 (bit25=0), dir=1 -> ARAM (bit25=1)
+                                ar_dma_addr   <= ar_cnt[31] ? {2'b10, ar_start_a[23:0]}
+                                                            : {1'b0,  ar_mmaddr[24:0] & 25'h1FF_FFE0};
+                            end
                         end
                     end
                 end
@@ -355,14 +374,16 @@ module flipper_dsp (
                         ar_dma_wdata <= ar_dma_rdata;
                         // Destination address: dir=0 -> ARAM (bit25=1), dir=1 -> MEM1 (bit25=0)
                         ar_dma_addr  <= ar_dir_to_mem ? {1'b0,  ar_cur_mm}
-                                                      : {2'b10, ar_cur_ar};
+                                                      : {2'b10, ar_cur_ar[23:0]};
                         ar_st        <= AR_WRITE;
                     end
                 end
                 AR_WRITE: begin
                     if (ar_dma_ready) begin
+                        logic [25:0] nxt_ar;
+                        nxt_ar    = ar_cur_ar + 26'd4;
                         ar_cur_mm <= ar_cur_mm + 25'd4;
-                        ar_cur_ar <= ar_cur_ar + 24'd4;
+                        ar_cur_ar <= nxt_ar;
                         if (ar_bytes_rem <= 25'd4) begin
                             ar_bytes_rem <= 25'd0;
                             ar_cnt[24:0] <= 25'd0;
@@ -370,12 +391,27 @@ module flipper_dsp (
                             ar_st        <= AR_IDLE;
                             csr_arint    <= 1'b1;
                             ar_done_pulse <= 1'b1;
+                        end else if (ar_dir_to_mem && (nxt_ar[25:24] != 2'b00)) begin
+                            ar_bytes_rem <= ar_bytes_rem - 25'd4;
+                            ar_cnt[24:0] <= ar_bytes_rem - 25'd4;
+                            ar_dma_req   <= 1'b1;
+                            ar_dma_we    <= 1'b1;
+                            ar_dma_wdata <= 32'd0;
+                            ar_dma_addr  <= {1'b0, ar_cur_mm + 25'd4};
+                            ar_st        <= AR_WRITE;
+                        end else if (!ar_dir_to_mem && (nxt_ar[25:24] != 2'b00)) begin
+                            ar_bytes_rem  <= 25'd0;
+                            ar_cnt[24:0]  <= 25'd0;
+                            ar_dma_req    <= 1'b0;
+                            ar_st         <= AR_IDLE;
+                            csr_arint     <= 1'b1;
+                            ar_done_pulse <= 1'b1;
                         end else begin
                             ar_bytes_rem <= ar_bytes_rem - 25'd4;
                             ar_cnt[24:0] <= ar_bytes_rem - 25'd4;
                             ar_dma_req   <= 1'b1;
                             ar_dma_we    <= 1'b0;
-                            ar_dma_addr  <= ar_dir_to_mem ? {2'b10, ar_cur_ar + 24'd4}
+                            ar_dma_addr  <= ar_dir_to_mem ? {2'b10, nxt_ar[23:0]}
                                                           : {1'b0,  ar_cur_mm + 25'd4};
                             ar_st        <= AR_READ;
                         end
@@ -474,7 +510,7 @@ module flipper_dsp (
                     6'h0D: ar_refresh <= mmio_wdata;       // 0x1A AR_REFRESH
                     6'h10: ar_mmaddr[31:16] <= mmio_wdata & 16'h03FF; // 0x20 AR_DMA_MMADDR_H
                     6'h11: ar_mmaddr[15:0]  <= mmio_wdata & 16'hFFE0; // 0x22 AR_DMA_MMADDR_L
-                    6'h12: ar_araddr[31:16] <= mmio_wdata & 16'h00FF; // 0x24 AR_DMA_ARADDR_H
+                    6'h12: ar_araddr[31:16] <= mmio_wdata & 16'h03FF; // 0x24 AR_DMA_ARADDR_H (26-bit GC ARAM space!)
                     6'h13: ar_araddr[15:0]  <= mmio_wdata & 16'hFFE0; // 0x26 AR_DMA_ARADDR_L
                     6'h14: ar_cnt[31:16]    <= mmio_wdata;            // 0x28 AR_DMA_CNT_H
                     6'h15: begin                                      // 0x2A AR_DMA_CNT_L -> trigger!

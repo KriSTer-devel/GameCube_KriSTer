@@ -715,6 +715,30 @@ module gekko_cpu
     wire         snp_hold_full    = (snp_hold_cnt == 3'd4);
     wire         snp_hold_ic_only = snp_hold_fifo[snp_hold_rptr][20];
     wire [24:5]  snp_hold_pa      = snp_hold_fifo[snp_hold_rptr][19:0];
+    logic        snp_hold_entry_v [0:3];
+    always_comb begin
+        for (int shi = 0; shi < 4; shi = shi + 1) begin
+            logic [1:0] rel_idx;
+            rel_idx = 2'(shi) - snp_hold_rptr;
+            snp_hold_entry_v[shi] = ({1'b0, rel_idx} < snp_hold_cnt);
+        end
+    end
+    function automatic logic snp_hold_match_pa(input logic [19:0] pa20, input logic include_ic_only);
+        snp_hold_match_pa = 1'b0;
+        for (int shi = 0; shi < 4; shi = shi + 1) begin
+            if (snp_hold_entry_v[shi] && (include_ic_only || !snp_hold_fifo[shi][20]) &&
+                (snp_hold_fifo[shi][19:0] == pa20))
+                snp_hold_match_pa = 1'b1;
+        end
+    endfunction
+    function automatic logic dc_snoop_active_pa(input logic [19:0] pa20);
+        dc_snoop_active_pa = (di_ic_inval_en && (di_ic_inval_addr == pa20)) ||
+                             (dma_snoop_en   && (dma_snoop_addr[24:5] == pa20)) ||
+                             (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == pa20)) ||
+                             (snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == pa20)) ||
+                             (snp_dc_inv_any && (snp_dc_inv_pa == pa20)) ||
+                             snp_hold_match_pa(pa20, 1'b0);
+    endfunction
     logic        icbi_req_v;
     logic [24:5] icbi_req_pa;
 
@@ -772,6 +796,8 @@ module gekko_cpu
     logic        wb_buf_v        [0:1];
     logic [24:5] wb_buf_pa       [0:1];
     logic        wb_buf_inval_l2 [0:1];
+    logic        wb_buf_cancel   [0:1];
+    logic        mm_evict_cancel;
     (* ram_style = "distributed" *) logic [63:0] wb_buf_mem [0:7];
     initial begin
         for (int wi = 0; wi < 8; wi = wi + 1) wb_buf_mem[wi] = 64'd0;
@@ -919,7 +945,8 @@ module gekko_cpu
         MM_SYNC_CHK,
         MM_SYNC_RD,
         MM_SYNC_WAIT,
-        MM_UPD_WB
+        MM_UPD_WB,
+        MM_SPAN_CHK
     } mem_fsm_t;
 
     mem_fsm_t    mm_st;
@@ -1007,9 +1034,12 @@ module gekko_cpu
     wire        if0_cached  = if0_tr[32];
 
     wire        if_snp_coll = cache_inval_all ||
+                              (di_ic_inval_en && (di_ic_inval_addr == if_pa[24:5])) ||
+                              (dma_snoop_en   && (dma_snoop_addr[24:5] == if_pa[24:5])) ||
                               (snp_issue_v    && (snp_issue_pa  == if_pa[24:5])) ||
                               (snp_chk_v      && (snp_chk_pa    == if_pa[24:5])) ||
-                              (snp_ic_inv_any && (snp_ic_inv_pa == if_pa[24:5]));
+                              (snp_ic_inv_any && (snp_ic_inv_pa == if_pa[24:5])) ||
+                              snp_hold_match_pa(if_pa[24:5], 1'b1);
     wire        if_ic_elig  = if_cached && is_mem1_pa(if_pa) && !if_snp_coll && ic_scrub_done;
     wire        ic_a_v0     = ic_scrub_done && (ic_t_a_rd0[17:11] == ic_epoch);
     wire        ic_a_v1     = ic_scrub_done && (ic_t_a_rd1[17:11] == ic_epoch);
@@ -1106,9 +1136,10 @@ module gekko_cpu
     wire        id_oe   = id_insn[10];
     wire [9:0]  id_spr  = {id_insn[15:11], id_insn[20:16]};
 
+    // Exclude GQR0..7 (912..919) so psq_l/psq_st in ID never read stale gqr[] size before EX updates GQR!
     wire id_is_fast_mtspr = (id_spr == 10'd1)  || (id_spr == 10'd8)  || (id_spr == 10'd9)  ||
                             (id_spr == 10'd26) || (id_spr == 10'd27) ||
-                            (id_spr[9:2] == 8'd68) || (id_spr[9:3] == 7'd114);
+                            (id_spr[9:2] == 8'd68);
 
     wire id_is_ps_pipe  = (id_opcd == 6'd4) && (
         id_xo5 == 5'd10 || id_xo5 == 5'd11 || id_xo5 == 5'd12 || id_xo5 == 5'd13 ||
@@ -1618,9 +1649,9 @@ module gekko_cpu
         (dec_uses_rb && (id_rB == ex_dst)) ||
         (dec_uses_rs && (id_rS == ex_dst))
     );
-    wire mem_writes_cr_late  = mem_v && (
+    wire mem_writes_cr_late  = (mem_v && (
         (mem_cls == CLS_MUL && mem_mul_rc) || (mem_cls == CLS_DIV && div_rc) || (mem_cls == CLS_FPU_SLOW)
-    );
+    )) || (fpu_busy_eff && fpu_req_rc) || (fpu_resp_valid && fpu_resp_cr_we);
     wire mem_writes_xer_late = mem_v && (
         (mem_cls == CLS_MUL && mem_mul_oe) || (mem_cls == CLS_DIV && div_oe)
     );
@@ -2251,9 +2282,7 @@ module gekko_cpu
     // =========================================================================
     // 10. MEM Stage: 32KB 2-Way WB L1 D$ Hit/Miss, Store-Forwarding, BRAM Controls
     // =========================================================================
-    wire        mem_snp_coll = (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == mem_pa[24:5])) ||
-                               (snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == mem_pa[24:5])) ||
-                               (snp_dc_inv_any && (snp_dc_inv_pa == mem_pa[24:5]));
+    wire        mem_snp_coll = dc_snoop_active_pa(mem_pa[24:5]);
     wire        mem_dc_elig  = mem_is_mem1_cached && !mem_snp_coll && dc_scrub_done;
     wire        dc_a_v0      = dc_scrub_done && (dc_t_a_rd0[17:11] == dc_epoch);
     wire        dc_a_v1      = dc_scrub_done && (dc_t_a_rd1[17:11] == dc_epoch);
@@ -2278,9 +2307,10 @@ module gekko_cpu
     end
 
     // Fast 1-cycle aligned 64-bit FP load/store detection (lfd, stfd, F32 psq_l/psq_st at 8B alignment!)
-    wire mem_fast_fp64_ld = mem_is_fp && mem_is_fp64 && (!mem_is_psq || mem_psq_type == 3'd0) &&
+    // Must require mem_sz == 3'd4: quantized psq_st clears mem_psq_type<=0 in MM_PSQ_QUANT while mem_sz is 1 or 2!
+    wire mem_fast_fp64_ld = mem_is_fp && mem_is_fp64 && (mem_sz == 3'd4) && (!mem_is_psq || mem_psq_type == 3'd0) &&
                             (mem_pa[2:0] == 3'd0) && mem_dc_hit && !mem_spans_dw;
-    wire mem_fast_fp64_st = mem_is_fp && mem_is_fp64 && (!mem_is_psq || mem_psq_type == 3'd0) &&
+    wire mem_fast_fp64_st = mem_is_fp && mem_is_fp64 && (mem_sz == 3'd4) && (!mem_is_psq || mem_psq_type == 3'd0) &&
                             (mem_pa[2:0] == 3'd0) && mem_dc_hit && !mem_spans_dw;
 
     // Fast 1-cycle load/store hit checks in MM_IDLE (quantized psq_l uses 1-cycle MM_PSQ_DEQ -> cuts 30-lvl path!)
@@ -2303,9 +2333,18 @@ module gekko_cpu
                           !(mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) &&
                           !(mem_is_fp && mem_is_fp64);
 
-    // Uncached store tag-check hit against L1 D$ (prevents stale L1 D$ on 0xC0xx uncached writes)
-    wire unc_st_hit_w0 = is_mem1_pa(mem_pa) && dc_scrub_done && (dc_t_a_rd0 == {dc_epoch, mem_pa[24:14]});
-    wire unc_st_hit_w1 = is_mem1_pa(mem_pa) && dc_scrub_done && (dc_t_a_rd1 == {dc_epoch, mem_pa[24:14]});
+    // Uncached / spanning-DW tag-check hit against L1 D$ (preserves dirty bytes before bus access!)
+    wire        unc_st_hit_w0  = is_mem1_pa(mem_pa) && dc_scrub_done && (dc_t_a_rd0 == {dc_epoch, mem_pa[24:14]});
+    wire        unc_st_hit_w1  = is_mem1_pa(mem_pa) && dc_scrub_done && (dc_t_a_rd1 == {dc_epoch, mem_pa[24:14]});
+    wire        unc_st_dirty0  = unc_st_hit_w0 && dc_d_dirty0;
+    wire        unc_st_dirty1  = unc_st_hit_w1 && dc_d_dirty1;
+    wire [19:0] mem_span_pa2   = mem_pa[24:5] + 20'd1;
+    wire        mem_span_cross = is_mem1_pa(mem_pa) &&
+                                 ((mem_pa[4:3] == 2'd3) || (mem_is_fp && mem_is_fp64 && (mem_pa[4:0] >= 5'd25)));
+    wire        span2_hit_w0   = dc_scrub_done && (dc_t_a_rd0 == {dc_epoch, mem_span_pa2[19:9]});
+    wire        span2_hit_w1   = dc_scrub_done && (dc_t_a_rd1 == {dc_epoch, mem_span_pa2[19:9]});
+    wire        span2_dirty0   = span2_hit_w0 && dc_d_dirty0;
+    wire        span2_dirty1   = span2_hit_w1 && dc_d_dirty1;
 
     // Cache op fast 1-cycle completion in MM_IDLE (icbi only; removes dc_dirty & wb_cam_hit from mem_stall!)
     wire wb_inval_l2_busy    = (bus_owner == BO_WB) && wb_buf_inval_l2[wb_buf_head];
@@ -2388,18 +2427,12 @@ module gekko_cpu
                            !(dma_snoop_en   && (dma_snoop_addr[24:5] == dc_fill_pa[24:5])) &&
                            !(di_ic_inval_en && (di_ic_inval_addr     == dc_fill_pa[24:5]));
     wire dc_fill_ok      = !dc_fill_cancel && (dc_fill_seen == 4'b1111) &&
-                           !(snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == dc_fill_pa[24:5])) &&
-                           !(snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == dc_fill_pa[24:5])) &&
-                           !(snp_dc_inv_any && (snp_dc_inv_pa == dc_fill_pa[24:5])) &&
-                           !(dma_snoop_en   && (dma_snoop_addr[24:5] == dc_fill_pa[24:5])) &&
-                           !(di_ic_inval_en && (di_ic_inval_addr     == dc_fill_pa[24:5]));
+                           !dc_snoop_active_pa(dc_fill_pa[24:5]);
     wire dc_fill_commit  = (((bus_owner == BO_DC_MISS) && bus_ready) || (mm_st == MM_DC_COMMIT)) &&
                            dc_fill_ok && dc_scrub_done && !snp_dc_inv_any && !mm_tag_inval_any;
 
     // Multi-word D$ hit wires (used in MM_MULTI_DC_CHK)
-    wire multi_snp_coll = (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == multi_pa[24:5])) ||
-                          (snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == multi_pa[24:5])) ||
-                          (snp_dc_inv_any && (snp_dc_inv_pa == multi_pa[24:5]));
+    wire multi_snp_coll = dc_snoop_active_pa(multi_pa[24:5]);
     wire multi_hit_w0   = !multi_snp_coll && dc_scrub_done && (dc_t_a_rd0 == {dc_epoch, multi_pa[24:14]});
     wire multi_hit_w1   = !multi_snp_coll && dc_scrub_done && (dc_t_a_rd1 == {dc_epoch, multi_pa[24:14]});
     wire multi_dc_hit   = multi_hit_w0 || multi_hit_w1;
@@ -2535,6 +2568,9 @@ module gekko_cpu
             dc_t_a_we1   = (mm_way == 1'b1);
             dc_t_a_addr  = mem_pa[13:5];
             dc_t_a_wdata = {dc_epoch, mem_pa[24:14]};
+        end else if (mm_st == MM_SPAN_CHK && !mm_beat[0]) begin
+            dc_t_a_en    = 1'b1;
+            dc_t_a_addr  = mem_span_pa2[8:0];
         end else if (mm_st == MM_SYNC_TAG) begin
             dc_t_a_en    = 1'b1;
             dc_t_a_addr  = sync_set;
@@ -2552,7 +2588,10 @@ module gekko_cpu
         // --- D$ Dirty+Epoch SDP BRAM Port B (always reads in lockstep with Tag BRAM Port A reads) ---
         dc_dirty_re    = 1'b0;
         dc_dirty_raddr = ex_ea_raw[13:5];
-        if (mm_st == MM_SYNC_TAG) begin
+        if (mm_st == MM_SPAN_CHK && !mm_beat[0]) begin
+            dc_dirty_re    = 1'b1;
+            dc_dirty_raddr = mem_span_pa2[8:0];
+        end else if (mm_st == MM_SYNC_TAG) begin
             dc_dirty_re    = 1'b1;
             dc_dirty_raddr = sync_set;
         end else if (mm_st == MM_DC_REDO) begin
@@ -2780,7 +2819,9 @@ module gekko_cpu
                 wb_buf_v[i]        <= 1'b0;
                 wb_buf_pa[i]       <= 20'd0;
                 wb_buf_inval_l2[i] <= 1'b0;
+                wb_buf_cancel[i]   <= 1'b0;
             end
+            mm_evict_cancel <= 1'b0;
             wb_buf_head   <= 1'b0;
             wb_buf_tail   <= 1'b0;
             wb_buf_cnt    <= 2'd0;
@@ -2888,7 +2929,9 @@ module gekko_cpu
             if (!fpu_req_hold) fpu_req_valid <= 1'b0;
             fpr_wr_en       <= 1'b0;
             cache_inval_en  <= 1'b0;
-            icbi_req_v      <= 1'b0;
+            // Hold icbi_req_v only if displaced by simultaneous di_ic_inval_en && dma_snoop_en (zero dropped icbi!)
+            if (!(icbi_req_v && di_ic_inval_en && dma_snoop_en))
+                icbi_req_v <= 1'b0;
             mm_multi_gpr_we <= 1'b0;
             ic_lru_we       <= 1'b0;
             dc_lru_we       <= 1'b0;
@@ -3036,11 +3079,15 @@ module gekko_cpu
                 if (reserve_valid && (reserve_addr[24:5] == snp_chk_pa))
                     reserve_valid <= 1'b0;
             end
-            if ((bus_owner == BO_DC_MISS || mm_st == MM_DC_COMMIT) && (
-                (snp_issue_v    && !snp_issue_ic_only && (snp_issue_pa  == dc_fill_pa[24:5])) ||
-                (snp_chk_v      && !snp_chk_ic_only   && (snp_chk_pa    == dc_fill_pa[24:5])) ||
-                (snp_dc_inv_any && (snp_dc_inv_pa == dc_fill_pa[24:5]))))
+            if ((bus_owner == BO_DC_MISS || mm_st == MM_DC_COMMIT) && dc_snoop_active_pa(dc_fill_pa[24:5]))
                 dc_fill_cancel <= 1'b1;
+            // Cancel in-flight dirty victim eviction & queued WB buffer entries superseded by DMA/DI snoops!
+            if ((mm_st == MM_EVICT_RD || mm_st == MM_FLUSH_RD || mm_st == MM_SYNC_RD) && dc_snoop_active_pa(mm_evict_pa))
+                mm_evict_cancel <= 1'b1;
+            for (i = 0; i < 2; i = i + 1) begin
+                if (wb_buf_v[i] && dc_snoop_active_pa(wb_buf_pa[i]))
+                    wb_buf_cancel[i] <= 1'b1;
+            end
 
             // Track burst beats during active I$ / D$ fills (victim already invalidated at fill launch!)
             if (ic_burst_wr_now) begin
@@ -3062,13 +3109,24 @@ module gekko_cpu
                 wb_force_drain = wb_buf_full ||
                                  (mm_dc_bus_req && mm_dc_bus_we && !mm_dc_bus_cached) ||
                                  (mm_dc_bus_req && wb_cam_hit(mm_dc_bus_addr[24:5], wb_buf_v[0], wb_buf_pa[0], wb_buf_v[1], wb_buf_pa[1])) ||
+                                 (mm_dc_bus_req && !mm_dc_bus_cached && wb_cam_hit(mm_dc_bus_addr[24:5] + 20'd1, wb_buf_v[0], wb_buf_pa[0], wb_buf_v[1], wb_buf_pa[1])) ||
                                  (ic_miss_req   && wb_cam_hit(ic_miss_pa[24:5],     wb_buf_v[0], wb_buf_pa[0], wb_buf_v[1], wb_buf_pa[1])) ||
                                  (mm_st == MM_SYNC_TAG || mm_st == MM_SYNC_CHK || mm_st == MM_SYNC_RD ||
                                   mm_st == MM_SYNC_WAIT || mm_st == MM_LC_DMA_FLUSH);
 
                 case (bus_owner)
                     BO_IDLE: begin
-                        if (wb_force_drain && !wb_buf_empty) begin
+                        if (!wb_buf_empty && (wb_buf_cancel[wb_buf_head] || dc_snoop_active_pa(wb_buf_pa[wb_buf_head]))) begin
+                            // Drop superseded WB entry immediately without overwriting fresh DMA/DI data in DDR4!
+                            wb_buf_v[wb_buf_head]      <= 1'b0;
+                            wb_buf_cancel[wb_buf_head] <= 1'b0;
+                            if (wb_buf_inval_l2[wb_buf_head]) begin
+                                cache_inval_en   <= 1'b1;
+                                cache_inval_addr <= {wb_buf_pa[wb_buf_head], 5'b00000};
+                            end
+                            wb_buf_head <= ~wb_buf_head;
+                            wb_pop_now   = 1'b1;
+                        end else if (wb_force_drain && !wb_buf_empty) begin
                             bus_owner     <= BO_WB;
                             wb_drain_widx <= 3'd7;
                             bus_req       <= 1'b1;
@@ -3121,10 +3179,11 @@ module gekko_cpu
 
                     BO_WB: begin
                         if (bus_ready) begin
-                            if (wb_drain_widx == 3'd0) begin
+                            if (wb_drain_widx == 3'd0 || wb_buf_cancel[wb_buf_head] || dc_snoop_active_pa(wb_buf_pa[wb_buf_head])) begin
                                 bus_req   <= 1'b0;
                                 bus_owner <= BO_IDLE;
-                                wb_buf_v[wb_buf_head] <= 1'b0;
+                                wb_buf_v[wb_buf_head]      <= 1'b0;
+                                wb_buf_cancel[wb_buf_head] <= 1'b0;
                                 if (wb_buf_inval_l2[wb_buf_head]) begin
                                     cache_inval_en   <= 1'b1;
                                     cache_inval_addr <= {wb_buf_pa[wb_buf_head], 5'b00000};
@@ -3156,24 +3215,37 @@ module gekko_cpu
                             end
                             ic_miss_active <= 1'b0;
                             if (!ic_miss_flushed && !ex_flush_fe && !irq_drain && !irq_pending) begin
-                                if (!fe_blocked) begin
-                                    id_v           <= 1'b1;
-                                    id_pc          <= ic_miss_pc;
-                                    id_insn        <= bus_rdata;
-                                    id_pred_taken  <= ic_miss_pred_taken;
-                                    id_pred_hit    <= ic_miss_pred_hit;
-                                    id_pred_cnt    <= ic_miss_pred_cnt;
-                                    id_pred_target <= ic_miss_pred_target;
+                                logic ic_rdata_stale;
+                                ic_rdata_stale = ic_fill_cancel || cache_inval_all || ic_clear_all ||
+                                                 (ic_fill_cached && is_mem1_pa(ic_fill_pa) && (ic_fill_seen != 4'b1111)) ||
+                                                 (snp_issue_v    && (snp_issue_pa  == ic_fill_pa[24:5])) ||
+                                                 (snp_chk_v      && (snp_chk_pa    == ic_fill_pa[24:5])) ||
+                                                 (snp_ic_inv_any && (snp_ic_inv_pa == ic_fill_pa[24:5])) ||
+                                                 (dma_snoop_en   && (dma_snoop_addr[24:5] == ic_fill_pa[24:5])) ||
+                                                 (di_ic_inval_en && (di_ic_inval_addr     == ic_fill_pa[24:5]));
+                                if (ic_rdata_stale) begin
+                                    // Snoop/DI/icbi invalidated in-flight I$ fill -> re-fetch fresh instruction!
+                                    pc_fetch <= ic_miss_pc;
                                 end else begin
-                                    if_skid_v           <= 1'b1;
-                                    if_skid_pc          <= ic_miss_pc;
-                                    if_skid_insn        <= bus_rdata;
-                                    if_skid_pred_taken  <= ic_miss_pred_taken;
-                                    if_skid_pred_hit    <= ic_miss_pred_hit;
-                                    if_skid_pred_cnt    <= ic_miss_pred_cnt;
-                                    if_skid_pred_target <= ic_miss_pred_target;
+                                    if (!fe_blocked) begin
+                                        id_v           <= 1'b1;
+                                        id_pc          <= ic_miss_pc;
+                                        id_insn        <= bus_rdata;
+                                        id_pred_taken  <= ic_miss_pred_taken;
+                                        id_pred_hit    <= ic_miss_pred_hit;
+                                        id_pred_cnt    <= ic_miss_pred_cnt;
+                                        id_pred_target <= ic_miss_pred_target;
+                                    end else begin
+                                        if_skid_v           <= 1'b1;
+                                        if_skid_pc          <= ic_miss_pc;
+                                        if_skid_insn        <= bus_rdata;
+                                        if_skid_pred_taken  <= ic_miss_pred_taken;
+                                        if_skid_pred_hit    <= ic_miss_pred_hit;
+                                        if_skid_pred_cnt    <= ic_miss_pred_cnt;
+                                        if_skid_pred_target <= ic_miss_pred_target;
+                                    end
+                                    pc_fetch <= ic_miss_pred_taken ? ic_miss_pred_target : (ic_miss_pc + 32'd4);
                                 end
-                                pc_fetch <= ic_miss_pred_taken ? ic_miss_pred_target : (ic_miss_pc + 32'd4);
                             end
                             ic_miss_flushed <= 1'b0;
                         end
@@ -3421,14 +3493,28 @@ module gekko_cpu
                                                 mm_st            <= MM_DC_FILL;
                                             end
                                         end else begin
-                                            // True uncached / MMIO / EFB / spans_dw load -> bus
-                                            mm_dc_bus_req    <= 1'b1;
-                                            mm_dc_bus_we     <= 1'b0;
-                                            mm_dc_bus_burst  <= 1'b0;
-                                            mm_dc_bus_cached <= 1'b0;
-                                            mm_dc_bus_size   <= mem_sz;
-                                            mm_dc_bus_addr   <= mem_pa;
-                                            mm_st            <= MM_BUS_WAIT;
+                                            // True uncached / MMIO / EFB / spans_dw load: flush dirty WB L1 D$ line(s) first!
+                                            if ((mem_is_mem1_cached && mem_spans_dw) && (unc_st_dirty0 || unc_st_dirty1)) begin
+                                                mm_way            <= unc_st_dirty1;
+                                                mm_evict_pa       <= mem_pa[24:5];
+                                                mm_evict_inval_l2 <= 1'b0;
+                                                mm_after_evict    <= 2'd3;
+                                                mm_split_hi       <= 1'b0;
+                                                mm_beat           <= 3'd0;
+                                                mm_st             <= MM_EVICT_RD;
+                                            end else if ((mem_is_mem1_cached && mem_spans_dw) && mem_span_cross) begin
+                                                mm_split_hi <= 1'b1;
+                                                mm_beat     <= 3'd0;
+                                                mm_st       <= MM_SPAN_CHK;
+                                            end else begin
+                                                mm_dc_bus_req    <= 1'b1;
+                                                mm_dc_bus_we     <= 1'b0;
+                                                mm_dc_bus_burst  <= 1'b0;
+                                                mm_dc_bus_cached <= 1'b0;
+                                                mm_dc_bus_size   <= mem_sz;
+                                                mm_dc_bus_addr   <= mem_pa;
+                                                mm_st            <= MM_BUS_WAIT;
+                                            end
                                         end
                                     end
                                 end
@@ -3554,20 +3640,36 @@ module gekko_cpu
                                             end
                                         end
                                     end else begin
-                                        // Uncached / MMIO / EFB / spans_dw store -> bus
-                                        if (unc_st_hit_w0 || unc_st_hit_w1) begin
-                                            mm_tag_inval_w0  <= unc_st_hit_w0;
-                                            mm_tag_inval_w1  <= unc_st_hit_w1;
-                                            mm_tag_inval_set <= mem_pa[13:5];
+                                        // Uncached / MMIO / EFB / spans_dw store: NEVER discard dirty L1 D$ line without writeback!
+                                        if (unc_st_dirty0 || unc_st_dirty1) begin
+                                            mm_way            <= unc_st_dirty1;
+                                            mm_evict_pa       <= mem_pa[24:5];
+                                            mm_evict_inval_l2 <= 1'b0;
+                                            mm_after_evict    <= 2'd3;
+                                            mm_split_hi       <= 1'b0;
+                                            mm_beat           <= 3'd0;
+                                            mm_st             <= MM_EVICT_RD;
+                                        end else begin
+                                            if (unc_st_hit_w0 || unc_st_hit_w1) begin
+                                                mm_tag_inval_w0  <= unc_st_hit_w0;
+                                                mm_tag_inval_w1  <= unc_st_hit_w1;
+                                                mm_tag_inval_set <= mem_pa[13:5];
+                                            end
+                                            if (is_mem1_pa(mem_pa) && (mem_spans_dw || (mem_is_fp && mem_is_fp64)) && mem_span_cross) begin
+                                                mm_split_hi <= 1'b1;
+                                                mm_beat     <= 3'd0;
+                                                mm_st       <= MM_SPAN_CHK;
+                                            end else begin
+                                                mm_dc_bus_req    <= 1'b1;
+                                                mm_dc_bus_we     <= 1'b1;
+                                                mm_dc_bus_burst  <= 1'b0;
+                                                mm_dc_bus_cached <= 1'b0;
+                                                mm_dc_bus_size   <= mem_sz;
+                                                mm_dc_bus_addr   <= mem_pa;
+                                                mm_dc_bus_wdata  <= mem_wval;
+                                                mm_st            <= MM_BUS_WAIT;
+                                            end
                                         end
-                                        mm_dc_bus_req    <= 1'b1;
-                                        mm_dc_bus_we     <= 1'b1;
-                                        mm_dc_bus_burst  <= 1'b0;
-                                        mm_dc_bus_cached <= 1'b0;
-                                        mm_dc_bus_size   <= mem_sz;
-                                        mm_dc_bus_addr   <= mem_pa;
-                                        mm_dc_bus_wdata  <= mem_wval;
-                                        mm_st            <= MM_BUS_WAIT;
                                     end
                                 end
 
@@ -3634,6 +3736,10 @@ module gekko_cpu
                                                 multi_cached  <= 1'b0;
                                                 mm_st         <= MM_MULTI;
                                             end else if (mem_is_mem1_cached) begin
+                                                if (wb_cam_hit(mem_pa[24:5], wb_buf_v[0], wb_buf_pa[0], wb_buf_v[1], wb_buf_pa[1])) begin
+                                                    // Wait for older dirty eviction of same line to drain before dcbz allocates zeros
+                                                    mm_st <= MM_DC_REDO;
+                                                end else
                                                 // Allocate/overwrite 32B line with zeros directly in L1 D$ (dirty=1, 0 DDR4 AR!)
                                                 if (mem_dc_hit) begin
                                                     mm_way  <= mem_hit_way;
@@ -3747,19 +3853,46 @@ module gekko_cpu
                     // ---------------------------------------------------------
                     MM_EVICT_RD: begin
                         if (mm_beat == 3'd0) begin
+                            if (dc_snoop_active_pa(mm_evict_pa)) mm_evict_cancel <= 1'b1;
                             if (!wb_buf_full) mm_beat <= 3'd1;
                         end else if (mm_beat == 3'd4) begin
-                            wb_buf_v[wb_buf_tail]        <= 1'b1;
-                            wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
-                            wb_buf_inval_l2[wb_buf_tail] <= 1'b0;
-                            wb_buf_tail <= ~wb_buf_tail;
-                            wb_push_now  = 1'b1;
+                            if (!mm_evict_cancel && !dc_snoop_active_pa(mm_evict_pa)) begin
+                                wb_buf_v[wb_buf_tail]        <= 1'b1;
+                                wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
+                                wb_buf_inval_l2[wb_buf_tail] <= 1'b0;
+                                wb_buf_cancel[wb_buf_tail]   <= 1'b0;
+                                wb_buf_tail <= ~wb_buf_tail;
+                                wb_push_now  = 1'b1;
+                            end
+                            mm_evict_cancel <= 1'b0;
                             dc_dirty_wr_we   <= mm_way ? 2'b10 : 2'b01;
                             dc_dirty_wr_addr <= mm_evict_pa[13:5];
                             dc_dirty_wr_data <= 16'd0;
                             if (mm_after_evict == 2'd1) begin
                                 mm_beat <= 3'd0;
                                 mm_st   <= MM_DCBZ_ZERO;
+                            end else if (mm_after_evict == 2'd3) begin
+                                // Completed dirty flush for spans_dw / uncached-alias access
+                                if (mem_cls == CLS_STORE) begin
+                                    mm_tag_inval_w0  <= (mm_way == 1'b0);
+                                    mm_tag_inval_w1  <= (mm_way == 1'b1);
+                                    mm_tag_inval_set <= mm_evict_pa[13:5];
+                                end
+                                if (!mm_split_hi && mem_span_cross && (mem_spans_dw || (mem_is_fp && mem_is_fp64))) begin
+                                    mm_split_hi <= 1'b1;
+                                    mm_beat     <= 3'd0;
+                                    mm_st       <= MM_SPAN_CHK;
+                                end else begin
+                                    mm_split_hi      <= 1'b0;
+                                    mm_dc_bus_req    <= 1'b1;
+                                    mm_dc_bus_we     <= (mem_cls == CLS_STORE);
+                                    mm_dc_bus_burst  <= 1'b0;
+                                    mm_dc_bus_cached <= 1'b0;
+                                    mm_dc_bus_size   <= mem_sz;
+                                    mm_dc_bus_addr   <= mem_pa;
+                                    mm_dc_bus_wdata  <= mem_wval;
+                                    mm_st            <= MM_BUS_WAIT;
+                                end
                             end else begin
                                 mm_tag_inval_w0  <= (mm_way == 1'b0);
                                 mm_tag_inval_w1  <= (mm_way == 1'b1);
@@ -3782,13 +3915,21 @@ module gekko_cpu
                     // ---------------------------------------------------------
                     MM_FLUSH_RD: begin
                         if (mm_beat == 3'd0) begin
+                            if (dc_snoop_active_pa(mm_evict_pa)) mm_evict_cancel <= 1'b1;
                             if (!wb_buf_full) mm_beat <= 3'd1;
                         end else if (mm_beat == 3'd4) begin
-                            wb_buf_v[wb_buf_tail]        <= 1'b1;
-                            wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
-                            wb_buf_inval_l2[wb_buf_tail] <= mm_evict_inval_l2;
-                            wb_buf_tail <= ~wb_buf_tail;
-                            wb_push_now  = 1'b1;
+                            if (!mm_evict_cancel && !dc_snoop_active_pa(mm_evict_pa)) begin
+                                wb_buf_v[wb_buf_tail]        <= 1'b1;
+                                wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
+                                wb_buf_inval_l2[wb_buf_tail] <= mm_evict_inval_l2;
+                                wb_buf_cancel[wb_buf_tail]   <= 1'b0;
+                                wb_buf_tail <= ~wb_buf_tail;
+                                wb_push_now  = 1'b1;
+                            end else if (mm_evict_inval_l2) begin
+                                cache_inval_en   <= 1'b1;
+                                cache_inval_addr <= {mm_evict_pa, 5'b00000};
+                            end
+                            mm_evict_cancel <= 1'b0;
                             dc_dirty_wr_we   <= mm_way ? 2'b10 : 2'b01;
                             dc_dirty_wr_addr <= mm_evict_pa[13:5];
                             dc_dirty_wr_data <= 16'd0;
@@ -3830,6 +3971,37 @@ module gekko_cpu
                             dc_lru_waddr <= dc_fill_pa[13:5];
                             dc_lru_wdata <= ~dc_fill_way;
                             mm_st        <= MM_DC_REDO;
+                        end
+                    end
+
+                    MM_SPAN_CHK: begin
+                        // Probe/flush/invalidate 2nd 32B line (mem_pa[24:5] + 1) for cross-line spans_dw / uncached ops
+                        if (!mm_beat[0]) begin
+                            if (dc_scrub_done && !snp_dc_inv_any && !mm_tag_inval_any)
+                                mm_beat <= 3'd1;
+                        end else if (span2_dirty0 || span2_dirty1) begin
+                            mm_way            <= span2_dirty1;
+                            mm_evict_pa       <= mem_span_pa2;
+                            mm_evict_inval_l2 <= 1'b0;
+                            mm_after_evict    <= 2'd3;
+                            mm_split_hi       <= 1'b1;
+                            mm_beat           <= 3'd0;
+                            mm_st             <= MM_EVICT_RD;
+                        end else begin
+                            if (mem_cls == CLS_STORE && (span2_hit_w0 || span2_hit_w1)) begin
+                                mm_tag_inval_w0  <= span2_hit_w0;
+                                mm_tag_inval_w1  <= span2_hit_w1;
+                                mm_tag_inval_set <= mem_span_pa2[8:0];
+                            end
+                            mm_split_hi      <= 1'b0;
+                            mm_dc_bus_req    <= 1'b1;
+                            mm_dc_bus_we     <= (mem_cls == CLS_STORE);
+                            mm_dc_bus_burst  <= 1'b0;
+                            mm_dc_bus_cached <= 1'b0;
+                            mm_dc_bus_size   <= mem_sz;
+                            mm_dc_bus_addr   <= mem_pa;
+                            mm_dc_bus_wdata  <= mem_wval;
+                            mm_st            <= MM_BUS_WAIT;
                         end
                     end
 
@@ -4074,7 +4246,7 @@ module gekko_cpu
                                 mm_st <= MM_LC_WR_LO;
                             else if (mem_is_wgp)
                                 mm_st <= MM_WGP_WAIT;
-                            else if (mem_is_mem1_cached && !mem_spans_dw)
+                            else if (mem_is_mem1_cached)
                                 mm_st <= MM_DC_REDO;
                             else begin
                                 mm_dc_bus_req    <= 1'b1;
@@ -4536,8 +4708,8 @@ module gekko_cpu
 
                     MM_SYNC_CHK: begin
                         logic w0_d, w1_d;
-                        w0_d = dc_a_v0 && dc_d_dirty0 && !(snp_dc_inv_w0 && (snp_dc_inv_pa[13:5] == sync_set));
-                        w1_d = dc_a_v1 && dc_d_dirty1 && !(snp_dc_inv_w1 && (snp_dc_inv_pa[13:5] == sync_set));
+                        w0_d = dc_a_v0 && dc_d_dirty0 && !dc_snoop_active_pa({dc_t_a_rd0[10:0], sync_set});
+                        w1_d = dc_a_v1 && dc_d_dirty1 && !dc_snoop_active_pa({dc_t_a_rd1[10:0], sync_set});
                         if (w0_d) begin
                             sync_way    <= 1'b0;
                             mm_evict_pa <= {dc_t_a_rd0[10:0], sync_set};
@@ -4562,13 +4734,18 @@ module gekko_cpu
 
                     MM_SYNC_RD: begin
                         if (mm_beat == 3'd0) begin
+                            if (dc_snoop_active_pa(mm_evict_pa)) mm_evict_cancel <= 1'b1;
                             if (!wb_buf_full) mm_beat <= 3'd1;
                         end else if (mm_beat == 3'd4) begin
-                            wb_buf_v[wb_buf_tail]        <= 1'b1;
-                            wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
-                            wb_buf_inval_l2[wb_buf_tail] <= 1'b0; // Keep valid & clean in L1 D$!
-                            wb_buf_tail <= ~wb_buf_tail;
-                            wb_push_now  = 1'b1;
+                            if (!mm_evict_cancel && !dc_snoop_active_pa(mm_evict_pa)) begin
+                                wb_buf_v[wb_buf_tail]        <= 1'b1;
+                                wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
+                                wb_buf_inval_l2[wb_buf_tail] <= 1'b0; // Keep valid & clean in L1 D$!
+                                wb_buf_cancel[wb_buf_tail]   <= 1'b0;
+                                wb_buf_tail <= ~wb_buf_tail;
+                                wb_push_now  = 1'b1;
+                            end
+                            mm_evict_cancel <= 1'b0;
                             dc_dirty_wr_we   <= sync_way ? 2'b10 : 2'b01;
                             dc_dirty_wr_addr <= sync_set;
                             dc_dirty_wr_data <= 16'd0;
@@ -4631,7 +4808,7 @@ module gekko_cpu
                         // Floating-Point Unavailable Exception (0x0800) — does NOT retire!
                         srr0  <= ex_pc;
                         srr1  <= msr & 32'h0000_FF73;
-                        msr   <= msr & 32'h0004_0040;
+                        msr   <= msr & 32'h0000_1040;
                         mem_v <= 1'b0;
                     end else begin
                         // Architectural EX register updates (CR/XER/LR/CTR/SPR/MSR)
@@ -4644,7 +4821,7 @@ module gekko_cpu
                         if (ex_is_sc) begin
                             srr0 <= ex_pc + 32'd4;
                             srr1 <= msr & 32'h0000_FF73;
-                            msr  <= msr & 32'h0004_0040;
+                            msr  <= msr & 32'h0000_1040;
                         end else if (ex_is_rfi) begin
                             msr  <= (msr & ~32'h0000_FF73) | (srr1 & 32'h0000_FF73);
                         end else if (ex_is_mtmsr) begin
@@ -4744,7 +4921,10 @@ module gekko_cpu
                         mem_sign_ext       <= ex_sign_ext;
                         mem_bswap          <= ex_bswap;
                         mem_sz             <= ex_mem_sz;
-                        mem_spans_dw       <= ({1'b0, ex_pa[2:0]} + {1'b0, ex_mem_sz}) > 4'd8;
+                        // Also treat 2-element FP/PSQ accesses whose 2nd element spans 8B as mem_spans_dw (avoids mod-8 wrap in MM_DC_SPLIT_HI!)
+                        mem_spans_dw       <= (({1'b0, ex_pa[2:0]} + {1'b0, ex_mem_sz}) > 4'd8) ||
+                                              (ex_is_fp_mem && ex_is_fp64 &&
+                                               (({1'b0, (ex_pa[2:0] + ex_mem_sz)} + {1'b0, ex_mem_sz}) > 4'd8));
                         mem_is_halt        <= ex_is_halt_op;
                         mem_is_sync        <= ex_is_sync_op;
                         mem_is_eieio       <= ex_is_eieio_op;
@@ -4945,14 +5125,14 @@ module gekko_cpu
                     if (irq_take_ext) begin
                         srr0         <= arch_next_pc;
                         srr1         <= msr & 32'h0000_FF73;
-                        msr          <= msr & 32'h0004_0040;
+                        msr          <= msr & 32'h0000_1040;
                         pc_fetch     <= msr[6] ? 32'hFFF0_0500 : 32'h0000_0500;
                         arch_next_pc <= msr[6] ? 32'hFFF0_0500 : 32'h0000_0500;
                     end else if (irq_take_dec) begin
                         dec_pending  <= 1'b0;
                         srr0         <= arch_next_pc;
                         srr1         <= msr & 32'h0000_FF73;
-                        msr          <= msr & 32'h0004_0040;
+                        msr          <= msr & 32'h0000_1040;
                         pc_fetch     <= msr[6] ? 32'hFFF0_0900 : 32'h0000_0900;
                         arch_next_pc <= msr[6] ? 32'hFFF0_0900 : 32'h0000_0900;
                     end else begin

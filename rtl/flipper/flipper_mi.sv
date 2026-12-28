@@ -383,7 +383,17 @@ module flipper_mi #(
     axi_st_t     cpu_st, gx_st, dma_st;
     logic [3:0]  gx_b_cnt;  // Up to 8 outstanding posted writes on HP2!
     logic [3:0]  gx_snoop_pend_cnt;
-    wire         dma_wr_outstanding = (dma_st == A_AW_W) || (dma_st == A_B);
+    logic        dma_snoop_pulse;
+    logic [1:0]  dma_snoop_hold; // Delays MEM1 dma_ready 2 cyc so l2_snoop_inval enters L1/L2 before peripheral IRQ!
+    wire         dma_wr_outstanding = (dma_st == A_AW_W) || (dma_st == A_B) ||
+                                      dma_snoop_pulse || (dma_snoop_hold != 2'd0) || l2_snoop_inval;
+    // MI-1: 32B-line CAM state for HP2 (GX) and HP3 (DMA) cross-port hazard checks
+    logic [7:0]  gx_wr_cam_v;
+    logic [21:0] gx_b_meta_addr  [0:7]; // PA[24:3] (8-byte slot base; [21:2] = PA[24:5])
+    logic [24:0] gx_lat_addr;
+    logic        gx_lat_split;
+    logic        dma_lat_split;
+    logic [24:0] dma_snoop_addr_r;
     logic [24:0] cpu_lat_addr;
     logic [2:0]  cpu_lat_size;
     logic [31:0] cpu_lat_wdata;
@@ -417,6 +427,87 @@ module flipper_mi #(
     end
 
     assign m_axi_bready       = 1'b1; // Always ready to retire pipelined write responses
+    // MI-1: 32B-line Address-CAM cross-port hazard functions (exact RAW/WAW ordering without global stalls!)
+    wire [24:0] cpu_lat_next8 = cpu_lat_addr + 25'd8;
+    wire [24:0] gx_lat_next8  = gx_lat_addr  + 25'd8;
+    wire [25:0] dma_lat_next8 = dma_lat_addr + 26'd8;
+
+    function automatic logic gx_wr_haz_line(input logic [19:0] p0, input logic is_sp, input logic [19:0] p1);
+        logic h;
+        h = 1'b0;
+        for (int gi = 0; gi < 8; gi = gi + 1) begin
+            if (gx_wr_cam_v[gi] && ((gx_b_meta_addr[gi][21:2] == p0) || (is_sp && (gx_b_meta_addr[gi][21:2] == p1))))
+                h = 1'b1;
+        end
+        if (gx_st == A_AW_W) begin
+            if ((gx_lat_addr[24:5] == p0) || (is_sp && (gx_lat_addr[24:5] == p1))) h = 1'b1;
+            if (gx_lat_split && ((gx_lat_next8[24:5] == p0) || (is_sp && (gx_lat_next8[24:5] == p1)))) h = 1'b1;
+        end
+        if (l2_snoop_inval && ((l2_snoop_addr[24:5] == p0) || (is_sp && (l2_snoop_addr[24:5] == p1))))
+            h = 1'b1;
+        return h;
+    endfunction
+
+    function automatic logic dma_wr_haz_line(input logic [19:0] p0, input logic is_sp, input logic [19:0] p1);
+        logic h;
+        h = 1'b0;
+        if (((dma_st == A_AW_W) || (dma_st == A_B)) && !dma_lat_addr[25]) begin
+            if ((dma_lat_addr[24:5] == p0) || (is_sp && (dma_lat_addr[24:5] == p1))) h = 1'b1;
+            if (dma_lat_split && ((dma_lat_next8[24:5] == p0) || (is_sp && (dma_lat_next8[24:5] == p1)))) h = 1'b1;
+        end
+        if (dma_snoop_pulse || (dma_snoop_hold != 2'd0)) begin
+            if ((dma_snoop_addr_r[24:5] == p0) || (is_sp && (dma_snoop_addr_r[24:5] == p1))) h = 1'b1;
+        end
+        if (l2_snoop_inval && ((l2_snoop_addr[24:5] == p0) || (is_sp && (l2_snoop_addr[24:5] == p1))))
+            h = 1'b1;
+        return h;
+    endfunction
+
+    wire [4:0] gx_meta_used    = {1'b0, gx_b_cnt} + {1'b0, gx_snoop_pend_cnt};
+    wire       cpu_wr_is_split = ({1'b0, cpu_addr[2:0]} + {1'b0, cpu_size}) > 4'd8;
+    wire       cpu_xport_haz   = gx_wr_haz_line(cpu_addr[24:5], cpu_rd_is_split, cpu_rd_next8[24:5]) ||
+                                 dma_wr_haz_line(cpu_addr[24:5], cpu_rd_is_split, cpu_rd_next8[24:5]);
+    wire       cpu_wr_launch   = (cpu_st == A_IDLE) && !axi_quiesce && cpu_req && !cpu_ready && cpu_we &&
+                                 (cpu_b_cnt < (cpu_wr_is_split ? 4'd7 : 4'd8)) && !cpu_xport_haz;
+
+    function automatic logic cpu_wr_haz_line(input logic [19:0] p0, input logic is_sp, input logic [19:0] p1);
+        logic h;
+        h = 1'b0;
+        for (int ci = 0; ci < 8; ci = ci + 1) begin
+            if (cpu_wr_cam_v[ci] && ((cpu_wr_cam_line[ci] == p0) || (is_sp && (cpu_wr_cam_line[ci] == p1))))
+                h = 1'b1;
+        end
+        if (cpu_st == A_AW_W) begin
+            if ((cpu_lat_addr[24:5] == p0) || (is_sp && (cpu_lat_addr[24:5] == p1))) h = 1'b1;
+            if (cpu_lat_split && ((cpu_lat_next8[24:5] == p0) || (is_sp && (cpu_lat_next8[24:5] == p1)))) h = 1'b1;
+        end
+        if (cpu_wr_launch) begin
+            if ((cpu_addr[24:5] == p0) || (is_sp && (cpu_addr[24:5] == p1))) h = 1'b1;
+            if (cpu_wr_is_split && ((cpu_rd_next8[24:5] == p0) || (is_sp && (cpu_rd_next8[24:5] == p1)))) h = 1'b1;
+        end
+        return h;
+    endfunction
+
+    wire        vi_is_split     = ({1'b0, vi_addr[2:0]} + 4'd4) > 4'd8;
+    wire [24:0] vi_next8        = vi_addr + 25'd8;
+    wire        vi_xport_haz    = cpu_wr_haz_line(vi_addr[24:5], vi_is_split, vi_next8[24:5]) ||
+                                  dma_wr_haz_line(vi_addr[24:5], vi_is_split, vi_next8[24:5]);
+
+    wire        gx_wr_is_burst  = gx_we && gx_burst && (gx_addr[4:0] == 5'd0);
+    wire        gx_wr_is_split  = !gx_wr_is_burst && (({1'b0, gx_addr[2:0]} + 4'd4) > 4'd8);
+    wire [24:0] gx_next8        = gx_addr + 25'd8;
+    wire        gx_xport_haz    = cpu_wr_haz_line(gx_addr[24:5], gx_wr_is_split, gx_next8[24:5]) ||
+                                  dma_wr_haz_line(gx_addr[24:5], gx_wr_is_split, gx_next8[24:5]);
+
+    wire        gx_rd_is_burst  = gx_rd_burst && (gx_rd_addr[4:0] == 5'd0);
+    wire        gx_rd_is_split  = !gx_rd_is_burst && (({1'b0, gx_rd_addr[2:0]} + {1'b0, gx_rd_size}) > 4'd8);
+    wire [24:0] gx_rd_next8     = gx_rd_addr + 25'd8;
+    wire        gx_rd_xport_haz = cpu_wr_haz_line(gx_rd_addr[24:5], gx_rd_is_split, gx_rd_next8[24:5]) ||
+                                  dma_wr_haz_line(gx_rd_addr[24:5], gx_rd_is_split, gx_rd_next8[24:5]);
+
+    wire        gx_wr_launch    = (gx_st == A_IDLE) && !axi_quiesce && !(vi_req && !vi_ready && (gx_b_cnt == 4'd0) && !vi_xport_haz) &&
+                                  gx_req && !gx_ready && gx_we &&
+                                  (gx_meta_used < (gx_wr_is_split ? 5'd7 : 5'd8)) && !gx_xport_haz;
     assign cpu_wr_outstanding = (cpu_b_cnt != 4'd0) || (cpu_st == A_AW_W);
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -468,7 +559,7 @@ module flipper_mi #(
                         is_split_w = ({1'b0, cpu_addr[2:0]} + {1'b0, cpu_size}) > 4'd8;
                         if (cpu_we) begin
                             // Pipelined write accept: allow up to 8 outstanding BVALIDs (7 if split)
-                            if ((cpu_b_cnt < (is_split_w ? 4'd7 : 4'd8)) && !gx_wr_outstanding && !dma_wr_outstanding) begin
+                            if ((cpu_b_cnt < (is_split_w ? 4'd7 : 4'd8)) && !cpu_xport_haz) begin
                                 cpu_lat_addr  <= cpu_addr;
                                 cpu_lat_size  <= cpu_size;
                                 cpu_lat_wdata <= cpu_wdata;
@@ -486,7 +577,7 @@ module flipper_mi #(
                             end
                         end else begin
                             // Address-CAM RAW hazard check: only wait if read overlaps an outstanding HP0 write line!
-                            if (!cpu_raw_hazard && !gx_wr_outstanding && !dma_wr_outstanding) begin
+                            if (!cpu_raw_hazard && !cpu_xport_haz) begin
                                 cpu_lat_addr  <= cpu_addr;
                                 cpu_lat_size  <= cpu_size;
                                 cpu_lat_split <= is_split_w;
@@ -619,14 +710,13 @@ module flipper_mi #(
     endfunction
 
     logic [1:0]   gx_master; // 0=VI, 1=GX_COPY/WGP, 2=GX_RD
-    logic [24:0]  gx_lat_addr;
     logic [2:0]   gx_lat_size;
     logic [31:0]  gx_lat_wdata;
     logic [255:0] gx_lat_w256;
     logic         gx_lat_burst;
     logic         gx_lat_snoop;
     logic [1:0]   gx_w_beat, gx_r_beat;
-    logic         gx_lat_split, gx_beat2;
+    logic         gx_beat2;
     logic [63:0]  gx_beat1_rdata;
     logic         gx_aw_done, gx_w_done;
     logic [127:0] gx_w128;
@@ -636,14 +726,14 @@ module flipper_mi #(
     // 8-entry commit-snoop metadata FIFO for C1 (fires L2 snoops ONLY after BVALID!)
     logic        gx_b_meta_snoop [0:7];
     logic        gx_b_meta_burst [0:7];
-    logic [21:0] gx_b_meta_addr  [0:7]; // PA[24:3] (8-byte slot base)
     logic [2:0]  gx_b_wptr, gx_b_sptr;
     logic [1:0]  gx_snoop_sub;          // 0..3 sub-slot index for 32B burst snoop
 
     assign m_axi_gx_bready   = 1'b1; // Always ready to retire posted HP2 BVALID asynchronously!
-    assign gx_wr_outstanding = (gx_b_cnt != 4'd0) || (gx_snoop_pend_cnt != 4'd0) || (gx_st == A_AW_W);
+    assign gx_wr_outstanding = (gx_b_cnt != 4'd0) || (gx_snoop_pend_cnt != 4'd0) || (gx_st == A_AW_W) || l2_snoop_inval;
+    wire   gx_entry_done_w   = !dma_snoop_pulse && (gx_snoop_pend_cnt != 4'd0) && (!gx_b_meta_snoop[gx_b_sptr] || !gx_b_meta_burst[gx_b_sptr] || (gx_snoop_sub == 2'd3));
 
-    wire [4:0] gx_meta_used = {1'b0, gx_b_cnt} + {1'b0, gx_snoop_pend_cnt};
+
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -664,6 +754,7 @@ module flipper_mi #(
             gx_w_done         <= 1'b0;
             gx_b_cnt          <= 4'd0;
             gx_b_wptr         <= 3'd0;
+            gx_wr_cam_v       <= 8'd0;
             for (int m = 0; m < 8; m = m + 1) begin
                 gx_b_meta_snoop[m] <= 1'b0;
                 gx_b_meta_burst[m] <= 1'b0;
@@ -699,7 +790,7 @@ module flipper_mi #(
             case (gx_st)
                 A_IDLE: begin
                     gx_beat2 <= 1'b0;
-                    if (!axi_quiesce && vi_req && !vi_ready && (gx_b_cnt == 4'd0) && !cpu_wr_outstanding && !dma_wr_outstanding) begin
+                    if (!axi_quiesce && vi_req && !vi_ready && (gx_b_cnt == 4'd0) && !vi_xport_haz) begin
                         gx_master        <= 2'd0;
                         gx_lat_addr      <= vi_addr;
                         gx_lat_size      <= 3'd4;
@@ -714,7 +805,7 @@ module flipper_mi #(
                         is_burst_w = gx_we && gx_burst && (gx_addr[4:0] == 5'd0);
                         is_split_w = !is_burst_w && (({1'b0, gx_addr[2:0]} + 4'd4) > 4'd8);
                         if (gx_we) begin
-                            if ((gx_meta_used < (is_split_w ? 5'd7 : 5'd8)) && !cpu_wr_outstanding && !dma_wr_outstanding) begin
+                            if ((gx_meta_used < (is_split_w ? 5'd7 : 5'd8)) && !gx_xport_haz) begin
                                 gx_master       <= 2'd1;
                                 gx_lat_addr     <= gx_addr;
                                 gx_lat_size     <= 3'd4;
@@ -747,7 +838,7 @@ module flipper_mi #(
                                 end
                                 gx_st <= A_AW_W;
                             end
-                        end else if ((gx_b_cnt == 4'd0) && !cpu_wr_outstanding && !dma_wr_outstanding) begin
+                        end else if ((gx_b_cnt == 4'd0) && !gx_xport_haz) begin
                             gx_master        <= 2'd1;
                             gx_lat_addr      <= gx_addr;
                             gx_lat_size      <= 3'd4;
@@ -758,7 +849,7 @@ module flipper_mi #(
                             m_axi_gx_arvalid <= 1'b1;
                             gx_st            <= A_AR;
                         end
-                    end else if (!axi_quiesce && gx_rd_req && !gx_rd_ready && (gx_b_cnt == 4'd0) && !cpu_wr_outstanding && !dma_wr_outstanding) begin
+                    end else if (!axi_quiesce && gx_rd_req && !gx_rd_ready && (gx_b_cnt == 4'd0) && !gx_rd_xport_haz) begin
                         logic is_burst_r, is_split_r;
                         is_burst_r       = gx_rd_burst && (gx_rd_addr[4:0] == 5'd0);
                         is_split_r       = !is_burst_r && (({1'b0, gx_rd_addr[2:0]} + {1'b0, gx_rd_size}) > 4'd8);
@@ -873,6 +964,9 @@ module flipper_mi #(
                 default: gx_st <= A_IDLE;
             endcase
 
+            if (gx_aw_fin_now)   gx_wr_cam_v[gx_b_wptr] <= 1'b1;
+            if (gx_entry_done_w) gx_wr_cam_v[gx_b_sptr] <= 1'b0;
+
             case ({gx_aw_fin_now, gx_b_fin_now})
                 2'b10:   gx_b_cnt <= gx_b_cnt + 4'd1;
                 2'b01:   gx_b_cnt <= gx_b_cnt - 4'd1;
@@ -886,13 +980,11 @@ module flipper_mi #(
     // =========================================================================
     logic [25:0] dma_lat_addr;
     logic [31:0] dma_lat_wdata;
-    logic        dma_lat_split, dma_beat2;
+    logic        dma_beat2;
     logic [63:0] dma_beat1_rdata;
     logic        dma_aw_done, dma_w_done;
     logic [127:0] dma_w128;
     logic [15:0]  dma_s16;
-    logic         dma_snoop_pulse;
-    logic [24:0]  dma_snoop_addr_r;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -916,15 +1008,21 @@ module flipper_mi #(
             dma_ready        <= 1'b0;
             dma_rdata        <= 32'd0;
             dma_snoop_pulse  <= 1'b0;
+            dma_snoop_hold   <= 2'd0;
             dma_snoop_addr_r <= 25'd0;
         end else begin
             dma_ready       <= 1'b0;
             dma_snoop_pulse <= 1'b0;
 
+            if (dma_snoop_hold != 2'd0) begin
+                dma_snoop_hold <= dma_snoop_hold - 2'd1;
+                if (dma_snoop_hold == 2'd1) dma_ready <= 1'b1;
+            end
             case (dma_st)
                 A_IDLE: begin
                     dma_beat2 <= 1'b0;
-                    if (!axi_quiesce && dma_req && !dma_ready && !cpu_wr_outstanding && !gx_wr_outstanding) begin
+                    if (!axi_quiesce && dma_req && !dma_ready && (dma_snoop_hold == 2'd0) &&
+                        (dma_addr[25] || (!cpu_wr_outstanding && !cpu_wr_launch && !gx_wr_outstanding && !gx_wr_launch))) begin
                         dma_lat_addr  <= dma_addr;
                         dma_lat_wdata <= dma_wdata;
                         dma_lat_split <= ({1'b0, dma_addr[2:0]} + 4'd4) > 4'd8;
@@ -1002,8 +1100,11 @@ module flipper_mi #(
                             dma_w_done       <= 1'b0;
                             dma_st           <= A_AW_W;
                         end else begin
-                            dma_ready <= 1'b1;
-                            dma_st    <= A_IDLE;
+                            if (!dma_lat_addr[25])
+                                dma_snoop_hold <= 2'd2; // Emit l2_snoop_inval before dma_ready -> ARINT/EXI/DI IRQ!
+                            else
+                                dma_ready <= 1'b1;
+                            dma_st <= A_IDLE;
                         end
                     end
                 end
@@ -1062,7 +1163,7 @@ module flipper_mi #(
 
     assign axi_idle = (cpu_st == A_IDLE) && (cpu_b_cnt == 4'd0) &&
                       (gx_st  == A_IDLE) && (gx_b_cnt  == 4'd0) && (gx_snoop_pend_cnt == 4'd0) &&
-                      (dma_st == A_IDLE) &&
+                      (dma_st == A_IDLE) && (dma_snoop_hold == 2'd0) && !dma_snoop_pulse && !l2_snoop_inval &&
                       !m_axi_arvalid     && !m_axi_awvalid     && !m_axi_wvalid     &&
                       !m_axi_gx_arvalid  && !m_axi_gx_awvalid  && !m_axi_gx_wvalid  &&
                       !m_axi_dma_arvalid && !m_axi_dma_awvalid && !m_axi_dma_wvalid;
