@@ -329,7 +329,7 @@ module gekko_l2_cache #(
     wire inv32_pending = !inv32_empty || inv32_ovf_sweep || cpu_inval_en;
     wire sweep_pending = di_inv_pend || snoop_ovf_sweep || di_inval_req;
     assign l2_epoch_bump_ovf = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !l2_upd_pend &&
-                               !inv32_pending && !di_inv_pend && snoop_ovf_sweep;
+                               !inv32_pending && !di_inv_pend && !di_inval_req && pw_all_drained && snoop_ovf_sweep;
     wire idle_clear_for_cpu = (st == L2_IDLE) && !rst_bump_pend && !inv32_pending && !sweep_pending;
 
     // Pop 1 entry from inv32_fifo (after PW drain and pipeline idle)
@@ -678,7 +678,7 @@ module gekko_l2_cache #(
             // -----------------------------------------------------------------
             case (st)
                 L2_IDLE: begin
-                    if (!snoop_chk_pend && !l2_upd_pend && inv32_ovf_sweep && pw_all_drained) begin
+                    if (!snoop_chk_pend && !l2_upd_pend && !di_inv_pend && !di_inval_req && inv32_ovf_sweep && pw_all_drained) begin
                         inv32_ovf_sweep <= 1'b0;
                         inv32_cnt       <= 4'd0;
                         inv32_rptr      <= inv32_wptr;
@@ -690,7 +690,7 @@ module gekko_l2_cache #(
                         st              <= L2_DI_INVAL;
                     end else if (inv32_pop) begin
                         st <= L2_IDLE;
-                    end else if (!snoop_chk_pend && !l2_upd_pend && !inv32_pending && pw_all_drained && (di_inv_pend || snoop_ovf_sweep)) begin
+                    end else if (!snoop_chk_pend && !l2_upd_pend && !inv32_pending && !di_inval_req && pw_all_drained && (di_inv_pend || snoop_ovf_sweep)) begin
                         if (!di_inv_pend && snoop_ovf_sweep) begin
                             snoop_ovf_sweep <= 1'b0;
                             snoop_cnt       <= 6'd0;
