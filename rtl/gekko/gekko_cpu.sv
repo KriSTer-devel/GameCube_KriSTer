@@ -3178,7 +3178,7 @@ module gekko_cpu
                             bus_cached <= mm_dc_bus_cached;
                             bus_addr   <= mm_dc_bus_burst ? {mm_dc_bus_addr[31:5], 5'b00000} : mm_dc_bus_addr;
                             bus_wdata  <= mm_dc_bus_wdata;
-                        end else if (ic_miss_req && !ex_flush_fe && !irq_drain && !irq_pending) begin
+                        end else if (ic_miss_req && !ex_flush_fe && !id_static_redir && !irq_drain && !irq_pending) begin
                             bus_owner            <= BO_IC_MISS;
                             ic_fill_way          <= ic_miss_way;
                             ic_fill_pa           <= ic_miss_pa;
@@ -3241,7 +3241,7 @@ module gekko_cpu
                                 ic_lru_wdata <= ~ic_fill_way;
                             end
                             ic_miss_active <= 1'b0;
-                            if (!ic_miss_flushed && !ex_flush_fe && !irq_drain && !irq_pending) begin
+                            if (!ic_miss_flushed && !ex_flush_fe && !id_static_redir && !irq_drain && !irq_pending) begin
                                 logic ic_rdata_stale;
                                 ic_rdata_stale = ic_fill_cancel || cache_inval_all || ic_clear_all ||
                                                  (ic_fill_cached && is_mem1_pa(ic_fill_pa) && (ic_fill_seen != 4'b1111)) ||
