@@ -753,10 +753,14 @@ module gekko_cpu
     // =========================================================================
     // 5. 2-Entry Write-Back Eviction Buffer & Unified Bus Arbiter
     // =========================================================================
+    // GK-4b: 8 x 64-bit 1R1W SDP LUTRAM WB Eviction Buffer (replaces 768 FFs of wb_buf_data + mm_evict_buf!)
     logic        wb_buf_v        [0:1];
     logic [24:5] wb_buf_pa       [0:1];
     logic        wb_buf_inval_l2 [0:1];
-    logic [63:0] wb_buf_data     [0:1][0:3];
+    (* ram_style = "distributed" *) logic [63:0] wb_buf_mem [0:7];
+    initial begin
+        for (int wi = 0; wi < 8; wi = wi + 1) wb_buf_mem[wi] = 64'd0;
+    end
     logic        wb_buf_head, wb_buf_tail;
     logic [1:0]  wb_buf_cnt;
     logic [2:0]  wb_drain_widx;
@@ -791,6 +795,10 @@ module gekko_cpu
     logic [3:0]  dc_fill_seen;
 
     assign bus_is_inst = (bus_owner == BO_IC_MISS);
+
+    wire [2:0]  wb_nx_w  = wb_drain_widx - 3'd1;
+    wire [1:0]  wb_rd_bt = (bus_owner == BO_IDLE) ? 2'd3 : wb_nx_w[2:1];
+    wire [63:0] wb_rd_dw = wb_buf_mem[{wb_buf_head, wb_rd_bt}];
 
     // =========================================================================
     // 6. Pipeline Stage Declarations & Stall / Flush Controls
@@ -930,7 +938,6 @@ module gekko_cpu
     logic [24:5] mm_evict_pa;
     logic        mm_evict_inval_l2;
     logic [1:0]  mm_after_evict; // 0=DC_FILL, 1=DCBZ_ZERO, 2=MULTI_FILL
-    logic [63:0] mm_evict_buf [0:3];
     logic        mm_dc_bus_req, mm_dc_bus_we, mm_dc_bus_burst, mm_dc_bus_cached;
     logic [2:0]  mm_dc_bus_size;
     logic [31:0] mm_dc_bus_addr, mm_dc_bus_wdata;
@@ -2537,6 +2544,15 @@ module gekko_cpu
         end
     end
 
+    // GK-4b: Direct beat-by-beat write into 8x64 SDP LUTRAM wb_buf_mem (reset-free, 0 extra cycles!)
+    wire       wb_evict_wr_en = (mm_st == MM_EVICT_RD || mm_st == MM_FLUSH_RD || mm_st == MM_SYNC_RD) && (mm_beat != 3'd0);
+    wire       wb_evict_way   = (mm_st == MM_SYNC_RD) ? sync_way : mm_way;
+    wire [1:0] wb_evict_bt    = mm_beat[1:0] - 2'd1;
+    always_ff @(posedge clk) begin
+        if (wb_evict_wr_en)
+            wb_buf_mem[{wb_buf_tail, wb_evict_bt}] <= wb_evict_way ? dc_d_rdata1 : dc_d_rdata0;
+    end
+
     // -------------------------------------------------------------------------
     // 16 KB Locked Cache BRAM Control Mux (EX -> MEM 1-cycle hit + Multi/LC-DMA!)
     // -------------------------------------------------------------------------
@@ -2740,7 +2756,6 @@ module gekko_cpu
                 wb_buf_v[i]        <= 1'b0;
                 wb_buf_pa[i]       <= 20'd0;
                 wb_buf_inval_l2[i] <= 1'b0;
-                for (int j = 0; j < 4; j = j + 1) wb_buf_data[i][j] <= 64'd0;
             end
             wb_buf_head   <= 1'b0;
             wb_buf_tail   <= 1'b0;
@@ -2811,7 +2826,6 @@ module gekko_cpu
 
             mm_beat <= 3'd0; mm_way <= 1'b0; mm_evict_pa <= 20'd0; mm_evict_inval_l2 <= 1'b0;
             mm_after_evict <= 2'd0;
-            for (i = 0; i < 4; i = i + 1) mm_evict_buf[i] <= 64'd0;
             mm_dc_bus_req <= 1'b0; mm_dc_bus_we <= 1'b0; mm_dc_bus_burst <= 1'b0;
             mm_dc_bus_cached <= 1'b0; mm_dc_bus_size <= 3'd4;
             mm_dc_bus_addr <= 32'd0; mm_dc_bus_wdata <= 32'd0;
@@ -3027,8 +3041,6 @@ module gekko_cpu
                 case (bus_owner)
                     BO_IDLE: begin
                         if (wb_force_drain && !wb_buf_empty) begin
-                            logic [63:0] dw3;
-                            dw3 = wb_buf_data[wb_buf_head][3];
                             bus_owner     <= BO_WB;
                             wb_drain_widx <= 3'd7;
                             bus_req       <= 1'b1;
@@ -3036,7 +3048,7 @@ module gekko_cpu
                             bus_size      <= 3'd4;
                             bus_cached    <= 1'b1;
                             bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], 3'd7, 2'b00};
-                            bus_wdata     <= {dw3[39:32], dw3[47:40], dw3[55:48], dw3[63:56]};
+                            bus_wdata     <= {wb_rd_dw[39:32], wb_rd_dw[47:40], wb_rd_dw[55:48], wb_rd_dw[63:56]};
                         end else if (mm_dc_bus_req) begin
                             if (mm_dc_bus_burst) begin
                                 bus_owner      <= BO_DC_MISS;
@@ -3068,8 +3080,6 @@ module gekko_cpu
                             bus_addr             <= ic_miss_pa;
                             ic_miss_req          <= 1'b0;
                         end else if (!wb_buf_empty) begin
-                            logic [63:0] dw3;
-                            dw3 = wb_buf_data[wb_buf_head][3];
                             bus_owner     <= BO_WB;
                             wb_drain_widx <= 3'd7;
                             bus_req       <= 1'b1;
@@ -3077,7 +3087,7 @@ module gekko_cpu
                             bus_size      <= 3'd4;
                             bus_cached    <= 1'b1;
                             bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], 3'd7, 2'b00};
-                            bus_wdata     <= {dw3[39:32], dw3[47:40], dw3[55:48], dw3[63:56]};
+                            bus_wdata     <= {wb_rd_dw[39:32], wb_rd_dw[47:40], wb_rd_dw[55:48], wb_rd_dw[63:56]};
                         end
                     end
 
@@ -3094,19 +3104,15 @@ module gekko_cpu
                                 wb_buf_head <= ~wb_buf_head;
                                 wb_pop_now   = 1'b1;
                             end else begin
-                                logic [2:0]  nx_w;
-                                logic [63:0] dw_n;
-                                nx_w          = wb_drain_widx - 3'd1;
-                                dw_n          = wb_buf_data[wb_buf_head][nx_w[2:1]];
-                                wb_drain_widx <= nx_w;
+                                wb_drain_widx <= wb_nx_w;
                                 bus_req       <= 1'b1;
                                 bus_we        <= 1'b1;
                                 bus_size      <= 3'd4;
                                 bus_cached    <= 1'b1;
-                                bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], nx_w, 2'b00};
-                                bus_wdata     <= nx_w[0]
-                                                 ? {dw_n[39:32], dw_n[47:40], dw_n[55:48], dw_n[63:56]}
-                                                 : {dw_n[7:0],   dw_n[15:8],  dw_n[23:16], dw_n[31:24]};
+                                bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], wb_nx_w, 2'b00};
+                                bus_wdata     <= wb_nx_w[0]
+                                                 ? {wb_rd_dw[39:32], wb_rd_dw[47:40], wb_rd_dw[55:48], wb_rd_dw[63:56]}
+                                                 : {wb_rd_dw[7:0],   wb_rd_dw[15:8],  wb_rd_dw[23:16], wb_rd_dw[31:24]};
                             end
                         end
                     end
@@ -3706,40 +3712,34 @@ module gekko_cpu
                     end
 
                     // ---------------------------------------------------------
-                    // Dirty Victim Eviction Read (5 cycles: beats 0..3 read + beat 4 push!)
+                    // Dirty Victim Eviction Read (5 cycles: beats 0..3 stream directly to wb_buf_mem!)
                     // ---------------------------------------------------------
                     MM_EVICT_RD: begin
-                        if (mm_beat == 3'd1 || mm_beat == 3'd2 || mm_beat == 3'd3)
-                            mm_evict_buf[mm_beat[1:0] - 2'd1] <= mm_way ? dc_d_rdata1 : dc_d_rdata0;
-                        if (mm_beat == 3'd4) begin
-                            if (!wb_buf_full) begin
-                                wb_buf_v[wb_buf_tail]        <= 1'b1;
-                                wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
-                                wb_buf_inval_l2[wb_buf_tail] <= 1'b0;
-                                wb_buf_data[wb_buf_tail][0]  <= mm_evict_buf[0];
-                                wb_buf_data[wb_buf_tail][1]  <= mm_evict_buf[1];
-                                wb_buf_data[wb_buf_tail][2]  <= mm_evict_buf[2];
-                                wb_buf_data[wb_buf_tail][3]  <= mm_way ? dc_d_rdata1 : dc_d_rdata0;
-                                wb_buf_tail <= ~wb_buf_tail;
-                                wb_push_now  = 1'b1;
-                                dc_dirty_wr_we   <= mm_way ? 2'b10 : 2'b01;
-                                dc_dirty_wr_addr <= mm_evict_pa[13:5];
-                                dc_dirty_wr_data <= 16'd0;
-                                if (mm_after_evict == 2'd1) begin
-                                    mm_beat <= 3'd0;
-                                    mm_st   <= MM_DCBZ_ZERO;
-                                end else begin
-                                    mm_tag_inval_w0  <= (mm_way == 1'b0);
-                                    mm_tag_inval_w1  <= (mm_way == 1'b1);
-                                    mm_tag_inval_set <= mm_evict_pa[13:5];
-                                    mm_dc_bus_req    <= 1'b1;
-                                    mm_dc_bus_we     <= 1'b0;
-                                    mm_dc_bus_burst  <= 1'b1;
-                                    mm_dc_bus_cached <= 1'b1;
-                                    mm_dc_bus_size   <= 3'd4;
-                                    mm_dc_bus_addr   <= mm_redo_from_multi ? multi_pa : mem_pa;
-                                    mm_st            <= MM_DC_FILL;
-                                end
+                        if (mm_beat == 3'd0) begin
+                            if (!wb_buf_full) mm_beat <= 3'd1;
+                        end else if (mm_beat == 3'd4) begin
+                            wb_buf_v[wb_buf_tail]        <= 1'b1;
+                            wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
+                            wb_buf_inval_l2[wb_buf_tail] <= 1'b0;
+                            wb_buf_tail <= ~wb_buf_tail;
+                            wb_push_now  = 1'b1;
+                            dc_dirty_wr_we   <= mm_way ? 2'b10 : 2'b01;
+                            dc_dirty_wr_addr <= mm_evict_pa[13:5];
+                            dc_dirty_wr_data <= 16'd0;
+                            if (mm_after_evict == 2'd1) begin
+                                mm_beat <= 3'd0;
+                                mm_st   <= MM_DCBZ_ZERO;
+                            end else begin
+                                mm_tag_inval_w0  <= (mm_way == 1'b0);
+                                mm_tag_inval_w1  <= (mm_way == 1'b1);
+                                mm_tag_inval_set <= mm_evict_pa[13:5];
+                                mm_dc_bus_req    <= 1'b1;
+                                mm_dc_bus_we     <= 1'b0;
+                                mm_dc_bus_burst  <= 1'b1;
+                                mm_dc_bus_cached <= 1'b1;
+                                mm_dc_bus_size   <= 3'd4;
+                                mm_dc_bus_addr   <= mm_redo_from_multi ? multi_pa : mem_pa;
+                                mm_st            <= MM_DC_FILL;
                             end
                         end else begin
                             mm_beat <= mm_beat + 3'd1;
@@ -3750,33 +3750,27 @@ module gekko_cpu
                     // dcbst / dcbf Dirty Line Push -> WB Eviction Buffer!
                     // ---------------------------------------------------------
                     MM_FLUSH_RD: begin
-                        if (mm_beat == 3'd1 || mm_beat == 3'd2 || mm_beat == 3'd3)
-                            mm_evict_buf[mm_beat[1:0] - 2'd1] <= mm_way ? dc_d_rdata1 : dc_d_rdata0;
-                        if (mm_beat == 3'd4) begin
-                            if (!wb_buf_full) begin
-                                wb_buf_v[wb_buf_tail]        <= 1'b1;
-                                wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
-                                wb_buf_inval_l2[wb_buf_tail] <= mm_evict_inval_l2;
-                                wb_buf_data[wb_buf_tail][0]  <= mm_evict_buf[0];
-                                wb_buf_data[wb_buf_tail][1]  <= mm_evict_buf[1];
-                                wb_buf_data[wb_buf_tail][2]  <= mm_evict_buf[2];
-                                wb_buf_data[wb_buf_tail][3]  <= mm_way ? dc_d_rdata1 : dc_d_rdata0;
-                                wb_buf_tail <= ~wb_buf_tail;
-                                wb_push_now  = 1'b1;
-                                dc_dirty_wr_we   <= mm_way ? 2'b10 : 2'b01;
-                                dc_dirty_wr_addr <= mm_evict_pa[13:5];
-                                dc_dirty_wr_data <= 16'd0;
-                                if (mm_evict_inval_l2) begin
-                                    mm_tag_inval_w0  <= (mm_way == 1'b0);
-                                    mm_tag_inval_w1  <= (mm_way == 1'b1);
-                                    mm_tag_inval_set <= mm_evict_pa[13:5];
-                                end
-                                wb_v    <= 1'b1;
-                                wb_pc   <= mem_pc;
-                                wb_insn <= mem_insn;
-                                mem_v   <= 1'b0;
-                                mm_st   <= MM_IDLE;
+                        if (mm_beat == 3'd0) begin
+                            if (!wb_buf_full) mm_beat <= 3'd1;
+                        end else if (mm_beat == 3'd4) begin
+                            wb_buf_v[wb_buf_tail]        <= 1'b1;
+                            wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
+                            wb_buf_inval_l2[wb_buf_tail] <= mm_evict_inval_l2;
+                            wb_buf_tail <= ~wb_buf_tail;
+                            wb_push_now  = 1'b1;
+                            dc_dirty_wr_we   <= mm_way ? 2'b10 : 2'b01;
+                            dc_dirty_wr_addr <= mm_evict_pa[13:5];
+                            dc_dirty_wr_data <= 16'd0;
+                            if (mm_evict_inval_l2) begin
+                                mm_tag_inval_w0  <= (mm_way == 1'b0);
+                                mm_tag_inval_w1  <= (mm_way == 1'b1);
+                                mm_tag_inval_set <= mm_evict_pa[13:5];
                             end
+                            wb_v    <= 1'b1;
+                            wb_pc   <= mem_pc;
+                            wb_insn <= mem_insn;
+                            mem_v   <= 1'b0;
+                            mm_st   <= MM_IDLE;
                         end else begin
                             mm_beat <= mm_beat + 3'd1;
                         end
@@ -4536,33 +4530,27 @@ module gekko_cpu
                     end
 
                     MM_SYNC_RD: begin
-                        if (mm_beat == 3'd1 || mm_beat == 3'd2 || mm_beat == 3'd3)
-                            mm_evict_buf[mm_beat[1:0] - 2'd1] <= sync_way ? dc_d_rdata1 : dc_d_rdata0;
-                        if (mm_beat == 3'd4) begin
-                            if (!wb_buf_full) begin
-                                wb_buf_v[wb_buf_tail]        <= 1'b1;
-                                wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
-                                wb_buf_inval_l2[wb_buf_tail] <= 1'b0; // Keep valid & clean in L1 D$!
-                                wb_buf_data[wb_buf_tail][0]  <= mm_evict_buf[0];
-                                wb_buf_data[wb_buf_tail][1]  <= mm_evict_buf[1];
-                                wb_buf_data[wb_buf_tail][2]  <= mm_evict_buf[2];
-                                wb_buf_data[wb_buf_tail][3]  <= sync_way ? dc_d_rdata1 : dc_d_rdata0;
-                                wb_buf_tail <= ~wb_buf_tail;
-                                wb_push_now  = 1'b1;
-                                dc_dirty_wr_we   <= sync_way ? 2'b10 : 2'b01;
-                                dc_dirty_wr_addr <= sync_set;
-                                dc_dirty_wr_data <= 16'd0;
-                                if (sync_way == 1'b0) begin
-                                    mm_st <= MM_SYNC_TAG;
-                                end else begin
-                                    if (sync_set[2:0] == 3'd7)
-                                        dc_dirty_grp[sync_set[8:3]] <= 1'b0;
-                                    if (sync_set == 9'd511)
-                                        mm_st <= MM_SYNC_WAIT;
-                                    else begin
-                                        sync_set <= sync_set + 9'd1;
-                                        mm_st    <= MM_SYNC_TAG;
-                                    end
+                        if (mm_beat == 3'd0) begin
+                            if (!wb_buf_full) mm_beat <= 3'd1;
+                        end else if (mm_beat == 3'd4) begin
+                            wb_buf_v[wb_buf_tail]        <= 1'b1;
+                            wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
+                            wb_buf_inval_l2[wb_buf_tail] <= 1'b0; // Keep valid & clean in L1 D$!
+                            wb_buf_tail <= ~wb_buf_tail;
+                            wb_push_now  = 1'b1;
+                            dc_dirty_wr_we   <= sync_way ? 2'b10 : 2'b01;
+                            dc_dirty_wr_addr <= sync_set;
+                            dc_dirty_wr_data <= 16'd0;
+                            if (sync_way == 1'b0) begin
+                                mm_st <= MM_SYNC_TAG;
+                            end else begin
+                                if (sync_set[2:0] == 3'd7)
+                                    dc_dirty_grp[sync_set[8:3]] <= 1'b0;
+                                if (sync_set == 9'd511)
+                                    mm_st <= MM_SYNC_WAIT;
+                                else begin
+                                    sync_set <= sync_set + 9'd1;
+                                    mm_st    <= MM_SYNC_TAG;
                                 end
                             end
                         end else begin
