@@ -47,7 +47,7 @@ module tex_tag_way_bram (
     end
 endmodule
 
-// 16 KB (8192 x 16-bit) True Dual-Port TLUT BRAM (4 x RAMB36E2; 2 instances give 4 parallel read ports!)
+// 16 KB (8192 x 16-bit) True Dual-Port TLUT BRAM (4 x RAMB36E2 — TEX-1 Port-A mux fixes 2x duplication!)
 module tex_tlut_dp_bram (
     input  logic        clk,
     input  logic        we,
@@ -61,15 +61,36 @@ module tex_tlut_dp_bram (
     output logic [15:0] rdata_b
 );
     (* ram_style = "block" *) logic [15:0] mem [0:8191];
+    wire [12:0] pa = we ? waddr : addr_a;
     always_ff @(posedge clk) begin
-        if (we)
-            mem[waddr] <= wdata;
-        else if (en_a)
-            rdata_a <= mem[addr_a];
+        if (we || en_a) begin
+            if (we) mem[pa] <= wdata;
+            rdata_a <= mem[pa];
+        end
     end
     always_ff @(posedge clk) begin
         if (en_b)
             rdata_b <= mem[addr_b];
+    end
+endmodule
+
+// 1024 x 1-bit Synchronous PLRU BRAM (1 x RAMB18E2 — TEX-4 replaces 1,024 FFs + 1024:1 mux!)
+module tex_lru_bram (
+    input  logic       clk,
+    input  logic       we,
+    input  logic [9:0] waddr,
+    input  logic       wdata,
+    input  logic       ren,
+    input  logic [9:0] raddr,
+    output logic       rdata
+);
+    (* ram_style = "block" *) logic mem [0:1023];
+    initial begin
+        for (int k = 0; k < 1024; k = k + 1) mem[k] = 1'b0;
+    end
+    always_ff @(posedge clk) begin
+        if (we)  mem[waddr] <= wdata;
+        if (ren) rdata      <= mem[raddr];
     end
 endmodule
 
@@ -130,8 +151,14 @@ module flipper_gx_tex (
     // 20-bit invalidation epoch (instant 1-cycle cache flush on BP_TEX_INVAL, zero wrap aliasing!)
     logic [19:0] cache_epoch;
 
-    // 2-Way Set-Associative PLRU replacement bit per set (1024 sets)
-    logic [1023:0] repl_lru;
+    // 2-Way Set-Associative PLRU replacement bit in 1 x RAMB18E2 (TEX-4)
+    logic        lru_we, lru_wdata, lru_ren, lru_rdata;
+    logic [9:0]  lru_waddr, lru_raddr;
+
+    tex_lru_bram u_lru_bram (
+        .clk(clk), .we(lru_we), .waddr(lru_waddr), .wdata(lru_wdata),
+        .ren(lru_ren), .raddr(lru_raddr), .rdata(lru_rdata)
+    );
 
     // Pending TLUT load command & Pending Texel Request
     logic        tlut_load_pend;
@@ -171,18 +198,14 @@ module flipper_gx_tex (
     logic        tl_we, tl_rd_en;
     logic [12:0] tl_waddr;
     logic [15:0] tl_wdata;
-    logic [12:0] tl_raddr0, tl_raddr1, tl_raddr2, tl_raddr3;
-    logic [15:0] tl_rdata0, tl_rdata1, tl_rdata2, tl_rdata3;
+    logic [12:0] tl_raddr0, tl_raddr1;
+    logic [15:0] tl_rdata0, tl_rdata1;
 
+    // TEX-1 + TEX-2: Single 4x RAMB36E2 True Dual-Port TLUT BRAM (reclaims 12.0 RAMB36E2 total!)
     tex_tlut_dp_bram u_tl01 (
         .clk(clk), .we(tl_we), .waddr(tl_waddr), .wdata(tl_wdata),
         .en_a(tl_rd_en), .addr_a(tl_raddr0), .rdata_a(tl_rdata0),
         .en_b(tl_rd_en), .addr_b(tl_raddr1), .rdata_b(tl_rdata1)
-    );
-    tex_tlut_dp_bram u_tl23 (
-        .clk(clk), .we(tl_we), .waddr(tl_waddr), .wdata(tl_wdata),
-        .en_a(tl_rd_en), .addr_a(tl_raddr2), .rdata_a(tl_rdata2),
-        .en_b(tl_rd_en), .addr_b(tl_raddr3), .rdata_b(tl_rdata3)
     );
 
     // -------------------------------------------------------------------------
@@ -408,7 +431,8 @@ module flipper_gx_tex (
     typedef enum logic [4:0] {
         TS_IDLE,
         TS_MIP_OFF,
-        TS_COORD_SETUP,
+        TS_WRAP,
+        TS_TILE_ADDR,
         TS_WRAP_FOLD,
         TS_NEXT_TILE,
         TS_DECODE,
@@ -424,7 +448,7 @@ module flipper_gx_tex (
         TS_TLUT_DMA_W1
     } tex_st_t;
 
-    tex_st_t tst;
+    (* MAX_FANOUT = 128 *) tex_st_t tst;
     assign tex_busy   = (tst != TS_IDLE) || tlut_load_pend || req_pend;
     assign dbg_tex_st = tst;
 
@@ -447,6 +471,15 @@ module flipper_gx_tex (
     logic [3:0]         b_fu, b_fv;
     logic [8:0]         bw0, bw1, bw2, bw3; // Exact 9-bit tap weights [0..256], sum==256
 
+    // TEX-3: Registered coordinate-wrap -> tile-address pipeline registers (breaks 20-lvl BRAM addr path!)
+    logic [7:0]         tx0_r, tx1_r;
+    logic               same_tx_r, same_ty_r;
+    logic [24:0]        base_mip_pa_r;
+    (* use_dsp = "yes" *) logic [18:0] row0_r, row1_r;
+
+    // TEX-2: 2-tap decoder half-beat selector (0=taps {0,1} or 1-2 tap pass, 1=taps {2,3} on 4-tap hit)
+    logic               dec_hi;
+
     // Non-PoT wrap fold state for 4 coords: 0=u0, 1=u1, 2=v0, 3=v1
     logic [3:0]  fold_done;
     logic [9:0]  fold_res [0:3];
@@ -457,7 +490,7 @@ module flipper_gx_tex (
     logic [19:0] fold_rem;
     logic [4:0]  fold_sh;
 
-    // Per-tap in-tile offsets and decoded RGBA8888 buffers
+    // Per-tap in-tile offsets and decoded RGBA8888 buffers (reset-free DSP/decode datapath!)
     logic [2:0]  tap_bx [0:3];
     logic [2:0]  tap_by [0:3];
     logic [7:0]  tap_r  [0:3];
@@ -481,35 +514,14 @@ module flipper_gx_tex (
     logic [255:0] fill_buf;
     logic [31:0]  tlut_word_lat;
 
-    // Reset-free DSP48E2 16x parallel bilinear multiplier stage (MREG/PREG pack cleanly!)
+    // Reset-free DSP48E2 16x parallel bilinear multiplier stage & TEX-3 row multipliers (0 DPIR-2!)
     (* use_dsp = "yes" *) logic [15:0] bp_r0, bp_r1, bp_r2, bp_r3;
     (* use_dsp = "yes" *) logic [15:0] bp_g0, bp_g1, bp_g2, bp_g3;
     (* use_dsp = "yes" *) logic [15:0] bp_b0, bp_b1, bp_b2, bp_b3;
     (* use_dsp = "yes" *) logic [15:0] bp_a0, bp_a1, bp_a2, bp_a3;
 
-    always_ff @(posedge clk) begin
-        if (tst == TS_BLEND_P1) begin
-            bp_r0 <= {8'd0, tap_r[0]} * {7'd0, bw0};
-            bp_r1 <= {8'd0, tap_r[1]} * {7'd0, bw1};
-            bp_r2 <= {8'd0, tap_r[2]} * {7'd0, bw2};
-            bp_r3 <= {8'd0, tap_r[3]} * {7'd0, bw3};
-            bp_g0 <= {8'd0, tap_g[0]} * {7'd0, bw0};
-            bp_g1 <= {8'd0, tap_g[1]} * {7'd0, bw1};
-            bp_g2 <= {8'd0, tap_g[2]} * {7'd0, bw2};
-            bp_g3 <= {8'd0, tap_g[3]} * {7'd0, bw3};
-            bp_b0 <= {8'd0, tap_b[0]} * {7'd0, bw0};
-            bp_b1 <= {8'd0, tap_b[1]} * {7'd0, bw1};
-            bp_b2 <= {8'd0, tap_b[2]} * {7'd0, bw2};
-            bp_b3 <= {8'd0, tap_b[3]} * {7'd0, bw3};
-            bp_a0 <= {8'd0, tap_a[0]} * {7'd0, bw0};
-            bp_a1 <= {8'd0, tap_a[1]} * {7'd0, bw1};
-            bp_a2 <= {8'd0, tap_a[2]} * {7'd0, bw2};
-            bp_a3 <= {8'd0, tap_a[3]} * {7'd0, bw3};
-        end
-    end
-
     // -------------------------------------------------------------------------
-    // Combinational Coordinate Wrap, Tile Address, Hit & 4-Tap Parallel Decode
+    // Combinational Coordinate Wrap (TS_WRAP), Tile Address (TS_TILE_ADDR), Hit & 2-Tap Decode
     // -------------------------------------------------------------------------
     logic signed [19:0] u1_raw_c, v1_raw_c;
     logic               need_fold_u0, need_fold_u1, need_fold_v0, need_fold_v1, any_fold;
@@ -559,45 +571,144 @@ module flipper_gx_tex (
                 by0_c = {1'b0, wv0_c[1:0]}; by1_c = {1'b0, wv1_c[1:0]};
             end
         endcase
-        begin
-            logic [18:0] row0_t, row1_t;
-            row0_t = {11'd0, ty0_c} * {8'd0, tiles_x_c};
-            row1_t = {11'd0, ty1_c} * {8'd0, tiles_x_c};
-            if (c_fmt == 4'h6) begin
-                pa_00_c = base_mip_pa_c + ({row0_t + {11'd0, tx0_c}, 6'd0});
-                pa_10_c = base_mip_pa_c + ({row0_t + {11'd0, tx1_c}, 6'd0});
-                pa_01_c = base_mip_pa_c + ({row1_t + {11'd0, tx0_c}, 6'd0});
-                pa_11_c = base_mip_pa_c + ({row1_t + {11'd0, tx1_c}, 6'd0});
-            end else begin
-                pa_00_c = base_mip_pa_c + ({1'b0, row0_t + {11'd0, tx0_c}, 5'd0});
-                pa_10_c = base_mip_pa_c + ({1'b0, row0_t + {11'd0, tx1_c}, 5'd0});
-                pa_01_c = base_mip_pa_c + ({1'b0, row1_t + {11'd0, tx0_c}, 5'd0});
-                pa_11_c = base_mip_pa_c + ({1'b0, row1_t + {11'd0, tx1_c}, 5'd0});
-            end
-        end
         same_tx_c = !b_en || (tx0_c == tx1_c);
         same_ty_c = !b_en || (ty0_c == ty1_c);
+
+        // TEX-3 Stage 2 (TS_TILE_ADDR): pure 25-bit add from registered row0_r/row1_r/tx*_r (~2 ns -> BRAM!)
+        if (c_fmt == 4'h6) begin
+            pa_00_c = base_mip_pa_r + ({row0_r + {11'd0, tx0_r}, 6'd0});
+            pa_10_c = base_mip_pa_r + ({row0_r + {11'd0, tx1_r}, 6'd0});
+            pa_01_c = base_mip_pa_r + ({row1_r + {11'd0, tx0_r}, 6'd0});
+            pa_11_c = base_mip_pa_r + ({row1_r + {11'd0, tx1_r}, 6'd0});
+        end else begin
+            pa_00_c = base_mip_pa_r + ({1'b0, row0_r + {11'd0, tx0_r}, 5'd0});
+            pa_10_c = base_mip_pa_r + ({1'b0, row0_r + {11'd0, tx1_r}, 5'd0});
+            pa_01_c = base_mip_pa_r + ({1'b0, row1_r + {11'd0, tx0_r}, 5'd0});
+            pa_11_c = base_mip_pa_r + ({1'b0, row1_r + {11'd0, tx1_r}, 5'd0});
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (tst == TS_WRAP && !any_fold) begin
+            logic [4:0] wx0_t, wx1_t, wy0_t, wy1_t;
+            row0_r        <= {11'd0, ty0_c} * {8'd0, tiles_x_c};
+            row1_r        <= {11'd0, ty1_c} * {8'd0, tiles_x_c};
+            tx0_r         <= tx0_c;
+            tx1_r         <= tx1_c;
+            same_tx_r     <= same_tx_c;
+            same_ty_r     <= same_ty_c;
+            base_mip_pa_r <= base_mip_pa_c;
+            tap_bx[0]     <= bx0_c; tap_by[0] <= by0_c;
+            tap_bx[1]     <= bx1_c; tap_by[1] <= by0_c;
+            tap_bx[2]     <= bx0_c; tap_by[2] <= by1_c;
+            tap_bx[3]     <= bx1_c; tap_by[3] <= by1_c;
+            wx0_t = 5'd16 - {1'b0, b_fu};
+            wx1_t = {1'b0, b_fu};
+            wy0_t = 5'd16 - {1'b0, b_fv};
+            wy1_t = {1'b0, b_fv};
+            bw0 <= b_en ? (9'(wx0_t) * 9'(wy0_t)) : 9'd256;
+            bw1 <= b_en ? (9'(wx1_t) * 9'(wy0_t)) : 9'd0;
+            bw2 <= b_en ? (9'(wx0_t) * 9'(wy1_t)) : 9'd0;
+            bw3 <= b_en ? (9'(wx1_t) * 9'(wy1_t)) : 9'd0;
+        end
+        if ((tst == TS_DECODE || tst == TS_FILL_DECODE) && ((tst == TS_FILL_DECODE) || hit_way0 || hit_way1)) begin
+            if (c_fmt == 4'h8 || c_fmt == 4'h9) begin
+                if (dec_en_a) ci_lat[dec_idx_a] <= dec_tap_a[7:0];
+                if (dec_en_b) ci_lat[dec_idx_b] <= dec_tap_b[7:0];
+            end else if (c_fmt == 4'h6 && !rgba8_pass2) begin
+                if (dec_en_a) begin tap_a[dec_idx_a] <= dec_tap_a[15:8]; tap_r[dec_idx_a] <= dec_tap_a[7:0]; end
+                if (dec_en_b) begin tap_a[dec_idx_b] <= dec_tap_b[15:8]; tap_r[dec_idx_b] <= dec_tap_b[7:0]; end
+            end else if (c_fmt == 4'h6) begin
+                if (dec_en_a) begin tap_g[dec_idx_a] <= dec_tap_a[15:8]; tap_b[dec_idx_a] <= dec_tap_a[7:0]; end
+                if (dec_en_b) begin tap_g[dec_idx_b] <= dec_tap_b[15:8]; tap_b[dec_idx_b] <= dec_tap_b[7:0]; end
+            end else begin
+                if (dec_en_a) begin
+                    tap_r[dec_idx_a] <= dec_tap_a[31:24]; tap_g[dec_idx_a] <= dec_tap_a[23:16];
+                    tap_b[dec_idx_a] <= dec_tap_a[15:8];  tap_a[dec_idx_a] <= dec_tap_a[7:0];
+                end
+                if (dec_en_b) begin
+                    tap_r[dec_idx_b] <= dec_tap_b[31:24]; tap_g[dec_idx_b] <= dec_tap_b[23:16];
+                    tap_b[dec_idx_b] <= dec_tap_b[15:8];  tap_a[dec_idx_b] <= dec_tap_b[7:0];
+                end
+            end
+        end
+        if (tst == TS_TLUT_CAP) begin
+            if (dec_en_a) begin
+                tap_r[dec_idx_a] <= tlut_rgba_a[31:24]; tap_g[dec_idx_a] <= tlut_rgba_a[23:16];
+                tap_b[dec_idx_a] <= tlut_rgba_a[15:8];  tap_a[dec_idx_a] <= tlut_rgba_a[7:0];
+            end
+            if (dec_en_b) begin
+                tap_r[dec_idx_b] <= tlut_rgba_b[31:24]; tap_g[dec_idx_b] <= tlut_rgba_b[23:16];
+                tap_b[dec_idx_b] <= tlut_rgba_b[15:8];  tap_a[dec_idx_b] <= tlut_rgba_b[7:0];
+            end
+        end
+        if (tst == TS_FILL_WAIT) begin
+            if (dma_burst_cap) begin
+                if (dma_burst_valid)
+                    fill_buf[{dma_burst_idx, 6'd0} +: 64] <= bswap_beat64(dma_rdata64);
+                if (dma_ready)
+                    fill_buf <= fill_complete_tile;
+            end else if (dma_ready) begin
+                if (fill_word == 3'd7)
+                    fill_buf <= fill_complete_tile;
+                else
+                    fill_buf[{fill_word, 5'd0} +: 32] <= dma_rdata;
+            end
+        end
+        if (tst == TS_BLEND_P1) begin
+            bp_r0 <= {8'd0, tap_r[0]} * {7'd0, bw0};
+            bp_r1 <= {8'd0, tap_r[1]} * {7'd0, bw1};
+            bp_r2 <= {8'd0, tap_r[2]} * {7'd0, bw2};
+            bp_r3 <= {8'd0, tap_r[3]} * {7'd0, bw3};
+            bp_g0 <= {8'd0, tap_g[0]} * {7'd0, bw0};
+            bp_g1 <= {8'd0, tap_g[1]} * {7'd0, bw1};
+            bp_g2 <= {8'd0, tap_g[2]} * {7'd0, bw2};
+            bp_g3 <= {8'd0, tap_g[3]} * {7'd0, bw3};
+            bp_b0 <= {8'd0, tap_b[0]} * {7'd0, bw0};
+            bp_b1 <= {8'd0, tap_b[1]} * {7'd0, bw1};
+            bp_b2 <= {8'd0, tap_b[2]} * {7'd0, bw2};
+            bp_b3 <= {8'd0, tap_b[3]} * {7'd0, bw3};
+            bp_a0 <= {8'd0, tap_a[0]} * {7'd0, bw0};
+            bp_a1 <= {8'd0, tap_a[1]} * {7'd0, bw1};
+            bp_a2 <= {8'd0, tap_a[2]} * {7'd0, bw2};
+            bp_a3 <= {8'd0, tap_a[3]} * {7'd0, bw3};
+        end
     end
 
     // Tag comparison & active 256-bit tile selection
-    wire [31:0] expected_tag = {1'b1, cache_epoch, cur_tile_pa[24:15], 1'b0};
-    wire        hit_way0     = (tt0_rdata == expected_tag);
-    wire        hit_way1     = (tt1_rdata == expected_tag);
-    wire        way0_valid   = (tt0_rdata[31:11] == {1'b1, cache_epoch});
-    wire        way1_valid   = (tt1_rdata[31:11] == {1'b1, cache_epoch});
-    wire [255:0] active_tile = (tst == TS_FILL_DECODE) ? fill_buf : (hit_way0 ? tc0_rdata : tc1_rdata);
+    wire [31:0]  expected_tag = {1'b1, cache_epoch, cur_tile_pa[24:15], 1'b0};
+    wire         hit_way0     = (tt0_rdata == expected_tag);
+    wire         hit_way1     = (tt1_rdata == expected_tag);
+    wire         way0_valid   = (tt0_rdata[31:11] == {1'b1, cache_epoch});
+    wire         way1_valid   = (tt1_rdata[31:11] == {1'b1, cache_epoch});
+    wire [255:0] active_tile  = (tst == TS_FILL_DECODE) ? fill_buf : (hit_way0 ? tc0_rdata : tc1_rdata);
 
-    // 4-Way Parallel Format Decoders!
-    wire [31:0] dec_tap0 = decode_tap_from_tile(active_tile, c_fmt, tap_bx[0], tap_by[0]);
-    wire [31:0] dec_tap1 = decode_tap_from_tile(active_tile, c_fmt, tap_bx[1], tap_by[1]);
-    wire [31:0] dec_tap2 = decode_tap_from_tile(active_tile, c_fmt, tap_bx[2], tap_by[2]);
-    wire [31:0] dec_tap3 = decode_tap_from_tile(active_tile, c_fmt, tap_bx[3], tap_by[3]);
+    // TEX-2: 2-Way Parallel Tap Selector + Format & TLUT Decoders (cuts decoders & TLUT BRAMs in half!)
+    logic [1:0] dec_idx_a, dec_idx_b;
+    logic       dec_en_a,  dec_en_b;
+    always_comb begin
+        case (cur_tile_mask)
+            4'b1111: begin
+                dec_idx_a = dec_hi ? 2'd2 : 2'd0;
+                dec_idx_b = dec_hi ? 2'd3 : 2'd1;
+                dec_en_a  = 1'b1; dec_en_b = 1'b1;
+            end
+            4'b0011: begin dec_idx_a = 2'd0; dec_idx_b = 2'd1; dec_en_a = 1'b1; dec_en_b = 1'b1; end
+            4'b1100: begin dec_idx_a = 2'd2; dec_idx_b = 2'd3; dec_en_a = 1'b1; dec_en_b = 1'b1; end
+            4'b0101: begin dec_idx_a = 2'd0; dec_idx_b = 2'd2; dec_en_a = 1'b1; dec_en_b = 1'b1; end
+            4'b1010: begin dec_idx_a = 2'd1; dec_idx_b = 2'd3; dec_en_a = 1'b1; dec_en_b = 1'b1; end
+            4'b0001: begin dec_idx_a = 2'd0; dec_idx_b = 2'd0; dec_en_a = 1'b1; dec_en_b = 1'b0; end
+            4'b0010: begin dec_idx_a = 2'd1; dec_idx_b = 2'd1; dec_en_a = 1'b1; dec_en_b = 1'b0; end
+            4'b0100: begin dec_idx_a = 2'd2; dec_idx_b = 2'd2; dec_en_a = 1'b1; dec_en_b = 1'b0; end
+            default: begin dec_idx_a = 2'd3; dec_idx_b = 2'd3; dec_en_a = 1'b1; dec_en_b = 1'b0; end
+        endcase
+    end
 
-    // 4-Way Parallel TLUT Format Decoders!
-    wire [31:0] tlut_rgba0 = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata0);
-    wire [31:0] tlut_rgba1 = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata1);
-    wire [31:0] tlut_rgba2 = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata2);
-    wire [31:0] tlut_rgba3 = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata3);
+    wire [31:0] dec_tap_a = decode_tap_from_tile(active_tile, c_fmt, tap_bx[dec_idx_a], tap_by[dec_idx_a]);
+    wire [31:0] dec_tap_b = decode_tap_from_tile(active_tile, c_fmt, tap_bx[dec_idx_b], tap_by[dec_idx_b]);
+
+    wire [31:0] tlut_rgba_a = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata0);
+    wire [31:0] tlut_rgba_b = decode_tlut_entry(tx_tlut[c_map][11:10], tl_rdata1);
 
     // Combinational BRAM read/write control (strictly FF->BRAM, zero BRAM->BRAM paths!)
     logic [255:0] fill_complete_tile;
@@ -613,25 +724,34 @@ module flipper_gx_tex (
     wire fill_write_now = (tst == TS_FILL_WAIT) && dma_ready && (dma_burst_cap || (fill_word == 3'd7));
 
     always_comb begin
-        tc0_en   = 1'b0; tc0_we = 1'b0;
-        tc1_en   = 1'b0; tc1_we = 1'b0;
-        tt0_en   = 1'b0; tt0_we = 1'b0;
-        tt1_en   = 1'b0; tt1_we = 1'b0;
-        tc_addr  = cur_tile_pa[14:5];
-        tt_addr  = cur_tile_pa[14:5];
-        tc_wdata = fill_complete_tile;
-        tt_wdata = expected_tag;
+        tc0_en    = 1'b0; tc0_we = 1'b0;
+        tc1_en    = 1'b0; tc1_we = 1'b0;
+        tt0_en    = 1'b0; tt0_we = 1'b0;
+        tt1_en    = 1'b0; tt1_we = 1'b0;
+        tc_addr   = cur_tile_pa[14:5];
+        tt_addr   = cur_tile_pa[14:5];
+        tc_wdata  = fill_complete_tile;
+        tt_wdata  = expected_tag;
+        lru_ren   = 1'b0;
+        lru_raddr = cur_tile_pa[14:5];
+        lru_we    = ((tst == TS_DECODE) && !dec_hi && (hit_way0 || hit_way1)) || fill_write_now;
+        lru_waddr = cur_tile_pa[14:5];
+        lru_wdata = fill_write_now ? ~fill_way : hit_way0;
 
-        if (tst == TS_COORD_SETUP && !any_fold) begin
-            tc0_en  = 1'b1; tc1_en  = 1'b1;
-            tt0_en  = 1'b1; tt1_en  = 1'b1;
-            tc_addr = pa_00_c[14:5];
-            tt_addr = pa_00_c[14:5];
+        if (tst == TS_TILE_ADDR) begin
+            tc0_en    = 1'b1; tc1_en  = 1'b1;
+            tt0_en    = 1'b1; tt1_en  = 1'b1;
+            lru_ren   = 1'b1;
+            tc_addr   = pa_00_c[14:5];
+            tt_addr   = pa_00_c[14:5];
+            lru_raddr = pa_00_c[14:5];
         end else if (tst == TS_NEXT_TILE) begin
-            tc0_en  = 1'b1; tc1_en  = 1'b1;
-            tt0_en  = 1'b1; tt1_en  = 1'b1;
-            tc_addr = cur_tile_pa[14:5];
-            tt_addr = cur_tile_pa[14:5];
+            tc0_en    = 1'b1; tc1_en  = 1'b1;
+            tt0_en    = 1'b1; tt1_en  = 1'b1;
+            lru_ren   = 1'b1;
+            tc_addr   = cur_tile_pa[14:5];
+            tt_addr   = cur_tile_pa[14:5];
+            lru_raddr = cur_tile_pa[14:5];
         end else if (fill_write_now) begin
             tc_addr = cur_tile_pa[14:5];
             tt_addr = cur_tile_pa[14:5];
@@ -645,17 +765,15 @@ module flipper_gx_tex (
         end
     end
 
-    // Combinational TLUT BRAM control (writes in TS_TLUT_DMA_W0/W1, 4-way parallel reads in TS_TLUT_RD)
+    // Combinational TLUT BRAM control (writes in TS_TLUT_DMA_W0/W1, 2-way parallel reads in TS_TLUT_RD)
     wire [12:0] tlut_base_off = {tx_tlut[c_map][4:0], 8'd0};
     always_comb begin
         tl_we     = 1'b0;
         tl_waddr  = tlut_dst_idx;
         tl_wdata  = 16'd0;
         tl_rd_en  = 1'b0;
-        tl_raddr0 = tlut_base_off + {5'd0, ci_lat[0]};
-        tl_raddr1 = tlut_base_off + {5'd0, ci_lat[1]};
-        tl_raddr2 = tlut_base_off + {5'd0, ci_lat[2]};
-        tl_raddr3 = tlut_base_off + {5'd0, ci_lat[3]};
+        tl_raddr0 = tlut_base_off + {5'd0, ci_lat[dec_idx_a]};
+        tl_raddr1 = tlut_base_off + {5'd0, ci_lat[dec_idx_b]};
         if (tst == TS_TLUT_DMA_W0 && dma_ready) begin
             tl_we    = 1'b1;
             tl_waddr = tlut_dst_idx;
@@ -679,7 +797,6 @@ module flipper_gx_tex (
         if (!rst_n) begin
             tst            <= TS_IDLE;
             cache_epoch    <= 20'd1;
-            repl_lru       <= 1024'd0;
             bp_tlut_addr   <= 24'd0;
             tlut_load_pend <= 1'b0;
             req_pend       <= 1'b0;
@@ -704,19 +821,16 @@ module flipper_gx_tex (
             mip_lvl <= 4'd0; mip_acc <= 25'd0;
             last_mip_valid <= 1'b0; last_mip_map <= 3'd0; last_mip_lod <= 4'd0; last_mip_off <= 25'd0;
             b_en <= 1'b0; b_u0 <= 20'sd0; b_v0 <= 20'sd0; b_fu <= 4'd0; b_fv <= 4'd0;
-            bw0 <= 9'd256; bw1 <= 9'd0; bw2 <= 9'd0; bw3 <= 9'd0;
+            dec_hi <= 1'b0;
             fold_done <= 4'd0; fold_which <= 2'd0; fold_neg <= 1'b0; fold_mirror <= 1'b0;
             fold_dim <= 11'd1; fold_period <= 12'd1; fold_rem <= 20'd0; fold_sh <= 5'd0;
             for (i = 0; i < 4; i = i + 1) begin
                 fold_res[i] <= 10'd0;
-                tap_bx[i] <= 3'd0; tap_by[i] <= 3'd0;
-                tap_r[i] <= 8'hFF; tap_g[i] <= 8'hFF; tap_b[i] <= 8'hFF; tap_a[i] <= 8'hFF;
-                ci_lat[i] <= 8'd0;
                 tile_pa_list[i] <= 25'd0; tile_mask_list[i] <= 4'd0;
             end
             tile_pass_cnt <= 2'd0; tile_pass_idx <= 2'd0;
             cur_tile_pa <= 25'd0; cur_tile_mask <= 4'd0; rgba8_pass2 <= 1'b0;
-            fill_way <= 1'b0; fill_word <= 3'd0; fill_buf <= 256'd0; tlut_word_lat <= 32'd0;
+            fill_way <= 1'b0; fill_word <= 3'd0; tlut_word_lat <= 32'd0;
         end else begin
             resp_valid <= 1'b0;
 
@@ -824,28 +938,19 @@ module flipper_gx_tex (
                             b_v0 <= v_adj[23:4];
                             b_fu <= u_adj[3:0];
                             b_fv <= v_adj[3:0];
-                            wx0_t = 5'd16 - {1'b0, u_adj[3:0]};
-                            wx1_t = {1'b0, u_adj[3:0]};
-                            wy0_t = 5'd16 - {1'b0, v_adj[3:0]};
-                            wy1_t = {1'b0, v_adj[3:0]};
-                            bw0  <= 9'(wx0_t) * 9'(wy0_t);
-                            bw1  <= 9'(wx1_t) * 9'(wy0_t);
-                            bw2  <= 9'(wx0_t) * 9'(wy1_t);
-                            bw3  <= 9'(wx1_t) * 9'(wy1_t);
                         end else begin
                             b_u0 <= u_mip[23:4];
                             b_v0 <= v_mip[23:4];
                             b_fu <= 4'd0;
                             b_fv <= 4'd0;
-                            bw0  <= 9'd256; bw1 <= 9'd0; bw2 <= 9'd0; bw3 <= 9'd0;
                         end
 
                         if (sel_lod == 4'd0) begin
                             c_mip_off <= 25'd0;
-                            tst       <= TS_COORD_SETUP;
+                            tst       <= TS_WRAP;
                         end else if (last_mip_valid && (last_mip_map == eff_map) && (last_mip_lod == sel_lod)) begin
                             c_mip_off <= last_mip_off;
-                            tst       <= TS_COORD_SETUP;
+                            tst       <= TS_WRAP;
                         end else begin
                             mip_lvl <= 4'd0;
                             mip_acc <= 25'd0;
@@ -874,14 +979,14 @@ module flipper_gx_tex (
                         last_mip_map   <= c_map;
                         last_mip_lod   <= c_lod;
                         last_mip_off   <= next_acc;
-                        tst            <= TS_COORD_SETUP;
+                        tst            <= TS_WRAP;
                     end else begin
                         mip_lvl <= mip_lvl + 4'd1;
                     end
                 end
 
-                // Wrap all 4 bilinear coords, build unique-tile schedule, and launch Tile 0 BRAM lookup!
-                TS_COORD_SETUP: begin
+                // TEX-3 Stage 1: Wrap all 4 bilinear coords & launch pipelined DSP row0/row1 multiply!
+                TS_WRAP: begin
                     if (need_fold_u0) begin
                         fold_which  <= 2'd0;
                         fold_neg    <= b_u0[19];
@@ -920,51 +1025,47 @@ module flipper_gx_tex (
                         tst         <= TS_WRAP_FOLD;
                     end else begin
                         fold_done <= 4'd0;
-                        tap_bx[0] <= bx0_c; tap_by[0] <= by0_c;
-                        tap_bx[1] <= bx1_c; tap_by[1] <= by0_c;
-                        tap_bx[2] <= bx0_c; tap_by[2] <= by1_c;
-                        tap_bx[3] <= bx1_c; tap_by[3] <= by1_c;
-
-                        tile_pa_list[0] <= pa_00_c;
-                        cur_tile_pa     <= pa_00_c;
-                        tile_pass_idx   <= 2'd0;
-                        rgba8_pass2     <= 1'b0;
-
-                        if (!b_en) begin
-                            tile_pass_cnt     <= 2'd0;
-                            tile_mask_list[0] <= 4'b0001;
-                            cur_tile_mask     <= 4'b0001;
-                        end else if (same_tx_c && same_ty_c) begin
-                            // Common case: ALL 4 taps inside ONE 32B tile -> 1 lookup, 4x parallel decode!
-                            tile_pass_cnt     <= 2'd0;
-                            tile_mask_list[0] <= 4'b1111;
-                            cur_tile_mask     <= 4'b1111;
-                        end else if (!same_tx_c && same_ty_c) begin
-                            // Horizontal tile boundary: 2 unique tiles (taps {0,2} then {1,3})
-                            tile_pass_cnt     <= 2'd1;
-                            tile_mask_list[0] <= 4'b0101;
-                            cur_tile_mask     <= 4'b0101;
-                            tile_pa_list[1]   <= pa_10_c;
-                            tile_mask_list[1] <= 4'b1010;
-                        end else if (same_tx_c && !same_ty_c) begin
-                            // Vertical tile boundary: 2 unique tiles (taps {0,1} then {2,3})
-                            tile_pass_cnt     <= 2'd1;
-                            tile_mask_list[0] <= 4'b0011;
-                            cur_tile_mask     <= 4'b0011;
-                            tile_pa_list[1]   <= pa_01_c;
-                            tile_mask_list[1] <= 4'b1100;
-                        end else begin
-                            // Tile corner: 4 unique tiles
-                            tile_pass_cnt     <= 2'd3;
-                            tile_mask_list[0] <= 4'b0001;
-                            cur_tile_mask     <= 4'b0001;
-                            tile_pa_list[1]   <= pa_10_c; tile_mask_list[1] <= 4'b0010;
-                            tile_pa_list[2]   <= pa_01_c; tile_mask_list[2] <= 4'b0100;
-                            tile_pa_list[3]   <= pa_11_c; tile_mask_list[3] <= 4'b1000;
-                        end
-                        // Tile 0 BRAM read was launched combinationally in this cycle -> data ready in TS_DECODE!
-                        tst <= TS_DECODE;
+                        tst       <= TS_TILE_ADDR;
                     end
+                end
+
+                // TEX-3 Stage 2: Pure 25-bit add from registered row0_r/row1_r -> launch Tile 0 BRAM + LRU read!
+                TS_TILE_ADDR: begin
+                    tile_pa_list[0] <= pa_00_c;
+                    cur_tile_pa     <= pa_00_c;
+                    tile_pass_idx   <= 2'd0;
+                    rgba8_pass2     <= 1'b0;
+                    dec_hi          <= 1'b0;
+
+                    if (!b_en) begin
+                        tile_pass_cnt     <= 2'd0;
+                        tile_mask_list[0] <= 4'b0001;
+                        cur_tile_mask     <= 4'b0001;
+                    end else if (same_tx_r && same_ty_r) begin
+                        tile_pass_cnt     <= 2'd0;
+                        tile_mask_list[0] <= 4'b1111;
+                        cur_tile_mask     <= 4'b1111;
+                    end else if (!same_tx_r && same_ty_r) begin
+                        tile_pass_cnt     <= 2'd1;
+                        tile_mask_list[0] <= 4'b0101;
+                        cur_tile_mask     <= 4'b0101;
+                        tile_pa_list[1]   <= pa_10_c;
+                        tile_mask_list[1] <= 4'b1010;
+                    end else if (same_tx_r && !same_ty_r) begin
+                        tile_pass_cnt     <= 2'd1;
+                        tile_mask_list[0] <= 4'b0011;
+                        cur_tile_mask     <= 4'b0011;
+                        tile_pa_list[1]   <= pa_01_c;
+                        tile_mask_list[1] <= 4'b1100;
+                    end else begin
+                        tile_pass_cnt     <= 2'd3;
+                        tile_mask_list[0] <= 4'b0001;
+                        cur_tile_mask     <= 4'b0001;
+                        tile_pa_list[1]   <= pa_10_c; tile_mask_list[1] <= 4'b0010;
+                        tile_pa_list[2]   <= pa_01_c; tile_mask_list[2] <= 4'b0100;
+                        tile_pa_list[3]   <= pa_11_c; tile_mask_list[3] <= 4'b1000;
+                    end
+                    tst <= TS_DECODE;
                 end
 
                 TS_WRAP_FOLD: begin
@@ -983,96 +1084,66 @@ module flipper_gx_tex (
                             res_v = mod_v[9:0];
                         fold_res[fold_which]  <= res_v;
                         fold_done[fold_which] <= 1'b1;
-                        tst                   <= TS_COORD_SETUP;
+                        tst                   <= TS_WRAP;
                     end else begin
                         fold_sh <= fold_sh - 5'd1;
                     end
                 end
 
-                // Launch BRAM read for RGBA8 GB half or next cross-tile pass (breaks any BRAM->BRAM path!)
+                // Launch BRAM + LRU read for RGBA8 GB half or next cross-tile pass (breaks any BRAM->BRAM path!)
                 TS_NEXT_TILE: begin
-                    tst <= TS_DECODE;
+                    dec_hi <= 1'b0;
+                    tst    <= TS_DECODE;
                 end
 
-                // Check 2-way tags and decode all masked taps in parallel on hit!
+                // Check 2-way tags and decode up to 2 taps/cycle (TEX-2)!
                 TS_DECODE, TS_FILL_DECODE: begin
                     if ((tst == TS_FILL_DECODE) || hit_way0 || hit_way1) begin
-                        if (tst == TS_DECODE)
-                            repl_lru[cur_tile_pa[14:5]] <= hit_way0 ? 1'b1 : 1'b0;
-
-                        if (c_fmt == 4'h8 || c_fmt == 4'h9) begin
-                            // CI4 / CI8: latch palette indices for masked taps -> 4-port parallel TLUT read!
-                            if (cur_tile_mask[0]) ci_lat[0] <= dec_tap0[7:0];
-                            if (cur_tile_mask[1]) ci_lat[1] <= dec_tap1[7:0];
-                            if (cur_tile_mask[2]) ci_lat[2] <= dec_tap2[7:0];
-                            if (cur_tile_mask[3]) ci_lat[3] <= dec_tap3[7:0];
-                            tst <= TS_TLUT_RD;
-                        end else if (c_fmt == 4'h6 && !rgba8_pass2) begin
-                            // RGBA8 Pass 1 (AR tile): capture A & R for all masked taps, fetch GB tile at +32!
-                            if (cur_tile_mask[0]) begin tap_a[0] <= dec_tap0[15:8]; tap_r[0] <= dec_tap0[7:0]; end
-                            if (cur_tile_mask[1]) begin tap_a[1] <= dec_tap1[15:8]; tap_r[1] <= dec_tap1[7:0]; end
-                            if (cur_tile_mask[2]) begin tap_a[2] <= dec_tap2[15:8]; tap_r[2] <= dec_tap2[7:0]; end
-                            if (cur_tile_mask[3]) begin tap_a[3] <= dec_tap3[15:8]; tap_r[3] <= dec_tap3[7:0]; end
-                            rgba8_pass2 <= 1'b1;
-                            cur_tile_pa <= cur_tile_pa + 25'd32;
-                            tst         <= TS_NEXT_TILE;
+                        if ((cur_tile_mask == 4'b1111) && !dec_hi) begin
+                            // 4-tap intra-tile hit: beat 0 decoded taps {0,1} in reset-free block; beat 1 decodes {2,3}!
+                            dec_hi <= 1'b1;
                         end else begin
-                            // RGBA8 Pass 2 (GB tile) or all direct 1-tile formats (I4/I8/IA4/IA8/RGB565/RGB5A3/CMPR)
-                            if (c_fmt == 4'h6) begin
-                                if (cur_tile_mask[0]) begin tap_g[0] <= dec_tap0[15:8]; tap_b[0] <= dec_tap0[7:0]; end
-                                if (cur_tile_mask[1]) begin tap_g[1] <= dec_tap1[15:8]; tap_b[1] <= dec_tap1[7:0]; end
-                                if (cur_tile_mask[2]) begin tap_g[2] <= dec_tap2[15:8]; tap_b[2] <= dec_tap2[7:0]; end
-                                if (cur_tile_mask[3]) begin tap_g[3] <= dec_tap3[15:8]; tap_b[3] <= dec_tap3[7:0]; end
-                                rgba8_pass2 <= 1'b0;
+                            dec_hi <= 1'b0;
+                            if (c_fmt == 4'h8 || c_fmt == 4'h9) begin
+                                tst <= TS_TLUT_RD;
+                            end else if (c_fmt == 4'h6 && !rgba8_pass2) begin
+                                rgba8_pass2 <= 1'b1;
+                                cur_tile_pa <= cur_tile_pa + 25'd32;
+                                tst         <= TS_NEXT_TILE;
                             end else begin
-                                if (cur_tile_mask[0]) begin
-                                    tap_r[0] <= dec_tap0[31:24]; tap_g[0] <= dec_tap0[23:16];
-                                    tap_b[0] <= dec_tap0[15:8];  tap_a[0] <= dec_tap0[7:0];
-                                end
-                                if (cur_tile_mask[1]) begin
-                                    tap_r[1] <= dec_tap1[31:24]; tap_g[1] <= dec_tap1[23:16];
-                                    tap_b[1] <= dec_tap1[15:8];  tap_a[1] <= dec_tap1[7:0];
-                                end
-                                if (cur_tile_mask[2]) begin
-                                    tap_r[2] <= dec_tap2[31:24]; tap_g[2] <= dec_tap2[23:16];
-                                    tap_b[2] <= dec_tap2[15:8];  tap_a[2] <= dec_tap2[7:0];
-                                end
-                                if (cur_tile_mask[3]) begin
-                                    tap_r[3] <= dec_tap3[31:24]; tap_g[3] <= dec_tap3[23:16];
-                                    tap_b[3] <= dec_tap3[15:8];  tap_a[3] <= dec_tap3[7:0];
-                                end
-                            end
+                                if (c_fmt == 4'h6)
+                                    rgba8_pass2 <= 1'b0;
 
-                            if (!b_en) begin
-                                // Nearest-neighbor complete right here!
-                                if (c_fmt == 4'h6) begin
-                                    resp_r <= tap_r[0];       resp_g <= dec_tap0[15:8];
-                                    resp_b <= dec_tap0[7:0];  resp_a <= tap_a[0];
+                                if (!b_en) begin
+                                    if (c_fmt == 4'h6) begin
+                                        resp_r <= tap_r[0];       resp_g <= dec_tap_a[15:8];
+                                        resp_b <= dec_tap_a[7:0]; resp_a <= tap_a[0];
+                                    end else begin
+                                        resp_r <= dec_tap_a[31:24]; resp_g <= dec_tap_a[23:16];
+                                        resp_b <= dec_tap_a[15:8];  resp_a <= dec_tap_a[7:0];
+                                    end
+                                    resp_valid <= 1'b1;
+                                    tst        <= TS_IDLE;
+                                end else if (tile_pass_idx < tile_pass_cnt) begin
+                                    logic [1:0] nxt_p;
+                                    nxt_p          = tile_pass_idx + 2'd1;
+                                    tile_pass_idx <= nxt_p;
+                                    cur_tile_pa   <= tile_pa_list[nxt_p];
+                                    cur_tile_mask <= tile_mask_list[nxt_p];
+                                    tst           <= TS_NEXT_TILE;
                                 end else begin
-                                    resp_r <= dec_tap0[31:24]; resp_g <= dec_tap0[23:16];
-                                    resp_b <= dec_tap0[15:8];  resp_a <= dec_tap0[7:0];
+                                    tst <= TS_BLEND_P1;
                                 end
-                                resp_valid <= 1'b1;
-                                tst        <= TS_IDLE;
-                            end else if (tile_pass_idx < tile_pass_cnt) begin
-                                logic [1:0] nxt_p;
-                                nxt_p          = tile_pass_idx + 2'd1;
-                                tile_pass_idx <= nxt_p;
-                                cur_tile_pa   <= tile_pa_list[nxt_p];
-                                cur_tile_mask <= tile_mask_list[nxt_p];
-                                tst           <= TS_NEXT_TILE;
-                            end else begin
-                                tst <= TS_BLEND_P1;
                             end
                         end
                     end else begin
-                        // Cache MISS: select victim way (prefer invalid way, else PLRU)
+                        // Cache MISS: select victim way (prefer invalid way, else RAMB18 PLRU)
                         if (!way0_valid)      fill_way <= 1'b0;
                         else if (!way1_valid) fill_way <= 1'b1;
-                        else                  fill_way <= repl_lru[cur_tile_pa[14:5]];
+                        else                  fill_way <= lru_rdata;
                         fill_word <= 3'd0;
+                        dec_hi    <= 1'b0;
                         if (dma_burst_cap) begin
-                            // Single 4-beat 64-bit ARLEN=3 (32B) burst fill via HP2!
                             dma_req   <= 1'b1;
                             dma_burst <= 1'b1;
                             dma_addr  <= {cur_tile_pa[24:5], 5'b00000};
@@ -1093,24 +1164,18 @@ module flipper_gx_tex (
 
                 TS_FILL_WAIT: begin
                     if (dma_burst_cap) begin
-                        if (dma_burst_valid) begin
-                            fill_buf[{dma_burst_idx, 6'd0} +: 64] <= bswap_beat64(dma_rdata64);
-                        end
                         if (dma_ready) begin
                             dma_req   <= 1'b0;
                             dma_burst <= 1'b0;
-                            fill_buf  <= fill_complete_tile;
-                            repl_lru[cur_tile_pa[14:5]] <= ~fill_way;
+                            dec_hi    <= 1'b0;
                             tst       <= TS_FILL_DECODE;
                         end
                     end else begin
                         if (dma_ready) begin
                             dma_req <= 1'b0;
-                            fill_buf[{fill_word, 5'd0} +: 32] <= dma_rdata;
                             if (fill_word == 3'd7) begin
-                                fill_buf <= fill_complete_tile;
-                                repl_lru[cur_tile_pa[14:5]] <= ~fill_way;
-                                tst <= TS_FILL_DECODE;
+                                dec_hi <= 1'b0;
+                                tst    <= TS_FILL_DECODE;
                             end else begin
                                 fill_word <= fill_word + 3'd1;
                                 tst       <= TS_FILL_REQ;
@@ -1119,42 +1184,33 @@ module flipper_gx_tex (
                     end
                 end
 
-                // 4-Port Parallel TLUT BRAM Lookup (launched combinationally in TS_TLUT_RD!)
+                // 2-Port Parallel TLUT BRAM Lookup (launched combinationally in TS_TLUT_RD!)
                 TS_TLUT_RD: begin
                     tst <= TS_TLUT_CAP;
                 end
 
                 TS_TLUT_CAP: begin
-                    if (cur_tile_mask[0]) begin
-                        tap_r[0] <= tlut_rgba0[31:24]; tap_g[0] <= tlut_rgba0[23:16];
-                        tap_b[0] <= tlut_rgba0[15:8];  tap_a[0] <= tlut_rgba0[7:0];
-                    end
-                    if (cur_tile_mask[1]) begin
-                        tap_r[1] <= tlut_rgba1[31:24]; tap_g[1] <= tlut_rgba1[23:16];
-                        tap_b[1] <= tlut_rgba1[15:8];  tap_a[1] <= tlut_rgba1[7:0];
-                    end
-                    if (cur_tile_mask[2]) begin
-                        tap_r[2] <= tlut_rgba2[31:24]; tap_g[2] <= tlut_rgba2[23:16];
-                        tap_b[2] <= tlut_rgba2[15:8];  tap_a[2] <= tlut_rgba2[7:0];
-                    end
-                    if (cur_tile_mask[3]) begin
-                        tap_r[3] <= tlut_rgba3[31:24]; tap_g[3] <= tlut_rgba3[23:16];
-                        tap_b[3] <= tlut_rgba3[15:8];  tap_a[3] <= tlut_rgba3[7:0];
-                    end
-                    if (!b_en) begin
-                        resp_r <= tlut_rgba0[31:24]; resp_g <= tlut_rgba0[23:16];
-                        resp_b <= tlut_rgba0[15:8];  resp_a <= tlut_rgba0[7:0];
-                        resp_valid <= 1'b1;
-                        tst        <= TS_IDLE;
-                    end else if (tile_pass_idx < tile_pass_cnt) begin
-                        logic [1:0] nxt_p;
-                        nxt_p          = tile_pass_idx + 2'd1;
-                        tile_pass_idx <= nxt_p;
-                        cur_tile_pa   <= tile_pa_list[nxt_p];
-                        cur_tile_mask <= tile_mask_list[nxt_p];
-                        tst           <= TS_NEXT_TILE;
+                    if ((cur_tile_mask == 4'b1111) && !dec_hi) begin
+                        // 4-tap intra-tile CI4/CI8: beat 0 captured {0,1}; loop once for {2,3}!
+                        dec_hi <= 1'b1;
+                        tst    <= TS_TLUT_RD;
                     end else begin
-                        tst <= TS_BLEND_P1;
+                        dec_hi <= 1'b0;
+                        if (!b_en) begin
+                            resp_r <= tlut_rgba_a[31:24]; resp_g <= tlut_rgba_a[23:16];
+                            resp_b <= tlut_rgba_a[15:8];  resp_a <= tlut_rgba_a[7:0];
+                            resp_valid <= 1'b1;
+                            tst        <= TS_IDLE;
+                        end else if (tile_pass_idx < tile_pass_cnt) begin
+                            logic [1:0] nxt_p;
+                            nxt_p          = tile_pass_idx + 2'd1;
+                            tile_pass_idx <= nxt_p;
+                            cur_tile_pa   <= tile_pa_list[nxt_p];
+                            cur_tile_mask <= tile_mask_list[nxt_p];
+                            tst           <= TS_NEXT_TILE;
+                        end else begin
+                            tst <= TS_BLEND_P1;
+                        end
                     end
                 end
 
