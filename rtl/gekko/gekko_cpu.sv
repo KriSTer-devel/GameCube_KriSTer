@@ -103,20 +103,28 @@ module gekko_cpu
         end
     endfunction
 
+    // Flat 4-level binary-tree leading-zero counter (cuts EX ALU critical path!)
     function automatic logic [31:0] cntlzw32(input logic [31:0] v);
-        integer i;
-        logic [5:0] c;
-        logic found;
+        logic [15:0] v16;
+        logic [7:0]  v8;
+        logic [3:0]  v4;
+        logic [1:0]  v2;
+        logic [4:0]  c;
         begin
-            c = 6'd0;
-            found = 1'b0;
-            for (i = 31; i >= 0; i = i - 1) begin
-                if (!found) begin
-                    if (v[i]) found = 1'b1;
-                    else      c = c + 6'd1;
-                end
+            if (v == 32'd0) begin
+                cntlzw32 = 32'd32;
+            end else begin
+                c[4] = ~(|v[31:16]);
+                v16  = c[4] ? v[15:0]  : v[31:16];
+                c[3] = ~(|v16[15:8]);
+                v8   = c[3] ? v16[7:0] : v16[15:8];
+                c[2] = ~(|v8[7:4]);
+                v4   = c[2] ? v8[3:0]  : v8[7:4];
+                c[1] = ~(|v4[3:2]);
+                v2   = c[1] ? v4[1:0]  : v4[3:2];
+                c[0] = ~v2[1];
+                cntlzw32 = {27'd0, c};
             end
-            cntlzw32 = {26'd0, c};
         end
     endfunction
 
@@ -196,49 +204,50 @@ module gekko_cpu
         end
     endfunction
 
-    // GQR Dequantize raw 8/16/32-bit -> IEEE-754 FP32 (unsigned magnitude only -> Vivado safe)
+    // GK-3: GQR Dequantize raw 8/16-bit -> IEEE-754 FP32 (16-bit binary-tree CLZ -> half LUTs/depth!)
     function automatic logic [31:0] gqr_dequant(
         input logic [31:0] raw,
         input logic [2:0]  qtype,
         input logic [5:0]  qscale
     );
-        logic [31:0] mag, norm;
+        logic [15:0] mag16, norm16;
+        logic [7:0]  v8;
+        logic [3:0]  v4;
+        logic [1:0]  v2;
         logic        neg;
-        logic [4:0]  lz;
-        logic        found;
+        logic [3:0]  lz16;
         logic [9:0]  exp_u;
         logic [9:0]  sc_ext;
-        integer      k;
         begin
             sc_ext = {{4{qscale[5]}}, qscale};
             if (qtype == 3'd0) begin
                 gqr_dequant = raw;
             end else begin
                 case (qtype)
-                    3'd4: begin neg = 1'b0;   mag = {24'd0, raw[7:0]}; end
-                    3'd5: begin neg = 1'b0;   mag = {16'd0, raw[15:0]}; end
-                    3'd6: begin neg = raw[7]; mag = raw[7]  ? {24'd0, (~raw[7:0])  + 8'd1}  : {24'd0, raw[7:0]}; end
-                    3'd7: begin neg = raw[15];mag = raw[15] ? {16'd0, (~raw[15:0]) + 16'd1} : {16'd0, raw[15:0]}; end
-                    default: begin neg = 1'b0; mag = {16'd0, raw[15:0]}; end
+                    3'd4: begin neg = 1'b0;    mag16 = {8'd0, raw[7:0]}; end
+                    3'd5: begin neg = 1'b0;    mag16 = raw[15:0]; end
+                    3'd6: begin neg = raw[7];  mag16 = raw[7]  ? {8'd0, (~raw[7:0])  + 8'd1} : {8'd0, raw[7:0]}; end
+                    3'd7: begin neg = raw[15]; mag16 = raw[15] ? ((~raw[15:0]) + 16'd1)       : raw[15:0]; end
+                    default: begin neg = 1'b0; mag16 = raw[15:0]; end
                 endcase
-                if (mag == 32'd0) begin
+                if (mag16 == 16'd0) begin
                     gqr_dequant = 32'd0;
                 end else begin
-                    lz = 5'd0; found = 1'b0;
-                    for (k = 31; k >= 0; k = k - 1) begin
-                        if (!found) begin
-                            if (mag[k]) found = 1'b1;
-                            else        lz = lz + 5'd1;
-                        end
-                    end
-                    norm  = mag << lz;
-                    exp_u = 10'd158 - {5'd0, lz} - sc_ext;
+                    lz16[3] = ~(|mag16[15:8]);
+                    v8      = lz16[3] ? mag16[7:0] : mag16[15:8];
+                    lz16[2] = ~(|v8[7:4]);
+                    v4      = lz16[2] ? v8[3:0]    : v8[7:4];
+                    lz16[1] = ~(|v4[3:2]);
+                    v2      = lz16[1] ? v4[1:0]    : v4[3:2];
+                    lz16[0] = ~v2[1];
+                    norm16  = mag16 << lz16;
+                    exp_u   = 10'd142 - {6'd0, lz16} - sc_ext;
                     if (exp_u[9] || exp_u == 10'd0)
                         gqr_dequant = {neg, 31'd0};
                     else if (exp_u >= 10'd255)
                         gqr_dequant = {neg, 8'hFF, 23'd0};
                     else
-                        gqr_dequant = {neg, exp_u[7:0], norm[30:8]};
+                        gqr_dequant = {neg, exp_u[7:0], norm16[14:0], 8'd0};
                 end
             end
         end
@@ -840,6 +849,11 @@ module gekko_cpu
     logic        ex_writes_cr_late, ex_writes_xer_late;
     logic        ex_reads_cr, ex_reads_xer;
     logic [31:0] ex_ra_r, ex_rb_r, ex_rs_r;
+    // Precomputed ID->EX forwarding select bits (removes 5-bit MEM comparators & class decode from EX critical path!)
+    logic        ex_ra_is_zero;
+    logic        ex_fwd_ra_alu, ex_fwd_ra_ea;
+    logic        ex_fwd_rb_alu, ex_fwd_rb_ea;
+    logic        ex_fwd_rs_alu, ex_fwd_rs_ea;
 
     // --- Stage 4: MEM ---
     typedef enum logic [4:0] {
@@ -852,6 +866,7 @@ module gekko_cpu
         MM_BUS_WAIT,
         MM_BUS_HI,
         MM_WGP_WAIT,
+        MM_PSQ_DEQ,
         MM_PSQ_QUANT,
         MM_LC_HI,
         MM_LC_WR_LO,
@@ -1589,31 +1604,34 @@ module gekko_cpu
     // =========================================================================
     // 9. EX Stage: Forwarding + Shared ALU + Shared Shifter + Branch + Shared DBAT
     // =========================================================================
-    // MEM -> EX forwarding eligibility (ALU result or Load/Store Update EA is ready in MEM!)
-    wire mem_fwd_dst_ok = mem_v && mem_gpr_we &&
-                          (mem_cls == CLS_ALU || (mem_cls == CLS_STORE && mem_upd_we));
-    wire mem_fwd_upd_ok = mem_v && mem_upd_we && (mem_cls == CLS_LOAD || mem_cls == CLS_STORE);
+    // Precomputed MEM->EX forwarding selects (latched in ID, gated by mem_v) + flat WB compare
+    wire ex_fwd_ra_m1 = mem_v && ex_fwd_ra_alu;
+    wire ex_fwd_ra_m2 = mem_v && ex_fwd_ra_ea;
+    wire ex_fwd_rb_m1 = mem_v && ex_fwd_rb_alu;
+    wire ex_fwd_rb_m2 = mem_v && ex_fwd_rb_ea;
+    wire ex_fwd_rs_m1 = mem_v && ex_fwd_rs_alu;
+    wire ex_fwd_rs_m2 = mem_v && ex_fwd_rs_ea;
 
-    // Forwarding Priority: MEM > WB > ID-latched
-    wire [31:0] fwd_ra = (mem_fwd_dst_ok && (mem_dst == ex_ra)) ? mem_alu_res :
-                         (mem_fwd_upd_ok && (mem_ra  == ex_ra)) ? mem_ea      :
-                         (wb_gpr_we && (wb_gpr_dst == ex_ra))   ? wb_gpr_val  : ex_ra_r;
-    wire [31:0] fwd_rb = (mem_fwd_dst_ok && (mem_dst == ex_rb)) ? mem_alu_res :
-                         (mem_fwd_upd_ok && (mem_ra  == ex_rb)) ? mem_ea      :
-                         (wb_gpr_we && (wb_gpr_dst == ex_rb))   ? wb_gpr_val  : ex_rb_r;
-    wire [31:0] fwd_rs = (mem_fwd_dst_ok && (mem_dst == ex_rs)) ? mem_alu_res :
-                         (mem_fwd_upd_ok && (mem_ra  == ex_rs)) ? mem_ea      :
-                         (wb_gpr_we && (wb_gpr_dst == ex_rs))   ? wb_gpr_val  : ex_rs_r;
-
-    wire [31:0] ex_val_ra0 = (ex_ra == 5'd0) ? 32'd0 : fwd_ra;
-    wire [31:0] ex_val_ra  = fwd_ra;
-    wire [31:0] ex_val_rb  = fwd_rb;
-    wire [31:0] ex_val_rs  = fwd_rs;
-
-    // WB -> EX capture signals when EX is stalled
+    // WB -> EX forwarding & capture signals when EX is stalled
     wire wb_fwd_ra = wb_gpr_we && (wb_gpr_dst == ex_ra);
     wire wb_fwd_rb = wb_gpr_we && (wb_gpr_dst == ex_rb);
     wire wb_fwd_rs = wb_gpr_we && (wb_gpr_dst == ex_rs);
+
+    // Flat Forwarding Muxes: Priority MEM(ALU) > MEM(EA) > WB > ID-latched
+    wire [31:0] fwd_ra = ex_fwd_ra_m1 ? mem_alu_res :
+                         ex_fwd_ra_m2 ? mem_ea      :
+                         wb_fwd_ra    ? wb_gpr_val  : ex_ra_r;
+    wire [31:0] fwd_rb = ex_fwd_rb_m1 ? mem_alu_res :
+                         ex_fwd_rb_m2 ? mem_ea      :
+                         wb_fwd_rb    ? wb_gpr_val  : ex_rb_r;
+    wire [31:0] fwd_rs = ex_fwd_rs_m1 ? mem_alu_res :
+                         ex_fwd_rs_m2 ? mem_ea      :
+                         wb_fwd_rs    ? wb_gpr_val  : ex_rs_r;
+
+    wire [31:0] ex_val_ra0 = ex_ra_is_zero ? 32'd0 : fwd_ra;
+    wire [31:0] ex_val_ra  = fwd_ra;
+    wire [31:0] ex_val_rb  = fwd_rb;
+    wire [31:0] ex_val_rs  = fwd_rs;
 
     // EX instruction subfields
     wire [5:0]  ex_opcd  = ex_insn[31:26];
@@ -2219,11 +2237,13 @@ module gekko_cpu
     wire mem_fast_fp64_st = mem_is_fp && mem_is_fp64 && (!mem_is_psq || mem_psq_type == 3'd0) &&
                             (mem_pa[2:0] == 3'd0) && mem_dc_hit && !mem_spans_dw;
 
-    // Fast 1-cycle load/store hit checks in MM_IDLE
+    // Fast 1-cycle load/store hit checks in MM_IDLE (quantized psq_l uses 1-cycle MM_PSQ_DEQ -> cuts 30-lvl path!)
     wire mem_fast_dc_ld = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_LOAD) && mem_dc_hit &&
-                          !mem_spans_dw && !(mem_is_fp && mem_is_fp64 && !mem_fast_fp64_ld) &&
+                          !mem_spans_dw && !(mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) &&
+                          !(mem_is_fp && mem_is_fp64 && !mem_fast_fp64_ld) &&
                           !(mem_gpr_we && mem_upd_we); // int lwzu needs 1 extra cycle for 2nd GPR write
     wire mem_fast_lc_ld = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_LOAD) && mem_is_lcache &&
+                          !(mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) &&
                           !(mem_is_fp && mem_is_fp64) && !(mem_gpr_we && mem_upd_we);
 
     wire mem_fast_dc_st = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_STORE) && mem_dc_hit &&
@@ -2258,15 +2278,16 @@ module gekko_cpu
 
     assign mem_stall = (mm_st != MM_IDLE) || mem_idle_needs_stall;
 
-    // Shared 1x gqr_dequant and 1x gqr_quant instances (saves ~1.5K LUTs!)
-    logic [31:0] deq_in_raw;
+    // GK-3: Shared 1x gqr_dequant driven ONLY by registered FF (MM_PSQ_DEQ) -> 0 BRAM/hit logic ahead of it!
+    wire  [31:0] deq_in_raw  = mm_beat[0] ? mem_alu_res : mem_hi_word;
     wire  [31:0] deq_out_f32 = gqr_dequant(deq_in_raw, mem_psq_type, mem_psq_scale);
     wire  [31:0] qnt_out_0   = gqr_quant(mem_psq_f0, mem_psq_type, mem_psq_scale);
     wire  [31:0] qnt_out_1   = gqr_quant(mem_psq_f1, mem_psq_type, mem_psq_scale);
 
     // Format load result for fast L1 D$ / Locked Cache / Bus paths
-    logic [31:0] mem_ld_raw32, mem_ld_fmt32;
+    logic [31:0] mem_ld_raw32, mem_ld_fmt32, lc_hi_raw32;
     always_comb begin
+        logic [31:0] ea_hi;
         if (mem_is_lcache) begin
             case (mem_sz)
                 3'd1: begin
@@ -2294,26 +2315,19 @@ module gekko_cpu
             default: mem_ld_fmt32 = mem_bswap ? bswap32(mem_ld_raw32) : mem_ld_raw32;
         endcase
 
-        if (mm_st == MM_LC_HI) begin
-            logic [31:0] ea_hi;
-            ea_hi = mem_ea + {29'd0, mem_sz};
-            case (mem_sz)
-                3'd1: begin
-                    case (ea_hi[1:0])
-                        2'd0: deq_in_raw = {24'd0, lc_rdata[31:24]};
-                        2'd1: deq_in_raw = {24'd0, lc_rdata[23:16]};
-                        2'd2: deq_in_raw = {24'd0, lc_rdata[15:8]};
-                        2'd3: deq_in_raw = {24'd0, lc_rdata[7:0]};
-                    endcase
-                end
-                3'd2: deq_in_raw = ea_hi[1] ? {16'd0, lc_rdata[15:0]} : {16'd0, lc_rdata[31:16]};
-                default: deq_in_raw = lc_rdata;
-            endcase
-        end else if (mm_st == MM_BUS_WAIT || mm_st == MM_BUS_HI) begin
-            deq_in_raw = bus_rdata;
-        end else begin
-            deq_in_raw = mem_ld_raw32;
-        end
+        ea_hi = mem_ea + {29'd0, mem_sz};
+        case (mem_sz)
+            3'd1: begin
+                case (ea_hi[1:0])
+                    2'd0: lc_hi_raw32 = {24'd0, lc_rdata[31:24]};
+                    2'd1: lc_hi_raw32 = {24'd0, lc_rdata[23:16]};
+                    2'd2: lc_hi_raw32 = {24'd0, lc_rdata[15:8]};
+                    2'd3: lc_hi_raw32 = {24'd0, lc_rdata[7:0]};
+                endcase
+            end
+            3'd2: lc_hi_raw32 = ea_hi[1] ? {16'd0, lc_rdata[15:0]} : {16'd0, lc_rdata[31:16]};
+            default: lc_hi_raw32 = lc_rdata;
+        endcase
     end
 
     // Pack store data for 1-cycle L1 D$ hit
@@ -2374,12 +2388,12 @@ module gekko_cpu
     wire [71:0] multi_st_pack = pack_be64(multi_pa[2:0], multi_st_sz, multi_st_word);
 
     // -------------------------------------------------------------------------
-    // L1 D$ Data & Tag BRAM Control Muxes
+    // L1 D$ Data, Tag & Dirty BRAM Control Muxes
     // -------------------------------------------------------------------------
+    // Speculative L1 D$ probe directly from ex_ea_raw (BAT pages >= 128 KB -> ex_pa[16:0] == ex_ea[16:0]!).
+    // Cuts DBAT / is_mem1_pa / is_wgp_addr / is_lcache_addr / ex_stwcx_ok completely out of BRAM RE/ADDR path!
     wire ex_dc_probe = ex_fire && !ex_fp_trap && (
-        ((ex_cls == CLS_LOAD) && ex_is_mem1_cached) ||
-        ((ex_cls == CLS_STORE) && (!ex_is_stwcx || ex_stwcx_ok) && is_mem1_pa(ex_pa) && !ex_is_lcache && !ex_is_wgp) ||
-        (ex_cls == CLS_CACHE && ex_xo10 != 10'd982 && ex_is_mem1_cached)
+        (ex_cls == CLS_LOAD) || (ex_cls == CLS_STORE) || (ex_cls == CLS_CACHE && ex_xo10 != 10'd982)
     );
 
     always_comb begin
@@ -2438,7 +2452,7 @@ module gekko_cpu
             dc_d_raddr = multi_pa[13:3];
         end else if (ex_dc_probe) begin
             dc_d_re    = 1'b1;
-            dc_d_raddr = ex_pa[13:3];
+            dc_d_raddr = ex_ea_raw[13:3];
         end
 
         // --- D$ Tag BRAM Port A (priority: scrub > snoop inval > CPU inval > fill commit > dcbz > reads) ---
@@ -2488,7 +2502,7 @@ module gekko_cpu
             dc_t_a_addr  = multi_pa[13:5];
         end else if (ex_dc_probe) begin
             dc_t_a_en    = 1'b1;
-            dc_t_a_addr  = ex_pa[13:5];
+            dc_t_a_addr  = ex_ea_raw[13:5];
         end
 
         // --- D$ Dirty+Epoch SDP BRAM Port B (always reads in lockstep with Tag BRAM Port A reads) ---
@@ -2505,7 +2519,7 @@ module gekko_cpu
             dc_dirty_raddr = multi_pa[13:5];
         end else if (ex_dc_probe) begin
             dc_dirty_re    = 1'b1;
-            dc_dirty_raddr = ex_pa[13:5];
+            dc_dirty_raddr = ex_ea_raw[13:5];
         end
     end
 
@@ -2760,6 +2774,10 @@ module gekko_cpu
             ex_mem_sz <= 3'd4; ex_writes_cr_late <= 1'b0; ex_writes_xer_late <= 1'b0;
             ex_reads_cr <= 1'b0; ex_reads_xer <= 1'b0;
             ex_ra_r <= 32'd0; ex_rb_r <= 32'd0; ex_rs_r <= 32'd0;
+            ex_ra_is_zero <= 1'b1;
+            ex_fwd_ra_alu <= 1'b0; ex_fwd_ra_ea <= 1'b0;
+            ex_fwd_rb_alu <= 1'b0; ex_fwd_rb_ea <= 1'b0;
+            ex_fwd_rs_alu <= 1'b0; ex_fwd_rs_ea <= 1'b0;
 
             mm_st <= MM_IDLE;
             mem_v <= 1'b0; mem_pc <= RESET_PC; mem_insn <= 32'h6000_0000; mem_cls <= CLS_NOP;
@@ -3196,13 +3214,17 @@ module gekko_cpu
                                     end
                                     if (mem_is_lcache) begin
                                         if (mem_is_fp && mem_is_fp64) begin
-                                            mem_hi_word <= mem_is_psq ? deq_out_f32 : mem_ld_raw32;
+                                            mem_hi_word <= mem_ld_raw32;
                                             mm_st       <= MM_LC_HI;
+                                        end else if (mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) begin
+                                            mem_alu_res <= mem_ld_raw32;
+                                            mm_beat     <= 3'd1;
+                                            mm_st       <= MM_PSQ_DEQ;
                                         end else if (mem_is_fp) begin
                                             fpr_wr_en   <= 1'b1;
                                             fpr_wr_idx  <= mem_dst;
                                             fpr_wr_mode <= mem_is_psq ? 2'd2 : 2'd0;
-                                            fpr_wr_data <= mem_is_psq ? {deq_out_f32, 32'h3F80_0000} : {32'd0, mem_ld_raw32};
+                                            fpr_wr_data <= mem_is_psq ? {mem_ld_raw32, 32'h3F80_0000} : {32'd0, mem_ld_raw32};
                                             wb_v        <= 1'b1;
                                             wb_pc       <= mem_pc;
                                             wb_insn     <= mem_insn;
@@ -3244,11 +3266,15 @@ module gekko_cpu
                                                 wb_gpr_we   <= mem_upd_we;
                                                 wb_gpr_dst  <= mem_ra;
                                                 wb_gpr_val  <= mem_ea;
+                                            end else if (mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) begin
+                                                mem_alu_res <= mem_ld_raw32;
+                                                mm_beat     <= 3'd1;
+                                                mm_st       <= MM_PSQ_DEQ;
                                             end else if (mem_is_fp) begin
                                                 fpr_wr_en   <= 1'b1;
                                                 fpr_wr_idx  <= mem_dst;
                                                 fpr_wr_mode <= mem_is_psq ? 2'd2 : 2'd0;
-                                                fpr_wr_data <= mem_is_psq ? {deq_out_f32, 32'h3F80_0000} : {32'd0, mem_ld_raw32};
+                                                fpr_wr_data <= mem_is_psq ? {mem_ld_raw32, 32'h3F80_0000} : {32'd0, mem_ld_raw32};
                                                 wb_v        <= 1'b1;
                                                 wb_pc       <= mem_pc;
                                                 wb_insn     <= mem_insn;
@@ -3308,7 +3334,7 @@ module gekko_cpu
                                             dc_lru_we    <= 1'b1;
                                             dc_lru_waddr <= mem_pa[13:5];
                                             dc_lru_wdata <= ~mem_hit_way;
-                                            mem_hi_word          <= mem_is_psq ? deq_out_f32 : mem_ld_raw32;
+                                            mem_hi_word          <= mem_ld_raw32;
                                             mem_pa               <= mem_pa + {29'd0, mem_sz};
                                             mm_split_hi          <= 1'b1;
                                             mm_redo_from_multi   <= 1'b0;
@@ -3783,31 +3809,37 @@ module gekko_cpu
                             dc_lru_we    <= 1'b1;
                             dc_lru_waddr <= mem_pa[13:5];
                             dc_lru_wdata <= ~mem_hit_way;
-                            if (mem_cls == CLS_LOAD) begin
-                                fpr_wr_en   <= 1'b1;
-                                fpr_wr_idx  <= mem_dst;
-                                fpr_wr_mode <= mem_is_psq ? 2'd2 : 2'd1;
-                                fpr_wr_data <= mem_is_psq ? {mem_hi_word, deq_out_f32} : {mem_hi_word, mem_ld_raw32};
+                            if (mem_cls == CLS_LOAD && mem_is_psq && mem_psq_type != 3'd0) begin
+                                mem_alu_res <= mem_ld_raw32;
+                                mm_beat     <= 3'd0;
+                                mm_st       <= MM_PSQ_DEQ;
                             end else begin
-                                // Store element 1 written combinationally by mem_split_dc_st1 right now!
-                                dc_dirty_wr_we           <= mem_hit_way ? 2'b10 : 2'b01;
-                                dc_dirty_wr_addr         <= mem_pa[13:5];
-                                dc_dirty_wr_data         <= {dc_epoch, 1'b1, dc_epoch, 1'b1};
-                                dc_dirty_grp[mem_pa[13:8]] <= 1'b1;
-                                st_fwd_v    <= 1'b1;
-                                st_fwd_pa   <= mem_pa[24:3];
-                                st_fwd_be   <= st_pack_32[71:64];
-                                st_fwd_data <= st_pack_32[63:0];
+                                if (mem_cls == CLS_LOAD) begin
+                                    fpr_wr_en   <= 1'b1;
+                                    fpr_wr_idx  <= mem_dst;
+                                    fpr_wr_mode <= mem_is_psq ? 2'd2 : 2'd1;
+                                    fpr_wr_data <= {mem_hi_word, mem_ld_raw32};
+                                end else begin
+                                    // Store element 1 written combinationally by mem_split_dc_st1 right now!
+                                    dc_dirty_wr_we           <= mem_hit_way ? 2'b10 : 2'b01;
+                                    dc_dirty_wr_addr         <= mem_pa[13:5];
+                                    dc_dirty_wr_data         <= {dc_epoch, 1'b1, dc_epoch, 1'b1};
+                                    dc_dirty_grp[mem_pa[13:8]] <= 1'b1;
+                                    st_fwd_v    <= 1'b1;
+                                    st_fwd_pa   <= mem_pa[24:3];
+                                    st_fwd_be   <= st_pack_32[71:64];
+                                    st_fwd_data <= st_pack_32[63:0];
+                                end
+                                mm_split_hi <= 1'b0;
+                                wb_v        <= 1'b1;
+                                wb_pc       <= mem_pc;
+                                wb_insn     <= mem_insn;
+                                wb_gpr_we   <= mem_upd_we;
+                                wb_gpr_dst  <= mem_ra;
+                                wb_gpr_val  <= mem_ea; // Exact original EA!
+                                mem_v       <= 1'b0;
+                                mm_st       <= MM_IDLE;
                             end
-                            mm_split_hi <= 1'b0;
-                            wb_v        <= 1'b1;
-                            wb_pc       <= mem_pc;
-                            wb_insn     <= mem_insn;
-                            wb_gpr_we   <= mem_upd_we;
-                            wb_gpr_dst  <= mem_ra;
-                            wb_gpr_val  <= mem_ea; // Exact original EA!
-                            mem_v       <= 1'b0;
-                            mm_st       <= MM_IDLE;
                         end else begin
                             // Element 1 crossed a 32B cache-line boundary and missed!
                             logic vway, vdirty;
@@ -3873,7 +3905,7 @@ module gekko_cpu
                             if (mem_cls == CLS_LOAD) begin
                                 if (mem_is_fp) begin
                                     if (mem_is_fp64) begin
-                                        mem_hi_word      <= mem_is_psq ? deq_out_f32 : bus_rdata;
+                                        mem_hi_word      <= bus_rdata;
                                         mm_dc_bus_req    <= 1'b1;
                                         mm_dc_bus_we     <= 1'b0;
                                         mm_dc_bus_burst  <= 1'b0;
@@ -3881,11 +3913,15 @@ module gekko_cpu
                                         mm_dc_bus_size   <= mem_sz;
                                         mm_dc_bus_addr   <= mem_pa + {29'd0, mem_sz};
                                         mm_st            <= MM_BUS_HI;
+                                    end else if (mem_is_psq && mem_psq_type != 3'd0) begin
+                                        mem_alu_res <= bus_rdata;
+                                        mm_beat     <= 3'd1;
+                                        mm_st       <= MM_PSQ_DEQ;
                                     end else begin
                                         fpr_wr_en   <= 1'b1;
                                         fpr_wr_idx  <= mem_dst;
                                         fpr_wr_mode <= mem_is_psq ? 2'd2 : 2'd0;
-                                        fpr_wr_data <= mem_is_psq ? {deq_out_f32, 32'h3F80_0000} : {32'd0, bus_rdata};
+                                        fpr_wr_data <= mem_is_psq ? {bus_rdata, 32'h3F80_0000} : {32'd0, bus_rdata};
                                         wb_v        <= 1'b1; wb_pc <= mem_pc; wb_insn <= mem_insn;
                                         wb_gpr_we   <= mem_upd_we; wb_gpr_dst <= mem_ra; wb_gpr_val <= mem_ea;
                                         mem_v       <= 1'b0;
@@ -3936,16 +3972,46 @@ module gekko_cpu
 
                     MM_BUS_HI: begin
                         if (bus_owner == BO_DC_UNC && bus_ready) begin
-                            if (mem_cls == CLS_LOAD) begin
-                                fpr_wr_en   <= 1'b1;
-                                fpr_wr_idx  <= mem_dst;
-                                fpr_wr_mode <= mem_is_psq ? 2'd2 : 2'd1;
-                                fpr_wr_data <= mem_is_psq ? {mem_hi_word, deq_out_f32} : {mem_hi_word, bus_rdata};
+                            if (mem_cls == CLS_LOAD && mem_is_psq && mem_psq_type != 3'd0) begin
+                                mem_alu_res <= bus_rdata;
+                                mm_beat     <= 3'd0;
+                                mm_st       <= MM_PSQ_DEQ;
+                            end else begin
+                                if (mem_cls == CLS_LOAD) begin
+                                    fpr_wr_en   <= 1'b1;
+                                    fpr_wr_idx  <= mem_dst;
+                                    fpr_wr_mode <= mem_is_psq ? 2'd2 : 2'd1;
+                                    fpr_wr_data <= {mem_hi_word, bus_rdata};
+                                end
+                                wb_v       <= 1'b1; wb_pc <= mem_pc; wb_insn <= mem_insn;
+                                wb_gpr_we  <= mem_upd_we; wb_gpr_dst <= mem_ra; wb_gpr_val <= mem_ea;
+                                mem_v      <= 1'b0;
+                                mm_st      <= MM_IDLE;
                             end
-                            wb_v       <= 1'b1; wb_pc <= mem_pc; wb_insn <= mem_insn;
-                            wb_gpr_we  <= mem_upd_we; wb_gpr_dst <= mem_ra; wb_gpr_val <= mem_ea;
-                            mem_v      <= 1'b0;
-                            mm_st      <= MM_IDLE;
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // GK-3: Quantized psq_l Dedicated Pipeline Stage (Pure FF -> gqr_dequant -> FPR!)
+                    // ---------------------------------------------------------
+                    MM_PSQ_DEQ: begin
+                        if (!mm_beat[0]) begin
+                            mem_hi_word <= deq_out_f32;
+                            mm_beat     <= 3'd1;
+                        end else begin
+                            fpr_wr_en   <= 1'b1;
+                            fpr_wr_idx  <= mem_dst;
+                            fpr_wr_mode <= 2'd2;
+                            fpr_wr_data <= mem_is_fp64 ? {mem_hi_word, deq_out_f32} : {deq_out_f32, 32'h3F80_0000};
+                            mm_split_hi <= 1'b0;
+                            wb_v        <= 1'b1;
+                            wb_pc       <= mem_pc;
+                            wb_insn     <= mem_insn;
+                            wb_gpr_we   <= mem_upd_we;
+                            wb_gpr_dst  <= mem_ra;
+                            wb_gpr_val  <= mem_ea;
+                            mem_v       <= 1'b0;
+                            mm_st       <= MM_IDLE;
                         end
                     end
 
@@ -3998,14 +4064,20 @@ module gekko_cpu
                     // Locked Cache 2nd Element Read/Write
                     // ---------------------------------------------------------
                     MM_LC_HI: begin
-                        fpr_wr_en   <= 1'b1;
-                        fpr_wr_idx  <= mem_dst;
-                        fpr_wr_mode <= mem_is_psq ? 2'd2 : 2'd1;
-                        fpr_wr_data <= mem_is_psq ? {mem_hi_word, deq_out_f32} : {mem_hi_word, lc_rdata};
-                        wb_v        <= 1'b1; wb_pc <= mem_pc; wb_insn <= mem_insn;
-                        wb_gpr_we   <= mem_upd_we; wb_gpr_dst <= mem_ra; wb_gpr_val <= mem_ea;
-                        mem_v       <= 1'b0;
-                        mm_st       <= MM_IDLE;
+                        if (mem_is_psq && mem_psq_type != 3'd0) begin
+                            mem_alu_res <= lc_hi_raw32;
+                            mm_beat     <= 3'd0;
+                            mm_st       <= MM_PSQ_DEQ;
+                        end else begin
+                            fpr_wr_en   <= 1'b1;
+                            fpr_wr_idx  <= mem_dst;
+                            fpr_wr_mode <= mem_is_psq ? 2'd2 : 2'd1;
+                            fpr_wr_data <= {mem_hi_word, lc_rdata};
+                            wb_v        <= 1'b1; wb_pc <= mem_pc; wb_insn <= mem_insn;
+                            wb_gpr_we   <= mem_upd_we; wb_gpr_dst <= mem_ra; wb_gpr_val <= mem_ea;
+                            mem_v       <= 1'b0;
+                            mm_st       <= MM_IDLE;
+                        end
                     end
 
                     MM_LC_WR_LO: begin
@@ -4777,6 +4849,20 @@ module gekko_cpu
                     ex_ra_r            <= id_val_ra;
                     ex_rb_r            <= id_val_rb;
                     ex_rs_r            <= id_val_rs;
+                    ex_ra_is_zero      <= (id_rA == 5'd0);
+                    begin
+                        logic nm_dst_ok, nm_upd_ok;
+                        nm_dst_ok = ex_fire && !ex_fp_trap && ex_gpr_we &&
+                                    (ex_cls == CLS_ALU || (ex_cls == CLS_STORE && ex_upd_we));
+                        nm_upd_ok = ex_fire && !ex_fp_trap && ex_upd_we &&
+                                    (ex_cls == CLS_LOAD || ex_cls == CLS_STORE);
+                        ex_fwd_ra_alu <= nm_dst_ok && (ex_dst == id_rA);
+                        ex_fwd_ra_ea  <= !(nm_dst_ok && (ex_dst == id_rA)) && nm_upd_ok && (ex_ra == id_rA);
+                        ex_fwd_rb_alu <= nm_dst_ok && (ex_dst == id_rB);
+                        ex_fwd_rb_ea  <= !(nm_dst_ok && (ex_dst == id_rB)) && nm_upd_ok && (ex_ra == id_rB);
+                        ex_fwd_rs_alu <= nm_dst_ok && (ex_dst == id_rS);
+                        ex_fwd_rs_ea  <= !(nm_dst_ok && (ex_dst == id_rS)) && nm_upd_ok && (ex_ra == id_rS);
+                    end
                 end else begin
                     ex_v <= 1'b0;
                 end
