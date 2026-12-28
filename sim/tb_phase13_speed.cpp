@@ -288,9 +288,13 @@ int main(int argc, char** argv) {
     code.push_back(stw(18, 0x4C, 20));
     code.push_back(stw(19, 0x50, 20));
 
-    // Write completion magic 0xCAFE_1300 to 0x8001_0000
+    // Write completion magic 0xCAFE_1300 to 0x8001_0000 and flush all 3 mailbox cache lines (+0x20, +0x40, then +0x00)
     emit_li32(code, 3, 0xCAFE1300u);
     code.push_back(stw(3, 0x00, 20));
+    code.push_back(addi(21, 20, 0x20));
+    code.push_back(addi(22, 20, 0x40));
+    code.push_back(dcbst(0, 21));
+    code.push_back(dcbst(0, 22));
     code.push_back(dcbst(0, 20));
     code.push_back(sync_op());
     // Halt loop

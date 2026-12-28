@@ -135,7 +135,10 @@ module tb_phase12_unit
         .resp_valid(fpu_resp_v), .resp_cr_we(fpu_cr_we), .resp_cr_field(fpu_cr_field),
         .resp_cr_val(fpu_cr_val), .fpscr_out(fpu_fpscr),
         .fpu_can_accept_pipe(), .fpu_can_accept_nonpipe(),
-        .fpu_pipe_busy(), .fpu_pipe_pending_mask(), .fpu_pending_mask(), .fpr_ps0_exact_f32()
+        .fpu_can_accept_async(), .fpu_can_accept_fast_mv(),
+        .fpu_pipe_busy(), .fpu_pending_mask(), .fpu_pipe_pending_mask(), .fpu_byp_pending_mask(),
+        .fpr_ps0_exact_f32(), .fpu_cr_pending(), .fpu_fast_cmp_val(),
+        .fpu_resp_ex_cr_done(), .fpu_wr_f32_exact()
     );
 
     logic [7:0] st;

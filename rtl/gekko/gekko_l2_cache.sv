@@ -159,18 +159,28 @@ module gekko_l2_cache #(
     wire         pw_full        = (pw_cnt == 5'd16);
     wire         pw_fifo_drained   = pw_empty && !pw_mi_active;
     wire         pw_bvalid_drained = pw_empty && !pw_mi_active && !mi_wr_outstanding;
-    assign       wr_posted_busy = !pw_empty || pw_mi_active || mi_wr_outstanding;
 
-    // 8-Entry CPU 32-Byte Invalidation FIFO (dcbi / dcbf -> zero drops!)
-    (* ram_style = "distributed" *) logic [12:0] inv32_fifo [0:7]; // PA[17:5]
+    // 32-Entry CPU 32-Byte Invalidation FIFO (B10-M1: RAM32M16 + CAM-gated pop -> zero stalls/overflows under fast dcbi!)
+    (* ram_style = "distributed" *) logic [19:0] inv32_fifo [0:31]; // PA[24:5]
     initial begin
-        for (int ii = 0; ii < 8; ii = ii + 1) inv32_fifo[ii] = 13'd0;
+        for (int ii = 0; ii < 32; ii = ii + 1) inv32_fifo[ii] = 20'd0;
     end
-    logic [2:0]  inv32_wptr, inv32_rptr;
-    logic [3:0]  inv32_cnt;
+    logic [4:0]  inv32_wptr, inv32_rptr;
+    logic [5:0]  inv32_cnt;
     logic        inv32_ovf_sweep;
-    wire         inv32_empty = (inv32_cnt == 4'd0);
-    wire         inv32_full  = (inv32_cnt == 4'd8);
+    wire         inv32_empty = (inv32_cnt == 6'd0);
+    wire         inv32_full  = (inv32_cnt == 6'd32);
+    wire [19:0]  inv32_head  = inv32_fifo[inv32_rptr];
+    logic        pw_cam_hit_inv32;
+    always_comb begin
+        pw_cam_hit_inv32 = pw_mi_active && (mi_addr[24:5] == inv32_head);
+        for (int pk = 0; pk < 16; pk = pk + 1) begin
+            if (pw_cam_v[pk] && (pw_addr[pk][24:5] == inv32_head))
+                pw_cam_hit_inv32 = 1'b1;
+        end
+    end
+
+    assign       wr_posted_busy = !pw_empty || pw_mi_active || mi_wr_outstanding || !inv32_empty || inv32_ovf_sweep;
 
     // 32-Entry Full-Tag Snoop FIFO (PA[24:3], 22 bits -> tag-checked L2 snoops + overflow guard!)
     (* ram_style = "distributed" *) logic [21:0] snoop_fifo [0:31];
@@ -346,8 +356,8 @@ module gekko_l2_cache #(
                                !inv32_pending && !di_inv_pend && !di_inval_req && pw_bvalid_drained && snoop_ovf_sweep;
     wire idle_clear_for_cpu = (st == L2_IDLE) && !rst_bump_pend && !inv32_pending && !sweep_pending;
 
-    // Pop 1 entry from inv32_fifo (after PW drain and pipeline idle)
-    wire inv32_pop = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !l2_upd_pend && pw_bvalid_drained &&
+    // Pop 1 entry from inv32_fifo (B10-M1: CAM-gated on !pw_cam_hit(inv32_head) instead of global pw_bvalid_drained!)
+    wire inv32_pop = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !l2_upd_pend && !pw_cam_hit_inv32 &&
                      !inv32_empty && !inv32_ovf_sweep;
 
     // Pop 1 entry from snoop_fifo (runs at 1 snoop/cycle with back-to-back tag bypass!)
@@ -414,7 +424,7 @@ module gekko_l2_cache #(
             l2_tag_wdata = {l2_epoch, l2_tag_eff[10:4], l2_tag_eff[3:0] & ~(4'd1 << snoop_chk_pa[4:3])};
         end else if (inv32_pop) begin
             l2_tag_we    = 1'b1;
-            l2_tag_waddr = inv32_fifo[inv32_rptr][12:0]; // PA[17:5]
+            l2_tag_waddr = inv32_head[12:0]; // PA[17:5]
             l2_tag_wdata = 15'd0;
         end else if (st == L2_DI_INVAL) begin
             l2_tag_we    = 1'b1;
@@ -482,7 +492,7 @@ module gekko_l2_cache #(
             snoop_fifo[snoop_wptr] <= snoop_inval_addr[24:3];
         end
         if (cpu_inval_en && !inv32_full) begin
-            inv32_fifo[inv32_wptr] <= cpu_inval_addr[17:5];
+            inv32_fifo[inv32_wptr] <= cpu_inval_addr[24:5];
         end
         ic_burst_idx    <= ic_burst_idx_nxt;
         ic_burst_data64 <= ic_burst_data64_nxt;
@@ -523,9 +533,9 @@ module gekko_l2_cache #(
             pw_cnt           <= 5'd0;
             pw_mi_active     <= 1'b0;
             ic_burst_valid   <= 1'b0;
-            inv32_wptr       <= 3'd0;
-            inv32_rptr       <= 3'd0;
-            inv32_cnt        <= 4'd0;
+            inv32_wptr       <= 5'd0;
+            inv32_rptr       <= 5'd0;
+            inv32_cnt        <= 6'd0;
             inv32_ovf_sweep  <= 1'b0;
             snoop_wptr       <= 5'd0;
             snoop_rptr       <= 5'd0;
@@ -665,22 +675,22 @@ module gekko_l2_cache #(
             endcase
 
             // -----------------------------------------------------------------
-            // 8-Entry CPU 32B Invalidation FIFO Push/Pop + Overflow Guard
+            // 32-Entry CPU 32B Invalidation FIFO Push/Pop + Overflow Guard
             // -----------------------------------------------------------------
             if (cpu_inval_en) begin
                 if (!inv32_full) begin
-                    inv32_wptr <= inv32_wptr + 3'd1;
+                    inv32_wptr <= inv32_wptr + 5'd1;
                     inv32_push  = 1'b1;
                 end else begin
                     inv32_ovf_sweep <= 1'b1;
                 end
             end
             if (inv32_pop) begin
-                inv32_rptr <= inv32_rptr + 3'd1;
+                inv32_rptr <= inv32_rptr + 5'd1;
             end
             case ({inv32_push, inv32_pop})
-                2'b10: inv32_cnt <= inv32_cnt + 4'd1;
-                2'b01: inv32_cnt <= inv32_cnt - 4'd1;
+                2'b10: inv32_cnt <= inv32_cnt + 6'd1;
+                2'b01: inv32_cnt <= inv32_cnt - 6'd1;
                 default: ;
             endcase
 
@@ -709,7 +719,7 @@ module gekko_l2_cache #(
                 L2_IDLE: begin
                     if (!snoop_chk_pend && !l2_upd_pend && !di_inv_pend && !di_inval_req && inv32_ovf_sweep && pw_bvalid_drained) begin
                         inv32_ovf_sweep <= 1'b0;
-                        inv32_cnt       <= 4'd0;
+                        inv32_cnt       <= 6'd0;
                         inv32_rptr      <= inv32_wptr;
                         di_inv_pa       <= 20'd0;
                         di_inv_rem      <= 20'd8192;

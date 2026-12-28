@@ -37,13 +37,20 @@ module gekko_fpu_ps (
     output logic [3:0]  resp_cr_val,
     output logic [31:0] fpscr_out,
 
-    // Wave 2 Pipelined Issue / Scoreboard Interface (optional for legacy unit TBs)
+    // Wave 2 / B10-F1/F2 Pipelined & Async Issue / Scoreboard Interface
     output logic        fpu_can_accept_pipe,
     output logic        fpu_can_accept_nonpipe,
+    output logic        fpu_can_accept_async,
+    output logic        fpu_can_accept_fast_mv,
     output logic        fpu_pipe_busy,
     output logic [31:0] fpu_pending_mask,
     output logic [31:0] fpu_pipe_pending_mask,
-    output logic [31:0] fpr_ps0_exact_f32
+    output logic [31:0] fpu_byp_pending_mask,
+    output logic [31:0] fpr_ps0_exact_f32,
+    output logic        fpu_cr_pending,
+    output logic [3:0]  fpu_fast_cmp_val,
+    output logic        fpu_resp_ex_cr_done,
+    output logic        fpu_wr_f32_exact
 );
 
     // -------------------------------------------------------------------------
@@ -54,7 +61,6 @@ module gekko_fpu_ps (
     (* ram_style = "distributed" *) logic [31:0] fpr_ps0_f32 [0:31];
     (* ram_style = "distributed" *) logic [31:0] fpr_ps1     [0:31];
     logic [31:0] fpr_ps0_exact_f32_r;
-    assign fpr_ps0_exact_f32 = fpr_ps0_exact_f32_r;
     initial begin
         fpr_ps0_exact_f32_r = 32'hFFFF_FFFF;
         for (int ii = 0; ii < 32; ii = ii + 1) begin
@@ -66,8 +72,6 @@ module gekko_fpu_ps (
     logic [31:0] fpscr;
 
     assign fpscr_out      = fpscr;
-    assign fpr_rd_ps0     = fpr_ps0[fpr_rd_idx];
-    assign fpr_rd_ps1_f32 = fpr_ps1[fpr_rd_idx];
 
     // -------------------------------------------------------------------------
     // Exact IEEE-754 FP32 <-> FP64 Conversion Helpers (flat binary-tree CLZ, <2 ns)
@@ -170,8 +174,6 @@ module gekko_fpu_ps (
                 fp32_norm_to_fp64 = {s, {3'd0, e} + 11'd896, m, 29'd0};
         end
     endfunction
-
-    assign fpr_rd_ps0_f32 = fpr_ps0_f32[fpr_rd_idx];
 
     // -------------------------------------------------------------------------
     // FP64 & FP32 Compare Helpers (fp32_cmp avoids converting PS1 operands to FP64!)
@@ -281,7 +283,7 @@ module gekko_fpu_ps (
     end
 
     // -------------------------------------------------------------------------
-    // Pipelined Unified IEEE-754 FP64/FP32/PS Execution FSM
+    // Pipelined Unified IEEE-754 FP64/FP32/PS Execution FSM (B10-F2 Async!)
     // -------------------------------------------------------------------------
     typedef enum logic [4:0] {
         FS_IDLE,
@@ -290,6 +292,7 @@ module gekko_fpu_ps (
         FS_DECODE_EXEC,
         FS_MUL_P1,
         FS_MUL_P2,
+        FS_MUL_SUM,
         FS_MUL_NORM1,
         FS_MUL_NORM2,
         FS_ADD_PREP,
@@ -303,9 +306,7 @@ module gekko_fpu_ps (
         FS_CTIW,
         FS_CTIW_SHIFT,
         FS_CTIW_WB,
-        FS_LANE_WB,
-        FS_FRSP,
-        FS_CMP
+        FS_FRSP
     } fpu_st_t;
 
     fpu_st_t fst;
@@ -320,7 +321,7 @@ module gekko_fpu_ps (
     logic        r_is_ps;
     logic        r_is_f32;
     logic        r_lane;       // 0 = ps0 / scalar, 1 = ps1
-    logic [63:0] r_a0, r_b0, r_c0;
+    logic [63:0] r_b0;
     logic [31:0] r_a1, r_b1;
 
     // Active scalar FP64 operands for current lane
@@ -331,20 +332,21 @@ module gekko_fpu_ps (
     logic        sub_b;        // Flip sign of op_b in ADD
     logic        neg_final;    // Flip sign of final result (nmadd/nmsub)
 
-    // Sequential 1-DSP48E2 53x53 FP64 Multiplier registers (reset-free DSP PREG!)
+    // B10-F2: Parallel Reset-Free 6-DSP48E2 53x53 FP64 Multiplier (MREG=1, PREG=1, 0 DPIR-2!)
     logic        m_sign;
     logic signed [12:0] m_exp;
     logic        m_special;
     logic [63:0] m_special_val;
-    logic [2:0]  m_step;
-    (* use_dsp = "yes" *) logic signed [44:0] fp64_mul_p; // 27s x 18s -> 1 DSP48E2!
+    (* use_dsp = "yes" *) logic signed [44:0] m_m00, m_m01, m_m02, m_m10, m_m11, m_m12; // MREG=1 (reset-free!)
+    logic signed [44:0] m_p00, m_p01, m_p02, m_p10, m_p11, m_p12;                       // PREG=1 (reset-free!)
+    logic [54:0]  m_top55; // Bits [105:51] of implicit-1 + c51 top terms
     logic [105:0] prod106;
     // FS_MUL_NORM1 -> FS_MUL_NORM2 pipeline registers (cuts -2.204 ns timing path!)
     logic signed [12:0] m_norm_exp;
     logic [51:0] m_norm_frac;
     logic        m_norm_rbit, m_norm_sticky;
 
-    // Pipelined FP64 Adder registers (iterative 16/4/1 alignment & normalization -> -1.2K LUTs!)
+    // Pipelined FP64 Adder registers (B9-7 2-stage barrel align & norm!)
     logic [63:0] add_x, add_y;
     logic        a_s_big, a_s_sml;
     logic [10:0] a_e_big;
@@ -356,12 +358,13 @@ module gekko_fpu_ps (
     logic [56:0] a_sum;
     logic        a_is_zero;
 
-    // Iterative 56-cycle FP64 Divider registers
+    // B10-F2: Radix-4 IEEE-754 FP64/FP32 Divider registers (2 bits/cycle: 14 cyc fdivs, 28 cyc fdiv!)
     logic        d_sign;
     logic signed [12:0] d_exp;
     logic [5:0]  d_cnt;
     logic [55:0] d_rem;
     logic [55:0] d_den;
+    logic [55:0] d_den3;
     logic [55:0] d_quot;
 
     // Scratch vars for combinational calc inside always_ff
@@ -369,13 +372,20 @@ module gekko_fpu_ps (
     logic        r_bit_t, sticky_t, r_inc_t;
     logic [53:0] m_rnd_t;
     logic signed [12:0] e_tmp;
-    logic [56:0] d_sub;
     logic [63:0] res_fp64;
     logic [31:0] res_fp32;
     logic [10:0] rs_e;
     integer      k;
 
-    // Shared FPR read wires & shared FP conversion/compare units (reclaims ~15K LUTs)
+    // Shared pipeline metadata across 4 stages (B10-F1: merged align+add -> 4-stage FMA!)
+    logic       p1_v, p2_v, p3_v, p4_v;
+    logic [4:0] p1_frd, p2_frd, p3_frd, p4_frd;
+    logic       p1_rc,  p2_rc,  p3_rc,  p4_rc;
+    logic       p1_f32, p2_f32, p3_f32, p4_f32; // 1 = op59 duplicate lane0 -> ps0 & ps1
+    logic [31:0] p4_res [0:1];
+    wire  [63:0] p4_res0_d64 = fp32_norm_to_fp64(p4_res[0]);
+
+    // Raw FPR LUTRAM reads
     wire [63:0] ra_ps0_w     = fpr_ps0[req_fra];
     wire [63:0] rb_ps0_w     = fpr_ps0[req_frb];
     wire [63:0] rc_ps0_w     = fpr_ps0[req_frc];
@@ -394,22 +404,66 @@ module gekko_fpu_ps (
                                     (wr_lfd_e == 11'h7FF) ||
                                     (wr_lfd_e >= 11'd897 && wr_lfd_e <= 11'd1150));
     wire        wr_f32_exact     = (wr_f32_in[30:23] != 8'd0) || (wr_f32_in[22:0] == 23'd0);
+    assign      fpu_wr_f32_exact = wr_f32_exact;
+    // Fast 0.4 ns normal-only FP32->FP64 expander for fpr_wr_en bypass (subnormal FP32 stalls 1 cyc in EX!)
+    wire [63:0] wr_ps0_byp_fast  = (fpr_wr_mode == 2'd1) ? fpr_wr_data : fp32_norm_to_fp64(wr_f32_in);
+
+    // B10-F1: Store Read Port with direct p4_res -> store & fpr_wr_en -> store bypasses!
+    wire rd_hit_wr     = fpr_wr_en && (fpr_wr_idx == fpr_rd_idx);
+    wire rd_hit_wr_f32 = rd_hit_wr && (fpr_wr_mode != 2'd1);
+    wire rd_hit_p4     = p4_v && (p4_frd == fpr_rd_idx);
+
+    assign fpr_rd_ps0     = rd_hit_wr     ? wr_ps0_byp_fast :
+                            rd_hit_p4     ? p4_res0_d64     : fpr_ps0[fpr_rd_idx];
+    assign fpr_rd_ps0_f32 = rd_hit_wr_f32 ? wr_f32_in       :
+                            rd_hit_p4     ? p4_res[0]       : fpr_ps0_f32[fpr_rd_idx];
+    assign fpr_rd_ps1_f32 = rd_hit_wr_f32 ? fpr_wr_data[31:0] :
+                            rd_hit_p4     ? (p4_f32 ? p4_res[0] : p4_res[1]) : fpr_ps1[fpr_rd_idx];
+
+    // Bypassed exact-FP32 tracker (keeps b9i exactness with direct fpr_wr_en & p4 bypasses!)
+    logic [31:0] fpr_ps0_exact_f32_eff;
+    always_comb begin
+        fpr_ps0_exact_f32_eff = fpr_ps0_exact_f32_r;
+        if (p4_v)
+            fpr_ps0_exact_f32_eff[p4_frd] = 1'b1;
+        if (fpr_wr_en)
+            fpr_ps0_exact_f32_eff[fpr_wr_idx] = (fpr_wr_mode == 2'd1) ? wr_lfd_exact_f32 : wr_f32_exact;
+    end
+    assign fpr_ps0_exact_f32 = fpr_ps0_exact_f32_eff;
+
+    // B10-F1: Bypassed FPU S0 / Fast-Cmp / Async-FSM Operand Reads (p4 -> S0 & fpr_wr_en -> S0!)
+    wire [31:0] ra_f32_byp = (fpr_wr_en && (fpr_wr_mode != 2'd1) && (fpr_wr_idx == req_fra)) ? wr_f32_in :
+                             (p4_v && (p4_frd == req_fra))                                  ? p4_res[0] : ra_ps0_f32_w;
+    wire [31:0] rb_f32_byp = (fpr_wr_en && (fpr_wr_mode != 2'd1) && (fpr_wr_idx == req_frb)) ? wr_f32_in :
+                             (p4_v && (p4_frd == req_frb))                                  ? p4_res[0] : rb_ps0_f32_w;
+    wire [31:0] rc_f32_byp = (fpr_wr_en && (fpr_wr_mode != 2'd1) && (fpr_wr_idx == req_frc)) ? wr_f32_in :
+                             (p4_v && (p4_frd == req_frc))                                  ? p4_res[0] : rc_ps0_f32_w;
+    wire [31:0] ra_ps1_byp = (fpr_wr_en && (fpr_wr_mode != 2'd1) && (fpr_wr_idx == req_fra)) ? fpr_wr_data[31:0] :
+                             (p4_v && (p4_frd == req_fra))                                  ? (p4_f32 ? p4_res[0] : p4_res[1]) : ra_ps1_w;
+    wire [31:0] rb_ps1_byp = (fpr_wr_en && (fpr_wr_mode != 2'd1) && (fpr_wr_idx == req_frb)) ? fpr_wr_data[31:0] :
+                             (p4_v && (p4_frd == req_frb))                                  ? (p4_f32 ? p4_res[0] : p4_res[1]) : rb_ps1_w;
+    wire [31:0] rc_ps1_byp = (fpr_wr_en && (fpr_wr_mode != 2'd1) && (fpr_wr_idx == req_frc)) ? fpr_wr_data[31:0] :
+                             (p4_v && (p4_frd == req_frc))                                  ? (p4_f32 ? p4_res[0] : p4_res[1]) : rc_ps1_w;
+    wire [63:0] ra_ps0_byp = (fpr_wr_en && (fpr_wr_idx == req_fra)) ? wr_ps0_byp_fast :
+                             (p4_v && (p4_frd == req_fra))          ? p4_res0_d64     : ra_ps0_w;
+    wire [63:0] rb_ps0_byp = (fpr_wr_en && (fpr_wr_idx == req_frb)) ? wr_ps0_byp_fast :
+                             (p4_v && (p4_frd == req_frb))          ? p4_res0_d64     : rb_ps0_w;
+    wire [63:0] rc_ps0_byp = (fpr_wr_en && (fpr_wr_idx == req_frc)) ? wr_ps0_byp_fast :
+                             (p4_v && (p4_frd == req_frc))          ? p4_res0_d64     : rc_ps0_w;
 
     // 1 shared fp64_to_fp32 unit for FSM (LANE_DONE, FRSP)
     wire [63:0] f64_to_f32_in   = (fst == FS_LANE_DONE) ? lane_res : r_b0;
     wire [31:0] f64_to_f32_w    = fp64_to_fp32(f64_to_f32_in);
-    wire [63:0] f64_to_f32_d64  = fp32_norm_to_fp64(f64_to_f32_w); // 1-LUT normal-only expand, breaks 11.958 ns chain!
+    wire [63:0] f64_to_f32_d64  = fp32_norm_to_fp64(f64_to_f32_w);
 
-    // GK-5: 1 SINGLE shared fp32_to_fp64 converter (collapses 5 instances -> 1!)
-    // Mutual exclusion: fpr_wr_en never fires while fst != FS_IDLE (CPU stalls in MM_FPU_WAIT),
-    // and FS_IDLE request acceptance is already gated by !fpr_wr_en.
-    wire [31:0] f32_conv_in = fpr_wr_en             ? wr_f32_in :
-                              (fst == FS_IDLE)      ? ra_ps1_w  :
-                              (fst == FS_DECODE_LA1)? r_a1      : r_b1;
-    wire [63:0] f32_to_f64_w = fp32_to_fp64(f32_conv_in);
+    // 2 decoupled fp32_to_fp64 converters so async FP64 FSM lane-1 NEVER conflicts with fpr_wr_en/fast_mv!
+    wire [31:0] f32_wr_conv_in  = fpr_wr_en ? wr_f32_in : ra_ps1_w;
+    wire [63:0] f32_to_f64_wr   = fp32_to_fp64(f32_wr_conv_in);
+    wire [31:0] f32_fsm_conv_in = (fst == FS_DECODE_LA1) ? r_a1 : r_b1;
+    wire [63:0] f32_to_f64_fsm  = fp32_to_fp64(f32_fsm_conv_in);
 
     // Shared fres / rsqrt RAMB18E2 ROM synchronous read during FS_DECODE_LANE
-    wire [63:0] lut_op_b  = (r_is_ps && r_lane) ? f32_to_f64_w : r_b0;
+    wire [63:0] lut_op_b  = (r_is_ps && r_lane) ? f32_to_f64_fsm : op_b;
     wire [7:0]  lut_raddr = (r_xo[4:0] == 5'd26) ? {1'b1, ~lut_op_b[52], lut_op_b[51:46]}
                                                  : {1'b0,  lut_op_b[51:45]};
     logic [21:0] lut_rdata;
@@ -418,79 +472,90 @@ module gekko_fpu_ps (
             lut_rdata <= fpu_lut_rom[lut_raddr];
     end
 
-    // Shared compare unit: direct fp32_cmp for PS1 (no fp32_to_fp64 needed!) and fp64_cmp for PS0/FP64
-    wire        cmp_use_ps1 = (r_opcd == 6'd4) && (r_xo == 10'd64 || r_xo == 10'd96);
-    wire [3:0]  cmp_res_w   = cmp_use_ps1 ? fp32_cmp(r_a1, r_b1) : fp64_cmp(r_a0, r_b0);
+    // B10-F1: Dedicated 1-cycle Non-Draining Fast Compare Unit (supports op=63 fcmpu/fcmpo & op=4 ps_cmp*)
+    wire        fast_cmp_use_ps1 = (req_opcd == 6'd4) && (req_xo == 10'd64 || req_xo == 10'd96);
+    wire [3:0]  fast_cmp_res_w   = fast_cmp_use_ps1 ? fp32_cmp(ra_ps1_byp, rb_ps1_byp)
+                                                    : fp64_cmp(ra_ps0_byp, rb_ps0_byp);
+    assign      fpu_fast_cmp_val = fast_cmp_res_w;
 
     // =========================================================================
-    // WAVE 2 (W2-3a): Dual-Lane Pipelined FP32 / Paired-Single FMA Engine
-    //   - Computes PS0 and PS1 in parallel on 4x DSP48E2 (reset-free MREG/PREG)
-    //   - 5-stage pipeline -> 1-cycle throughput after fill, <5 ns/stage (>162 MHz)
-    //   - Handles all op 4 (PS) A-form arithmetic & op 59 (FP32) A-form arithmetic
-    //   - Rare op 63 (FP64), divides, fres/rsqrte, cmp, frsp, ctiw use legacy FSM
+    // B10-F1/F2: Request Classification & 4-Stage Dual-Lane FMA Engine
+    //   - Fast Compare (1-cyc, non-draining): op63 fcmpu/fcmpo, op4 ps_cmp*
+    //   - Fast Move/Sign/Merge (1-cyc, non-draining, exact & non-exact 64-bit!):
+    //       op63 fmr/fneg/fabs/fnabs, op4 ps_mr/neg/abs/nabs/merge00..11
+    //   - 4-Stage Dual-Lane FMA: op4 A-form & exact op59 A-form
+    //   - Serializing FPSCR ops: mffs/mtfsf/mtfsb*/mtfsfi/mcrfs
+    //   - Async Non-Blocking FP64 FSM: op63 arith/frsp/fctiw*/fdiv, non-exact op59, op4 div/res/rsqrte
     // =========================================================================
     wire [4:0] req_xo5 = req_xo[4:0];
-    wire req_ps_x_exact =
-        ((req_xo == 10'd40 || req_xo == 10'd72 || req_xo == 10'd136 || req_xo == 10'd264) ? fpr_ps0_exact_f32_r[req_frb] :
-         (req_xo == 10'd528) ? (fpr_ps0_exact_f32_r[req_fra] && fpr_ps0_exact_f32_r[req_frb]) :
-         (req_xo == 10'd560) ? fpr_ps0_exact_f32_r[req_fra] :
-         (req_xo == 10'd592) ? fpr_ps0_exact_f32_r[req_frb] : 1'b1);
-    wire req_is_ps_x_pipe = (req_opcd == 6'd4) && req_ps_x_exact && (
-        req_xo == 10'd40  || req_xo == 10'd72  || req_xo == 10'd136 || req_xo == 10'd264 ||
-        req_xo == 10'd528 || req_xo == 10'd560 || req_xo == 10'd592 || req_xo == 10'd624
+    wire req_is_fast_cmp = ((req_opcd == 6'd63) && (req_xo == 10'd0 || req_xo == 10'd32)) ||
+                           ((req_opcd == 6'd4)  && (req_xo == 10'd0 || req_xo == 10'd32 || req_xo == 10'd64 || req_xo == 10'd96));
+    wire req_is_fast_mv  = ((req_opcd == 6'd63) && (req_xo == 10'd40 || req_xo == 10'd72 || req_xo == 10'd136 || req_xo == 10'd264)) ||
+                           ((req_opcd == 6'd4)  && (req_xo == 10'd40 || req_xo == 10'd72 || req_xo == 10'd136 || req_xo == 10'd264 ||
+                                                    req_xo == 10'd528 || req_xo == 10'd560 || req_xo == 10'd592 || req_xo == 10'd624));
+    wire req_is_fpscr_op = (req_opcd == 6'd63) && (
+        req_xo == 10'd38 || req_xo == 10'd64 || req_xo == 10'd70 ||
+        req_xo == 10'd134 || req_xo == 10'd583 || req_xo == 10'd711
     );
-    wire req_is_ps_pipe = ((req_opcd == 6'd4) && (
+    wire req_is_ps_pipe = (req_opcd == 6'd4) && (
         req_xo5 == 5'd10 || req_xo5 == 5'd11 || req_xo5 == 5'd12 || req_xo5 == 5'd13 ||
         req_xo5 == 5'd14 || req_xo5 == 5'd15 || req_xo5 == 5'd20 || req_xo5 == 5'd21 ||
         req_xo5 == 5'd23 || req_xo5 == 5'd25 || req_xo5 == 5'd28 || req_xo5 == 5'd29 ||
         req_xo5 == 5'd30 || req_xo5 == 5'd31
-    )) || req_is_ps_x_pipe;
+    );
     // Op 59 (fadds/fsubs/fmuls/fmadds/etc.) operates on 64-bit FP64 FPRs in PowerPC Gekko
     // (critical for CodeWarrior int->float via lfd 0x43300000_xxxxxxxx + fsubs!).
-    // Use the fast pipelined FP32 engine only when all active source FPRs are exact FP32 values;
-    // otherwise fall back to the exact 53-bit FP64 FSM and round the result to single precision.
     wire req_f32_uses_b = (req_xo5 != 5'd25);
     wire req_f32_uses_c = (req_xo5 != 5'd20) && (req_xo5 != 5'd21);
-    wire req_f32_exact  = fpr_ps0_exact_f32_r[req_fra] &&
-                          (!req_f32_uses_b || fpr_ps0_exact_f32_r[req_frb]) &&
-                          (!req_f32_uses_c || fpr_ps0_exact_f32_r[req_frc]);
+    wire req_f32_exact  = fpr_ps0_exact_f32_eff[req_fra] &&
+                          (!req_f32_uses_b || fpr_ps0_exact_f32_eff[req_frb]) &&
+                          (!req_f32_uses_c || fpr_ps0_exact_f32_eff[req_frc]);
     wire req_is_f32_pipe = (req_opcd == 6'd59) && req_f32_exact && (
         req_xo5 == 5'd20 || req_xo5 == 5'd21 || req_xo5 == 5'd25 ||
         req_xo5 == 5'd28 || req_xo5 == 5'd29 || req_xo5 == 5'd30 || req_xo5 == 5'd31
     );
     wire req_is_pipe_op = req_is_ps_pipe || req_is_f32_pipe;
+    wire req_is_fsm_op  = !req_is_pipe_op && !req_is_fast_mv && !req_is_fast_cmp && !req_is_fpscr_op;
 
-    // Shared pipeline metadata across stages 1..5
-    logic       p1_v, p2_v, p3_v, p4_v, p5_v;
-    logic [4:0] p1_frd, p2_frd, p3_frd, p4_frd, p5_frd;
-    logic       p1_rc,  p2_rc,  p3_rc,  p4_rc,  p5_rc;
-    logic       p1_f32, p2_f32, p3_f32, p4_f32, p5_f32; // 1 = op59 duplicate lane0 -> ps0 & ps1
+    wire pipe_any_v       = p1_v | p2_v | p3_v | p4_v;
+    wire fp64_lane_wb_now = (fst == FS_LANE_DONE) && (!r_is_ps || r_lane);
+    wire fp64_wb_active   = fp64_lane_wb_now || (fst == FS_FRSP) || (fst == FS_CTIW_WB);
+    // FPR write port priority: fpr_wr_en > fp64_wb_active > p4_v > fast_mv (zero starvation!)
+    wire pipe_stall       = (fpr_wr_en || fp64_wb_active) && p4_v;
 
-    wire pipe_any_v = p1_v | p2_v | p3_v | p4_v | p5_v;
-    // Direct FPR load port (fpr_wr_en) always wins immediately; stalls pipe 1 cycle only on exact p5 collision
-    wire pipe_stall = fpr_wr_en && p5_v;
-    wire pipe_issue = req_valid && req_is_pipe_op && (fst == FS_IDLE) && !pipe_stall;
-
-    assign fpu_can_accept_pipe    = (fst == FS_IDLE) && !pipe_stall;
+    assign fpu_can_accept_pipe    = !pipe_stall;
+    assign fpu_can_accept_async   = (fst == FS_IDLE);
+    assign fpu_can_accept_fast_mv = !fpr_wr_en && !p4_v && !fp64_wb_active;
     assign fpu_can_accept_nonpipe = (fst == FS_IDLE) && !pipe_any_v;
     assign fpu_pipe_busy          = pipe_any_v || (fst != FS_IDLE);
+    assign fpu_cr_pending         = (p1_v && p1_rc) || (p2_v && p2_rc) || (p3_v && p3_rc) || (p4_v && p4_rc);
 
-    // 32-bit in-flight destination FPR scoreboard for CPU hazard detection
+    wire pipe_issue     = req_valid && req_is_pipe_op  && !pipe_stall;
+    wire fast_cmp_issue = req_valid && req_is_fast_cmp;
+    wire fast_mv_issue  = req_valid && req_is_fast_mv  && fpu_can_accept_fast_mv;
+    wire fpscr_issue    = req_valid && req_is_fpscr_op && (fst == FS_IDLE) && !pipe_any_v && !fpr_wr_en;
+    wire fsm_issue      = req_valid && req_is_fsm_op   && (fst == FS_IDLE);
+
+    // 32-bit in-flight destination FPR scoreboards for CPU hazard detection
     always_comb begin
         fpu_pending_mask      = 32'd0;
         fpu_pipe_pending_mask = 32'd0;
-        if (p1_v) begin fpu_pending_mask[p1_frd] = 1'b1; fpu_pipe_pending_mask[p1_frd] = 1'b1; end
-        if (p2_v) begin fpu_pending_mask[p2_frd] = 1'b1; fpu_pipe_pending_mask[p2_frd] = 1'b1; end
-        if (p3_v) begin fpu_pending_mask[p3_frd] = 1'b1; fpu_pipe_pending_mask[p3_frd] = 1'b1; end
-        if (p4_v) begin fpu_pending_mask[p4_frd] = 1'b1; fpu_pipe_pending_mask[p4_frd] = 1'b1; end
-        if (p5_v) begin
-            fpu_pending_mask[p5_frd] = 1'b1;
-            if (pipe_stall) fpu_pipe_pending_mask[p5_frd] = 1'b1;
+        fpu_byp_pending_mask  = 32'd0;
+        if (p1_v) begin fpu_pending_mask[p1_frd] = 1'b1; fpu_pipe_pending_mask[p1_frd] = 1'b1; fpu_byp_pending_mask[p1_frd] = 1'b1; end
+        if (p2_v) begin fpu_pending_mask[p2_frd] = 1'b1; fpu_pipe_pending_mask[p2_frd] = 1'b1; fpu_byp_pending_mask[p2_frd] = 1'b1; end
+        if (p3_v) begin fpu_pending_mask[p3_frd] = 1'b1; fpu_pipe_pending_mask[p3_frd] = 1'b1; fpu_byp_pending_mask[p3_frd] = 1'b1; end
+        if (p4_v) begin
+            fpu_pending_mask[p4_frd] = 1'b1;
+            if (pipe_stall) fpu_pipe_pending_mask[p4_frd] = 1'b1;
         end
-        if (fst != FS_IDLE) begin fpu_pending_mask[r_frd] = 1'b1; fpu_pipe_pending_mask[r_frd] = 1'b1; end
+        if (fst != FS_IDLE) begin
+            fpu_pending_mask[r_frd]      = 1'b1;
+            fpu_pipe_pending_mask[r_frd] = 1'b1;
+            fpu_byp_pending_mask[r_frd]  = 1'b1;
+        end
     end
 
-    // Lane 0 & Lane 1 Issue Operand Routing (combinational at S0)
+    // Lane 0 & Lane 1 Issue Operand Routing (combinational at S0, with p4 & fpr_wr_en bypass!)
     logic [31:0] ln_a [0:1], ln_b [0:1], ln_c [0:1];
     logic        ln_no_add [0:1], ln_sub_b [0:1], ln_neg_fin [0:1];
     logic        ln_byp_en [0:1];
@@ -507,49 +572,36 @@ module gekko_fpu_ps (
 
     always_comb begin
         // Default: standard paired-single FMA (a * c + b)
-        ln_a[0] = ra_ps0_f32_w; ln_b[0] = rb_ps0_f32_w; ln_c[0] = rc_ps0_f32_w;
-        ln_a[1] = ra_ps1_w;     ln_b[1] = rb_ps1_w;     ln_c[1] = rc_ps1_w;
+        ln_a[0] = ra_f32_byp; ln_b[0] = rb_f32_byp; ln_c[0] = rc_f32_byp;
+        ln_a[1] = ra_ps1_byp; ln_b[1] = rb_ps1_byp; ln_c[1] = rc_ps1_byp;
         ln_no_add[0]  = 1'b0; ln_no_add[1]  = 1'b0;
         ln_sub_b[0]   = 1'b0; ln_sub_b[1]   = 1'b0;
         ln_neg_fin[0] = 1'b0; ln_neg_fin[1] = 1'b0;
         ln_byp_en[0]  = 1'b0; ln_byp_en[1]  = 1'b0;
         ln_byp_val[0] = 32'd0; ln_byp_val[1] = 32'd0;
 
-        if (req_is_ps_x_pipe) begin
-            ln_byp_en[0] = 1'b1; ln_byp_en[1] = 1'b1;
-            case (req_xo)
-                10'd40:  begin ln_byp_val[0] = {~rb_ps0_f32_w[31], rb_ps0_f32_w[30:0]}; ln_byp_val[1] = {~rb_ps1_w[31], rb_ps1_w[30:0]}; end // ps_neg
-                10'd72:  begin ln_byp_val[0] = rb_ps0_f32_w;                             ln_byp_val[1] = rb_ps1_w;                         end // ps_mr
-                10'd136: begin ln_byp_val[0] = {1'b1, rb_ps0_f32_w[30:0]};               ln_byp_val[1] = {1'b1, rb_ps1_w[30:0]};           end // ps_nabs
-                10'd264: begin ln_byp_val[0] = {1'b0, rb_ps0_f32_w[30:0]};               ln_byp_val[1] = {1'b0, rb_ps1_w[30:0]};           end // ps_abs
-                10'd528: begin ln_byp_val[0] = ra_ps0_f32_w;                             ln_byp_val[1] = rb_ps0_f32_w;                     end // ps_merge00
-                10'd560: begin ln_byp_val[0] = ra_ps0_f32_w;                             ln_byp_val[1] = rb_ps1_w;                         end // ps_merge01
-                10'd592: begin ln_byp_val[0] = ra_ps1_w;                                 ln_byp_val[1] = rb_ps0_f32_w;                     end // ps_merge10
-                10'd624: begin ln_byp_val[0] = ra_ps1_w;                                 ln_byp_val[1] = rb_ps1_w;                         end // ps_merge11
-                default: begin ln_byp_val[0] = rb_ps0_f32_w;                             ln_byp_val[1] = rb_ps1_w;                         end
-            endcase
-        end else case (req_xo5)
+        case (req_xo5)
             5'd10: begin // ps_sum0: ps0 = a0 + b1, ps1 = c1
-                ln_a[0] = ra_ps0_f32_w; ln_b[0] = rb_ps1_w; ln_c[0] = 32'h3F80_0000;
-                ln_byp_en[1] = 1'b1; ln_byp_val[1] = rc_ps1_w;
+                ln_a[0] = ra_f32_byp; ln_b[0] = rb_ps1_byp; ln_c[0] = 32'h3F80_0000;
+                ln_byp_en[1] = 1'b1; ln_byp_val[1] = rc_ps1_byp;
             end
             5'd11: begin // ps_sum1: ps0 = c0, ps1 = a0 + b1
-                ln_byp_en[0] = 1'b1; ln_byp_val[0] = rc_ps0_f32_w;
-                ln_a[1] = ra_ps0_f32_w; ln_b[1] = rb_ps1_w; ln_c[1] = 32'h3F80_0000;
+                ln_byp_en[0] = 1'b1; ln_byp_val[0] = rc_f32_byp;
+                ln_a[1] = ra_f32_byp; ln_b[1] = rb_ps1_byp; ln_c[1] = 32'h3F80_0000;
             end
             5'd12: begin // ps_muls0: ps0 = a0 * c0, ps1 = a1 * c0
-                ln_c[1] = rc_ps0_f32_w;
+                ln_c[1] = rc_f32_byp;
                 ln_no_add[0] = 1'b1; ln_no_add[1] = 1'b1;
             end
             5'd13: begin // ps_muls1: ps0 = a0 * c1, ps1 = a1 * c1
-                ln_c[0] = rc_ps1_w;
+                ln_c[0] = rc_ps1_byp;
                 ln_no_add[0] = 1'b1; ln_no_add[1] = 1'b1;
             end
             5'd14: begin // ps_madds0: ps0 = a0*c0 + b0, ps1 = a1*c0 + b1
-                ln_c[1] = rc_ps0_f32_w;
+                ln_c[1] = rc_f32_byp;
             end
             5'd15: begin // ps_madds1: ps0 = a0*c1 + b0, ps1 = a1*c1 + b1
-                ln_c[0] = rc_ps1_w;
+                ln_c[0] = rc_ps1_byp;
             end
             5'd20: begin // ps_sub / fsubs: a * 1.0 - b
                 ln_c[0] = 32'h3F80_0000; ln_c[1] = 32'h3F80_0000;
@@ -559,8 +611,8 @@ module gekko_fpu_ps (
                 ln_c[0] = 32'h3F80_0000; ln_c[1] = 32'h3F80_0000;
             end
             5'd23: begin // ps_sel
-                ln_byp_en[0] = 1'b1; ln_byp_val[0] = fp32_sel(ra_ps0_f32_w, rb_ps0_f32_w, rc_ps0_f32_w);
-                ln_byp_en[1] = 1'b1; ln_byp_val[1] = fp32_sel(ra_ps1_w,     rb_ps1_w,     rc_ps1_w);
+                ln_byp_en[0] = 1'b1; ln_byp_val[0] = fp32_sel(ra_f32_byp, rb_f32_byp, rc_f32_byp);
+                ln_byp_en[1] = 1'b1; ln_byp_val[1] = fp32_sel(ra_ps1_byp, rb_ps1_byp, rc_ps1_byp);
             end
             5'd25: begin // ps_mul / fmuls
                 ln_no_add[0] = 1'b1; ln_no_add[1] = 1'b1;
@@ -581,15 +633,13 @@ module gekko_fpu_ps (
         endcase
     end
 
-    // Dual-Lane 5-Stage Pipelined IEEE-754 Single-Rounding FP32 FMA (2 lanes in parallel)
-    logic [31:0] p5_res [0:1];
-
+    // Dual-Lane 4-Stage Pipelined IEEE-754 Single-Rounding FP32 FMA (2 lanes in parallel)
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            p1_v <= 1'b0; p2_v <= 1'b0; p3_v <= 1'b0; p4_v <= 1'b0; p5_v <= 1'b0;
-            p1_frd <= 5'd0; p2_frd <= 5'd0; p3_frd <= 5'd0; p4_frd <= 5'd0; p5_frd <= 5'd0;
-            p1_rc  <= 1'b0; p2_rc  <= 1'b0; p3_rc  <= 1'b0; p4_rc  <= 1'b0; p5_rc  <= 1'b0;
-            p1_f32 <= 1'b0; p2_f32 <= 1'b0; p3_f32 <= 1'b0; p4_f32 <= 1'b0; p5_f32 <= 1'b0;
+            p1_v <= 1'b0; p2_v <= 1'b0; p3_v <= 1'b0; p4_v <= 1'b0;
+            p1_frd <= 5'd0; p2_frd <= 5'd0; p3_frd <= 5'd0; p4_frd <= 5'd0;
+            p1_rc  <= 1'b0; p2_rc  <= 1'b0; p3_rc  <= 1'b0; p4_rc  <= 1'b0;
+            p1_f32 <= 1'b0; p2_f32 <= 1'b0; p3_f32 <= 1'b0; p4_f32 <= 1'b0;
         end else if (!pipe_stall) begin
             p1_v   <= pipe_issue;
             p1_frd <= req_frd;
@@ -599,7 +649,6 @@ module gekko_fpu_ps (
             p2_v   <= p1_v;   p2_frd <= p1_frd; p2_rc  <= p1_rc;  p2_f32 <= p1_f32;
             p3_v   <= p2_v;   p3_frd <= p2_frd; p3_rc  <= p2_rc;  p3_f32 <= p2_f32;
             p4_v   <= p3_v;   p4_frd <= p3_frd; p4_rc  <= p3_rc;  p4_f32 <= p3_f32;
-            p5_v   <= p4_v;   p5_frd <= p4_frd; p5_rc  <= p4_rc;  p5_f32 <= p4_f32;
         end
     end
 
@@ -725,29 +774,25 @@ module gekko_fpu_ps (
                 end
             end
 
-            // --- Stage 3: Alignment right-shift + Sticky bit ---
-            logic        s3_special, s3_neg_fin, s3_eff_sub, s3_sign;
+            // --- Stage 3: Alignment right-shift + Sticky bit + 51-bit Add/Sub (B10-F1 4-stage FMA!) ---
+            logic        s3_special, s3_neg_fin, s3_sign, s3_is_zero;
             logic [31:0] s3_special_val;
             logic signed [10:0] s3_exp;
-            logic [50:0] s3_big, s3_sml;
+            logic [51:0] s3_sum;
 
             always_ff @(posedge clk) begin
                 if (!pipe_stall) begin
-                    logic [50:0] sml51, sh0, sh1, sh2, sh3, sh4, sh5;
-                    logic        st0, st1, st2, st3, st4, st5;
-                    s3_special     <= s2_special;
-                    s3_special_val <= s2_special_val;
-                    s3_neg_fin     <= s2_neg_fin;
-                    s3_eff_sub     <= (s2_big_s != s2_sml_s);
-                    s3_sign        <= s2_big_s;
-                    s3_exp         <= s2_big_e;
-                    s3_big         <= {s2_big_m, 3'b000};
+                    logic [50:0] big51, sml51, sh0, sh1, sh2, sh3, sh4, sh5, sml_al;
+                    logic        st0, st1, st2, st3, st4, st5, eff_sub;
+                    logic [51:0] sum_c;
+                    big51   = {s2_big_m, 3'b000};
+                    sml51   = {s2_sml_m, 3'b000};
+                    eff_sub = (s2_big_s != s2_sml_s);
 
-                    sml51 = {s2_sml_m, 3'b000};
                     if (s2_sml_m == 48'd0) begin
-                        s3_sml <= 51'd0;
+                        sml_al = 51'd0;
                     end else if (s2_ediff >= 6'd51) begin
-                        s3_sml <= 51'd1;
+                        sml_al = 51'd1;
                     end else begin
                         // Logarithmic shift-with-sticky (deletes 51-bit sticky mask barrel shifter + subtractor!)
                         sh0 = s2_ediff[5] ? {32'd0, sml51[50:32]} : sml51;
@@ -762,31 +807,39 @@ module gekko_fpu_ps (
                         st4 = st3 | (s2_ediff[1] & (|sh3[1:0]));
                         sh5 = s2_ediff[0] ? {1'd0,  sh4[50:1]}    : sh4;
                         st5 = st4 | (s2_ediff[0] & sh4[0]);
-                        s3_sml <= {sh5[50:1], sh5[0] | st5};
+                        sml_al = {sh5[50:1], sh5[0] | st5};
                     end
+                    sum_c = eff_sub ? ({1'b0, big51} - {1'b0, sml_al})
+                                    : ({1'b0, big51} + {1'b0, sml_al});
+
+                    s3_special     <= s2_special;
+                    s3_special_val <= s2_special_val;
+                    s3_neg_fin     <= s2_neg_fin;
+                    s3_sign        <= s2_big_s;
+                    s3_exp         <= s2_big_e;
+                    s3_sum         <= sum_c;
+                    s3_is_zero     <= (sum_c == 52'd0);
                 end
             end
 
-            // --- Stage 4: 51-bit Add/Sub + Flat 6-Level Binary-Tree Leading-Zero Count ---
-            logic        s4_special, s4_neg_fin, s4_sign, s4_is_zero;
-            logic [31:0] s4_special_val;
-            logic signed [10:0] s4_exp;
-            logic [51:0] s4_sum;
-            logic [5:0]  s4_lz;
-
+            // --- Stage 4: Flat 6-Level Binary-Tree LZC + Normalize + Round-to-Nearest-Even + Pack FP32 ---
             always_ff @(posedge clk) begin
                 if (!pipe_stall) begin
-                    logic [51:0] sum_c;
                     logic [63:0] z64;
                     logic [31:0] z32;
                     logic [15:0] z16;
                     logic [7:0]  z8;
                     logic [3:0]  z4;
                     logic [1:0]  z2;
-                    logic [5:0]  lzc;
-                    sum_c = s3_eff_sub ? ({1'b0, s3_big} - {1'b0, s3_sml})
-                                       : ({1'b0, s3_big} + {1'b0, s3_sml});
-                    z64    = {sum_c[50:0], 13'd0};
+                    logic [5:0]  lzc, lz_eff;
+                    logic signed [10:0] e_norm;
+                    logic [50:0] m_norm;
+                    logic [22:0] frac23;
+                    logic        rb, st, rinc, s_out;
+                    logic [24:0] mr25;
+                    logic        sp_is_nan;
+
+                    z64    = {s3_sum[50:0], 13'd0};
                     lzc[5] = ~(|z64[63:32]);
                     z32    = lzc[5] ? z64[31:0] : z64[63:32];
                     lzc[4] = ~(|z32[31:16]);
@@ -798,41 +851,22 @@ module gekko_fpu_ps (
                     lzc[1] = ~(|z4[3:2]);
                     z2     = lzc[1] ? z4[1:0]   : z4[3:2];
                     lzc[0] = ~z2[1];
-                    s4_special     <= s3_special;
-                    s4_special_val <= s3_special_val;
-                    s4_neg_fin     <= s3_neg_fin;
-                    s4_sign        <= s3_sign;
-                    s4_exp         <= s3_exp;
-                    s4_sum         <= sum_c;
-                    s4_is_zero     <= (sum_c == 52'd0);
-                    s4_lz          <= (sum_c[50:0] == 51'd0) ? 6'd51 : lzc;
-                end
-            end
+                    lz_eff = (s3_sum[50:0] == 51'd0) ? 6'd51 : lzc;
 
-            // --- Stage 5: Normalize + Round-to-Nearest-Even + Pack FP32 ---
-            always_ff @(posedge clk) begin
-                if (!pipe_stall) begin
-                    logic signed [10:0] e_norm;
-                    logic [50:0] m_norm;
-                    logic [22:0] frac23;
-                    logic        rb, st, rinc, s_out;
-                    logic [24:0] mr25;
-                    logic        sp_is_nan;
-
-                    sp_is_nan = (s4_special_val[30:23] == 8'hFF) && (s4_special_val[22:0] != 23'd0);
-                    if (s4_special) begin
-                        p5_res[g_ln] <= (s4_neg_fin && !sp_is_nan)
-                                        ? {~s4_special_val[31], s4_special_val[30:0]}
-                                        : s4_special_val;
-                    end else if (s4_is_zero) begin
-                        p5_res[g_ln] <= {s4_neg_fin, 31'd0};
+                    sp_is_nan = (s3_special_val[30:23] == 8'hFF) && (s3_special_val[22:0] != 23'd0);
+                    if (s3_special) begin
+                        p4_res[g_ln] <= (s3_neg_fin && !sp_is_nan)
+                                        ? {~s3_special_val[31], s3_special_val[30:0]}
+                                        : s3_special_val;
+                    end else if (s3_is_zero) begin
+                        p4_res[g_ln] <= {s3_neg_fin, 31'd0};
                     end else begin
-                        if (s4_sum[51]) begin
-                            e_norm = s4_exp + 11'sd1;
-                            m_norm = {s4_sum[51:2], s4_sum[1] | s4_sum[0]};
+                        if (s3_sum[51]) begin
+                            e_norm = s3_exp + 11'sd1;
+                            m_norm = {s3_sum[51:2], s3_sum[1] | s3_sum[0]};
                         end else begin
-                            e_norm = s4_exp - $signed({5'd0, s4_lz});
-                            m_norm = s4_sum[50:0] << s4_lz;
+                            e_norm = s3_exp - $signed({5'd0, lz_eff});
+                            m_norm = s3_sum[50:0] << lz_eff;
                         end
                         frac23 = m_norm[49:27];
                         rb     = m_norm[26];
@@ -845,43 +879,38 @@ module gekko_fpu_ps (
                         end else begin
                             frac23 = mr25[22:0];
                         end
-                        s_out = s4_sign ^ s4_neg_fin;
+                        s_out = s3_sign ^ s3_neg_fin;
                         if (e_norm <= 11'sd0)
-                            p5_res[g_ln] <= {s_out, 31'd0};
+                            p4_res[g_ln] <= {s_out, 31'd0};
                         else if (e_norm >= 11'sd255)
-                            p5_res[g_ln] <= {s_out, 8'hFF, 23'd0};
+                            p4_res[g_ln] <= {s_out, 8'hFF, 23'd0};
                         else
-                            p5_res[g_ln] <= {s_out, e_norm[7:0], frac23};
+                            p4_res[g_ln] <= {s_out, e_norm[7:0], frac23};
                     end
                 end
             end
         end
     endgenerate
 
-    wire [63:0] p5_res0_d64 = fp32_norm_to_fp64(p5_res[0]);
-
     // Reset-free single-write-port LUTRAM driver for fpr_ps0[0:31], fpr_ps0_f32[0:31] & fpr_ps1[0:31]
-    // Reclaims ~10-14K Logic LUTs + 3,072 FFs into ~176 RAM32M LUTRAMs
+    // Priority: fpr_wr_en > fp64_wb_active > p4_v > fast_mv/mffs (zero starvation, 0 mem_stall in data mux!)
     logic        ps0_we, ps1_we;
     logic [4:0]  ps0_widx, ps1_widx;
     logic [63:0] ps0_wdata;
     logic [63:0] ctiw_res;
-    logic [63:0] wb_ps0;
-    logic [31:0] wb_ps0_f32, wb_ps1;
-    logic        wb_ps1_we;
     logic [31:0] ps0_f32_wdata;
     logic        ps0_exact_wdata;
     logic [31:0] ps1_wdata;
 
     always_comb begin
-        ps0_we        = 1'b0; ps0_widx  = 5'd0; ps0_wdata = 64'd0; ps0_f32_wdata = 32'd0;
+        ps0_we          = 1'b0; ps0_widx = 5'd0; ps0_wdata = 64'd0; ps0_f32_wdata = 32'd0;
         ps0_exact_wdata = 1'b0;
-        ps1_we        = 1'b0; ps1_widx  = 5'd0; ps1_wdata = 32'd0;
+        ps1_we          = 1'b0; ps1_widx = 5'd0; ps1_wdata = 32'd0;
 
         if (fpr_wr_en) begin
             ps0_we          = 1'b1;
             ps0_widx        = fpr_wr_idx;
-            ps0_wdata       = (fpr_wr_mode == 2'd1) ? fpr_wr_data : f32_to_f64_w;
+            ps0_wdata       = (fpr_wr_mode == 2'd1) ? fpr_wr_data : f32_to_f64_wr;
             ps0_f32_wdata   = (fpr_wr_mode == 2'd1) ? wr_lfd_f32  : wr_f32_in;
             ps0_exact_wdata = (fpr_wr_mode == 2'd1) ? wr_lfd_exact_f32 : wr_f32_exact;
             if (fpr_wr_mode != 2'd1) begin
@@ -889,108 +918,142 @@ module gekko_fpu_ps (
                 ps1_widx  = fpr_wr_idx;
                 ps1_wdata = fpr_wr_data[31:0];
             end
-        end else if (p5_v) begin
-            // Dual-lane pipelined PS / FP32 FMA writeback (1-cycle throughput!)
-            ps0_we          = 1'b1;
-            ps0_widx        = p5_frd;
-            ps0_wdata       = p5_res0_d64;
-            ps0_f32_wdata   = p5_res[0];
-            ps0_exact_wdata = 1'b1;
-            ps1_we          = 1'b1;
-            ps1_widx        = p5_frd;
-            ps1_wdata       = p5_f32 ? p5_res[0] : p5_res[1];
-        end else begin
-            case (fst)
-                FS_IDLE: begin
-                    if (req_valid && !req_is_pipe_op && !pipe_any_v) begin
-                        if (req_opcd == 6'd63 && req_xo == 10'd40) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {~rb_ps0_w[63], rb_ps0_w[62:0]};
-                            ps0_f32_wdata = {~rb_ps0_f32_w[31], rb_ps0_f32_w[30:0]};
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd72) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = rb_ps0_w;
-                            ps0_f32_wdata = rb_ps0_f32_w;
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd136) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {1'b1, rb_ps0_w[62:0]};
-                            ps0_f32_wdata = {1'b1, rb_ps0_f32_w[30:0]};
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd264) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {1'b0, rb_ps0_w[62:0]};
-                            ps0_f32_wdata = {1'b0, rb_ps0_f32_w[30:0]};
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd583) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {32'hFFF8_0000, fpscr};
-                            ps0_f32_wdata = 32'h7FC0_0000;
-                            ps0_exact_wdata = 1'b0;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd40) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {~rb_ps0_w[63], rb_ps0_w[62:0]};
-                            ps0_f32_wdata = {~rb_ps0_f32_w[31], rb_ps0_f32_w[30:0]};
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
-                            ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = {~rb_ps1_w[31], rb_ps1_w[30:0]};
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd72) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = rb_ps0_w;
-                            ps0_f32_wdata = rb_ps0_f32_w;
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
-                            ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps1_w;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd136) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {1'b1, rb_ps0_w[62:0]};
-                            ps0_f32_wdata = {1'b1, rb_ps0_f32_w[30:0]};
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
-                            ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = {1'b1, rb_ps1_w[30:0]};
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd264) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {1'b0, rb_ps0_w[62:0]};
-                            ps0_f32_wdata = {1'b0, rb_ps0_f32_w[30:0]};
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
-                            ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = {1'b0, rb_ps1_w[30:0]};
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd528) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = ra_ps0_w;
-                            ps0_f32_wdata = ra_ps0_f32_w;
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_fra];
-                            ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps0_f32_w;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd560) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = ra_ps0_w;
-                            ps0_f32_wdata = ra_ps0_f32_w;
-                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_fra];
-                            ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps1_w;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd592) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = f32_to_f64_w;
-                            ps0_f32_wdata = ra_ps1_w;
-                            ps0_exact_wdata = (ra_ps1_w[30:23] != 8'd0) || (ra_ps1_w[22:0] == 23'd0);
-                            ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps0_f32_w;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd624) begin
-                            ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = f32_to_f64_w;
-                            ps0_f32_wdata = ra_ps1_w;
-                            ps0_exact_wdata = (ra_ps1_w[30:23] != 8'd0) || (ra_ps1_w[22:0] == 23'd0);
-                            ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps1_w;
-                        end
-                    end
-                end
-                FS_LANE_WB: begin
-                    ps0_we = 1'b1; ps0_widx = r_frd; ps0_wdata = wb_ps0;
-                    ps0_f32_wdata = wb_ps0_f32;
-                    ps0_exact_wdata = r_is_ps || r_is_f32;
-                    if (wb_ps1_we) begin
-                        ps1_we = 1'b1; ps1_widx = r_frd; ps1_wdata = wb_ps1;
-                    end
-                end
-                FS_LANE_DONE: begin
-                    if (1'b0) begin
-                    end
-                end
-                FS_FRSP: begin
-                    ps0_we = 1'b1; ps0_widx = r_frd; ps0_wdata = f64_to_f32_d64;
-                    ps0_f32_wdata = f64_to_f32_w;
+        end else if (fp64_wb_active) begin
+            // B10-F2: Merged FS_LANE_DONE/WB, FS_FRSP, FS_CTIW_WB direct LUTRAM writeback!
+            ps0_we   = 1'b1;
+            ps0_widx = r_frd;
+            ps1_widx = r_frd;
+            if (fst == FS_FRSP) begin
+                ps0_wdata       = f64_to_f32_d64;
+                ps0_f32_wdata   = f64_to_f32_w;
+                ps0_exact_wdata = 1'b1;
+                ps1_we          = 1'b1;
+                ps1_wdata       = f64_to_f32_w;
+            end else if (fst == FS_CTIW_WB) begin
+                ps0_wdata       = ctiw_res;
+                ps0_f32_wdata   = 32'h7FC0_0000;
+                ps0_exact_wdata = 1'b0;
+            end else begin
+                // FS_LANE_DONE (final lane!)
+                if (r_is_ps) begin
+                    ps0_wdata       = fp32_norm_to_fp64(ps0_res_f32);
+                    ps0_f32_wdata   = ps0_res_f32;
                     ps0_exact_wdata = 1'b1;
-                    ps1_we = 1'b1; ps1_widx = r_frd; ps1_wdata = f64_to_f32_w;
-                end
-                FS_CTIW_WB: begin
-                    ps0_we = 1'b1; ps0_widx = r_frd; ps0_wdata = ctiw_res;
-                    ps0_f32_wdata = 32'h7FC0_0000;
+                    ps1_we          = 1'b1;
+                    ps1_wdata       = f64_to_f32_w;
+                end else if (r_is_f32) begin
+                    ps0_wdata       = f64_to_f32_d64;
+                    ps0_f32_wdata   = f64_to_f32_w;
+                    ps0_exact_wdata = 1'b1;
+                    ps1_we          = 1'b1;
+                    ps1_wdata       = f64_to_f32_w;
+                end else begin
+                    ps0_wdata       = lane_res;
+                    ps0_f32_wdata   = f64_to_f32_w;
                     ps0_exact_wdata = 1'b0;
                 end
-                default: ;
-            endcase
+            end
+        end else if (p4_v) begin
+            // Dual-lane 4-stage pipelined PS / FP32 FMA writeback (1-cycle throughput!)
+            ps0_we          = 1'b1;
+            ps0_widx        = p4_frd;
+            ps0_wdata       = p4_res0_d64;
+            ps0_f32_wdata   = p4_res[0];
+            ps0_exact_wdata = 1'b1;
+            ps1_we          = 1'b1;
+            ps1_widx        = p4_frd;
+            ps1_wdata       = p4_f32 ? p4_res[0] : p4_res[1];
+        end else begin
+            // B10-F1: 1-cycle non-draining FP Move/Sign/Merge (exact & non-exact 64-bit!) & mffs
+            // Data & index muxed directly from req_* FFs; only 1-bit WE depends on req_valid!
+            ps0_widx = req_frd;
+            ps1_widx = req_frd;
+            if (req_opcd == 6'd63) begin
+                case (req_xo)
+                    10'd40: begin // fneg
+                        ps0_we = fast_mv_issue; ps0_wdata = {~rb_ps0_w[63], rb_ps0_w[62:0]};
+                        ps0_f32_wdata = {~rb_ps0_f32_w[31], rb_ps0_f32_w[30:0]};
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
+                    end
+                    10'd72: begin // fmr
+                        ps0_we = fast_mv_issue; ps0_wdata = rb_ps0_w;
+                        ps0_f32_wdata = rb_ps0_f32_w;
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
+                    end
+                    10'd136: begin // fnabs
+                        ps0_we = fast_mv_issue; ps0_wdata = {1'b1, rb_ps0_w[62:0]};
+                        ps0_f32_wdata = {1'b1, rb_ps0_f32_w[30:0]};
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
+                    end
+                    10'd264: begin // fabs
+                        ps0_we = fast_mv_issue; ps0_wdata = {1'b0, rb_ps0_w[62:0]};
+                        ps0_f32_wdata = {1'b0, rb_ps0_f32_w[30:0]};
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
+                    end
+                    10'd583: begin // mffs
+                        ps0_we = fpscr_issue; ps0_wdata = {32'hFFF8_0000, fpscr};
+                        ps0_f32_wdata = 32'h7FC0_0000;
+                        ps0_exact_wdata = 1'b0;
+                    end
+                    default: ;
+                endcase
+            end else if (req_opcd == 6'd4) begin
+                ps0_we = fast_mv_issue;
+                ps1_we = fast_mv_issue;
+                case (req_xo)
+                    10'd40: begin // ps_neg
+                        ps0_wdata = {~rb_ps0_w[63], rb_ps0_w[62:0]};
+                        ps0_f32_wdata = {~rb_ps0_f32_w[31], rb_ps0_f32_w[30:0]};
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
+                        ps1_wdata = {~rb_ps1_w[31], rb_ps1_w[30:0]};
+                    end
+                    10'd72: begin // ps_mr
+                        ps0_wdata = rb_ps0_w;
+                        ps0_f32_wdata = rb_ps0_f32_w;
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
+                        ps1_wdata = rb_ps1_w;
+                    end
+                    10'd136: begin // ps_nabs
+                        ps0_wdata = {1'b1, rb_ps0_w[62:0]};
+                        ps0_f32_wdata = {1'b1, rb_ps0_f32_w[30:0]};
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
+                        ps1_wdata = {1'b1, rb_ps1_w[30:0]};
+                    end
+                    10'd264: begin // ps_abs
+                        ps0_wdata = {1'b0, rb_ps0_w[62:0]};
+                        ps0_f32_wdata = {1'b0, rb_ps0_f32_w[30:0]};
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
+                        ps1_wdata = {1'b0, rb_ps1_w[30:0]};
+                    end
+                    10'd528: begin // ps_merge00
+                        ps0_wdata = ra_ps0_w;
+                        ps0_f32_wdata = ra_ps0_f32_w;
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_fra];
+                        ps1_wdata = rb_ps0_f32_w;
+                    end
+                    10'd560: begin // ps_merge01
+                        ps0_wdata = ra_ps0_w;
+                        ps0_f32_wdata = ra_ps0_f32_w;
+                        ps0_exact_wdata = fpr_ps0_exact_f32_r[req_fra];
+                        ps1_wdata = rb_ps1_w;
+                    end
+                    10'd592: begin // ps_merge10
+                        ps0_wdata = f32_to_f64_wr;
+                        ps0_f32_wdata = ra_ps1_w;
+                        ps0_exact_wdata = (ra_ps1_w[30:23] != 8'd0) || (ra_ps1_w[22:0] == 23'd0);
+                        ps1_wdata = rb_ps0_f32_w;
+                    end
+                    10'd624: begin // ps_merge11
+                        ps0_wdata = f32_to_f64_wr;
+                        ps0_f32_wdata = ra_ps1_w;
+                        ps0_exact_wdata = (ra_ps1_w[30:23] != 8'd0) || (ra_ps1_w[22:0] == 23'd0);
+                        ps1_wdata = rb_ps1_w;
+                    end
+                    default: begin
+                        ps0_we = 1'b0; ps1_we = 1'b0;
+                    end
+                endcase
+            end
         end
     end
 
@@ -1009,217 +1072,257 @@ module gekko_fpu_ps (
             fpr_ps0_exact_f32_r[ps0_widx] <= ps0_exact_wdata;
     end
 
-    // GK-5: Reset-free 1x DSP48E2 Sequential 53x53 FP64 Multiplier (clears DPIR-2, saves 9 DSPs!)
+    // B10-F2: Parallel Reset-Free 6-DSP48E2 53x53 FP64 Multiplier (MREG=1, PREG=1, 0 DPIR-2!)
     // Exact decomposition: A = 2^52 + a_hi*2^26 + a_lo, C = 2^52 + c51*2^51 + c2*2^34 + c1*2^17 + c0
-    // 6 unsigned 26x17 steps (27s x 18s = 1 DSP48E2 with PREG absorbed!) + initial top-bit sum.
-    logic [25:0] fp64_mul_a;
-    logic [16:0] fp64_mul_c;
-    logic [105:0] prod_addend;
+    // 6 parallel 26u x 17u DSP48E2s (27s x 18s with MREG=1 & PREG=1, reset-free!) + 3:2 CSA -> 106-bit CPA!
+    logic [105:0] mul_csa_sum;
     always_comb begin
-        fp64_mul_a = (m_step >= 3'd3) ? op_a[51:26] : op_a[25:0];
-        case (m_step)
-            3'd0, 3'd3: fp64_mul_c = op_c[16:0];
-            3'd1, 3'd4: fp64_mul_c = op_c[33:17];
-            default:    fp64_mul_c = op_c[50:34];
-        endcase
-        case (m_step)
-            3'd1:    prod_addend = {63'd0, fp64_mul_p[42:0]};
-            3'd2:    prod_addend = {46'd0, fp64_mul_p[42:0], 17'd0};
-            3'd3:    prod_addend = {29'd0, fp64_mul_p[42:0], 34'd0};
-            3'd4:    prod_addend = {37'd0, fp64_mul_p[42:0], 26'd0};
-            3'd5:    prod_addend = {20'd0, fp64_mul_p[42:0], 43'd0};
-            default: prod_addend = {3'd0,  fp64_mul_p[42:0], 60'd0};
-        endcase
+        logic [105:0] t_a, t_b, t_c, t_d, t_top;
+        logic [105:0] s1, c1, s2, c2, s3, c3;
+        t_a   = {20'd0, m_p11[42:0], m_p00[42:0]};
+        t_b   = {3'd0,  m_p12[42:0], m_p01[42:0], 17'd0};
+        t_c   = {29'd0, m_p02[42:0], 34'd0};
+        t_d   = {37'd0, m_p10[42:0], 26'd0};
+        t_top = {m_top55, 51'd0};
+
+        s1 = t_a ^ t_b ^ t_c;
+        c1 = ((t_a & t_b) | (t_b & t_c) | (t_a & t_c)) << 1;
+        s2 = s1 ^ c1 ^ t_d;
+        c2 = ((s1 & c1) | (c1 & t_d) | (s1 & t_d)) << 1;
+        s3 = s2 ^ c2 ^ t_top;
+        c3 = ((s2 & c2) | (c2 & t_top) | (s2 & t_top)) << 1;
+        mul_csa_sum = s3 + c3;
     end
 
-    // Reset-free datapath registers feeding DSP48E2 / RAMB18E2 (0 reset fanout on wide datapath!)
+    // Reset-free datapath registers feeding DSP48E2 (MREG=1, PREG=1) / RAMB18E2 (0 reset fanout!)
     always_ff @(posedge clk) begin
-        fp64_mul_p <= $signed({1'b0, fp64_mul_a}) * $signed({1'b0, fp64_mul_c});
+        // 6 parallel reset-free DSP48E2s: MREG=1 (m_m*) + PREG=1 (m_p*) -> >300 MHz, 0 DPIR-2!
+        m_m00 <= $signed({1'b0, op_a[25:0]})  * $signed({1'b0, op_c[16:0]});
+        m_m01 <= $signed({1'b0, op_a[25:0]})  * $signed({1'b0, op_c[33:17]});
+        m_m02 <= $signed({1'b0, op_a[25:0]})  * $signed({1'b0, op_c[50:34]});
+        m_m10 <= $signed({1'b0, op_a[51:26]}) * $signed({1'b0, op_c[16:0]});
+        m_m11 <= $signed({1'b0, op_a[51:26]}) * $signed({1'b0, op_c[33:17]});
+        m_m12 <= $signed({1'b0, op_a[51:26]}) * $signed({1'b0, op_c[50:34]});
+        m_p00 <= m_m00;
+        m_p01 <= m_m01;
+        m_p02 <= m_m02;
+        m_p10 <= m_m10;
+        m_p11 <= m_m11;
+        m_p12 <= m_m12;
 
-        if (fst == FS_IDLE && req_valid && !req_is_pipe_op && !pipe_any_v && !fpr_wr_en) begin
-            r_a0 <= ra_ps0_w;
-            r_b0 <= rb_ps0_w;
-            r_c0 <= rc_ps0_w;
-            r_a1 <= ra_ps1_w;
-            r_b1 <= rb_ps1_w;
+        if (fst == FS_IDLE) begin
+            // Unconditionally track bypassed EX operands while IDLE (0 req_valid/mem_stall on wide CE!)
+            r_b0 <= rb_ps0_byp;
+            r_a1 <= ra_ps1_byp;
+            r_b1 <= rb_ps1_byp;
+            op_a <= ra_ps0_byp;
+            op_b <= rb_ps0_byp;
+            op_c <= rc_ps0_byp;
         end else if (fst == FS_DECODE_LANE) begin
             if (r_is_ps && r_lane) begin
-                op_b <= f32_to_f64_w;
-            end else begin
-                op_a <= r_a0;
-                op_b <= r_b0;
-                op_c <= r_c0;
+                op_b <= f32_to_f64_fsm;
             end
         end else if (fst == FS_DECODE_LA1) begin
-            op_a <= f32_to_f64_w;
+            op_a <= f32_to_f64_fsm;
         end else if (fst == FS_MUL_P1) begin
-            prod106 <= {1'b0, 1'b1, op_c[51:0], 52'd0} +
-                       {2'b00, op_a[51:0], 52'd0} +
-                       (op_c[51] ? {3'b000, op_a[51:0], 51'd0} : 106'd0);
-        end else if (fst == FS_MUL_P2) begin
-            prod106 <= prod106 + prod_addend;
+            m_top55 <= {1'b0, 1'b1, op_c[51:0], 1'b0} +
+                       {2'b00, op_a[51:0], 1'b0} +
+                       (op_c[51] ? {3'b000, op_a[51:0]} : 55'd0);
+        end else if (fst == FS_MUL_SUM) begin
+            prod106 <= mul_csa_sum;
         end
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            fpscr         <= 32'd0;
-            fst           <= FS_IDLE;
-            resp_valid    <= 1'b0;
-            resp_cr_we    <= 1'b0;
-            resp_cr_field <= 3'd0;
-            resp_cr_val   <= 4'd0;
+            fpscr               <= 32'd0;
+            fst                 <= FS_IDLE;
+            resp_valid          <= 1'b0;
+            resp_cr_we          <= 1'b0;
+            resp_cr_field       <= 3'd0;
+            resp_cr_val         <= 4'd0;
+            fpu_resp_ex_cr_done <= 1'b0;
             r_opcd <= 0; r_xo <= 0; r_frd <= 0; r_fm <= 0; r_imm <= 0; r_rc <= 0;
             r_is_ps <= 0; r_is_f32 <= 0; r_lane <= 0;
             lane_res <= 0; ps0_res_f32 <= 0;
             do_fma <= 0; sub_b <= 0; neg_final <= 0;
-            m_sign <= 0; m_exp <= 0; m_special <= 0; m_special_val <= 0; m_step <= 0;
+            m_sign <= 0; m_exp <= 0; m_special <= 0; m_special_val <= 0;
             m_norm_exp <= 0; m_norm_frac <= 0; m_norm_rbit <= 0; m_norm_sticky <= 0;
             add_x <= 0; add_y <= 0;
             a_s_big <= 0; a_s_sml <= 0; a_e_big <= 0; a_e_cur <= 0;
             a_m_big <= 0; a_m_sml <= 0; a_ediff <= 0;
             a_special <= 0; a_special_val <= 0; a_sum <= 0; a_is_zero <= 0;
-            d_sign <= 0; d_exp <= 0; d_cnt <= 0; d_rem <= 0; d_den <= 0; d_quot <= 0;
-            ctiw_res <= 0; wb_ps0 <= 0; wb_ps0_f32 <= 0; wb_ps1 <= 0; wb_ps1_we <= 0;
+            d_sign <= 0; d_exp <= 0; d_cnt <= 0; d_rem <= 0; d_den <= 0; d_den3 <= 0; d_quot <= 0;
+            ctiw_res <= 0;
         end else begin
-            resp_valid <= 1'b0;
-            resp_cr_we <= 1'b0;
+            resp_valid          <= 1'b0;
+            resp_cr_we          <= 1'b0;
+            fpu_resp_ex_cr_done <= 1'b0;
 
-            // Dual-lane pipelined PS / FP32 FMA completion pulse (FPR updated on this clock edge!)
-            if (p5_v && !pipe_stall) begin
+            // Dual-lane 4-stage pipelined PS / FP32 FMA completion pulse (FPR updated on this clock edge!)
+            if (p4_v && !pipe_stall) begin
                 resp_valid <= 1'b1;
-                if (p5_rc) begin
-                    resp_cr_we    <= 1'b1;
-                    resp_cr_field <= 3'd1;
-                    resp_cr_val   <= fpscr[31:28];
+                if (p4_rc) begin
+                    resp_cr_we          <= 1'b1;
+                    resp_cr_field       <= 3'd1;
+                    resp_cr_val         <= fpscr[31:28];
+                    fpu_resp_ex_cr_done <= 1'b0;
+                end
+            end
+
+            // B10-F1: Non-draining 1-cycle Fast Compare (runs concurrently with FMA pipe & async FP64 FSM!)
+            if (fast_cmp_issue) begin
+                fpscr[15:12] <= fast_cmp_res_w;
+                if (!(p4_v && !pipe_stall && p4_rc)) begin
+                    resp_valid          <= 1'b1;
+                    resp_cr_we          <= 1'b1;
+                    resp_cr_field       <= req_frd[4:2];
+                    resp_cr_val         <= fast_cmp_res_w;
+                    fpu_resp_ex_cr_done <= 1'b1;
+                end
+            end
+
+            // B10-F1: Non-draining 1-cycle Fast Move/Sign/Merge (FPR write occurs in LUTRAM block above!)
+            if (fast_mv_issue) begin
+                resp_valid <= 1'b1;
+                if (req_rc) begin
+                    resp_cr_we          <= 1'b1;
+                    resp_cr_field       <= 3'd1;
+                    resp_cr_val         <= fpscr[31:28];
+                    fpu_resp_ex_cr_done <= 1'b1;
                 end
             end
 
             case (fst)
                 // -------------------------------------------------------------
-                // IDLE: Latch operands and handle fast 1-cycle non-ALU FP ops
+                // IDLE: Handle serializing FPSCR ops & launch Async FP64/FP32/PS FSM ops directly!
                 // -------------------------------------------------------------
                 FS_IDLE: begin
-                    if (req_valid && !req_is_pipe_op && !pipe_any_v && !fpr_wr_en) begin
-                        r_opcd   <= req_opcd;
-                        r_xo     <= req_xo;
-                        r_frd    <= req_frd;
-                        r_fm     <= req_fm;
-                        r_imm    <= req_imm;
-                        r_rc     <= req_rc;
-                        r_is_ps  <= (req_opcd == 6'd4);
-                        r_is_f32 <= (req_opcd == 6'd59) || (req_opcd == 6'd4);
-                        r_lane   <= 1'b0;
+                    if (fpscr_issue) begin
+                        case (req_xo)
+                            10'd583: begin // mffs
+                                if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
+                                resp_valid <= 1'b1;
+                            end
+                            10'd711: begin // mtfsf
+                                for (k = 0; k < 8; k = k + 1) begin
+                                    if (req_fm[7 - k])
+                                        fpscr[31 - 4*k -: 4] <= rb_ps0_w[31 - 4*k -: 4];
+                                end
+                                if (req_rc) begin
+                                    resp_cr_we    <= 1'b1;
+                                    resp_cr_field <= 3'd1;
+                                    resp_cr_val   <= req_fm[7] ? rb_ps0_w[31:28] : fpscr[31:28];
+                                end
+                                resp_valid <= 1'b1;
+                            end
+                            10'd38: begin // mtfsb1
+                                fpscr[31 - req_frd] <= 1'b1;
+                                if (req_rc) begin
+                                    resp_cr_we    <= 1'b1;
+                                    resp_cr_field <= 3'd1;
+                                    resp_cr_val   <= fpscr[31:28] | ((req_frd < 5'd4) ? (4'b1000 >> req_frd[1:0]) : 4'b0000);
+                                end
+                                resp_valid <= 1'b1;
+                            end
+                            10'd70: begin // mtfsb0
+                                fpscr[31 - req_frd] <= 1'b0;
+                                if (req_rc) begin
+                                    resp_cr_we    <= 1'b1;
+                                    resp_cr_field <= 3'd1;
+                                    resp_cr_val   <= fpscr[31:28] & ~((req_frd < 5'd4) ? (4'b1000 >> req_frd[1:0]) : 4'b0000);
+                                end
+                                resp_valid <= 1'b1;
+                            end
+                            10'd134: begin // mtfsfi
+                                fpscr[31 - 4*req_frd[4:2] -: 4] <= req_imm;
+                                if (req_rc) begin
+                                    resp_cr_we    <= 1'b1;
+                                    resp_cr_field <= 3'd1;
+                                    resp_cr_val   <= (req_frd[4:2] == 3'd0) ? req_imm : fpscr[31:28];
+                                end
+                                resp_valid <= 1'b1;
+                            end
+                            10'd64: begin // mcrfs
+                                resp_cr_we    <= 1'b1;
+                                resp_cr_field <= req_frd[4:2];
+                                resp_cr_val   <= fpscr[31 - 4*req_fra[4:2] -: 4];
+                                resp_valid    <= 1'b1;
+                            end
+                            default: resp_valid <= 1'b1;
+                        endcase
+                    end else if (fsm_issue) begin
+                        r_opcd    <= req_opcd;
+                        r_xo      <= req_xo;
+                        r_frd     <= req_frd;
+                        r_fm      <= req_fm;
+                        r_imm     <= req_imm;
+                        r_rc      <= req_rc;
+                        r_is_ps   <= (req_opcd == 6'd4);
+                        r_is_f32  <= (req_opcd == 6'd59) || (req_opcd == 6'd4);
+                        r_lane    <= 1'b0;
+                        do_fma    <= 1'b0;
+                        sub_b     <= 1'b0;
+                        neg_final <= 1'b0;
 
-                        // Fast 1-cycle operations (cmp, moves, converts, FPSCR, merges)
-                        if (req_opcd == 6'd63 && (req_xo == 10'd0 || req_xo == 10'd32)) begin
-                            // fcmpu / fcmpo: pipeline 1 cycle after FPR LUTRAM read for >108 MHz closure
-                            fst           <= FS_CMP;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd12) begin
-                            // frsp: pipeline 1 cycle after FPR mux for >108 MHz timing closure
-                            fst   <= FS_FRSP;
+                        // B10-F2: Direct launch (merges FS_DECODE_LANE + FS_DECODE_EXEC for lane 0!)
+                        if (req_opcd == 6'd63 && req_xo == 10'd12) begin
+                            fst <= FS_FRSP;
                         end else if (req_opcd == 6'd63 && (req_xo == 10'd14 || req_xo == 10'd15)) begin
-                            // fctiw (14) / fctiwz (15): iterative shift in FS_CTIW / FS_CTIW_SHIFT
-                            fst   <= FS_CTIW;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd40) begin // fneg
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd72) begin // fmr
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd136) begin // fnabs
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd264) begin // fabs
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd583) begin // mffs
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd711) begin // mtfsf
-                            for (k = 0; k < 8; k = k + 1) begin
-                                if (req_fm[7 - k])
-                                    fpscr[31 - 4*k -: 4] <= rb_ps0_w[31 - 4*k -: 4];
+                            fst <= FS_CTIW;
+                        end else case (req_xo5)
+                            5'd21: begin // fadd / non-exact fadds
+                                add_x <= ra_ps0_byp;
+                                add_y <= rb_ps0_byp;
+                                fst   <= FS_ADD_PREP;
                             end
-                            if (req_rc) begin
-                                resp_cr_we    <= 1'b1;
-                                resp_cr_field <= 3'd1;
-                                resp_cr_val   <= req_fm[7] ? rb_ps0_w[31:28] : fpscr[31:28];
+                            5'd20: begin // fsub / non-exact fsubs
+                                add_x <= ra_ps0_byp;
+                                add_y <= {~rb_ps0_byp[63], rb_ps0_byp[62:0]};
+                                fst   <= FS_ADD_PREP;
                             end
-                            resp_valid <= 1'b1;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd38) begin // mtfsb1
-                            fpscr[31 - req_frd] <= 1'b1;
-                            if (req_rc) begin
-                                resp_cr_we    <= 1'b1;
-                                resp_cr_field <= 3'd1;
-                                resp_cr_val   <= fpscr[31:28] | ((req_frd < 5'd4) ? (4'b1000 >> req_frd[1:0]) : 4'b0000);
+                            5'd25: begin // fmul / non-exact fmuls
+                                fst <= FS_MUL_P1;
                             end
-                            resp_valid          <= 1'b1;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd70) begin // mtfsb0
-                            fpscr[31 - req_frd] <= 1'b0;
-                            if (req_rc) begin
-                                resp_cr_we    <= 1'b1;
-                                resp_cr_field <= 3'd1;
-                                resp_cr_val   <= fpscr[31:28] & ~((req_frd < 5'd4) ? (4'b1000 >> req_frd[1:0]) : 4'b0000);
+                            5'd29: begin // fmadd / non-exact fmadds
+                                do_fma <= 1'b1;
+                                fst    <= FS_MUL_P1;
                             end
-                            resp_valid          <= 1'b1;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd134) begin // mtfsfi
-                            fpscr[31 - 4*req_frd[4:2] -: 4] <= req_imm;
-                            if (req_rc) begin
-                                resp_cr_we    <= 1'b1;
-                                resp_cr_field <= 3'd1;
-                                resp_cr_val   <= (req_frd[4:2] == 3'd0) ? req_imm : fpscr[31:28];
+                            5'd28: begin // fmsub / non-exact fmsubs
+                                do_fma <= 1'b1;
+                                sub_b  <= 1'b1;
+                                fst    <= FS_MUL_P1;
                             end
-                            resp_valid <= 1'b1;
-                        end else if (req_opcd == 6'd63 && req_xo == 10'd64) begin // mcrfs
-                            resp_cr_we    <= 1'b1;
-                            resp_cr_field <= req_frd[4:2];
-                            resp_cr_val   <= fpscr[31 - 4*req_fra[4:2] -: 4];
-                            resp_valid    <= 1'b1;
-                        end else if (req_opcd == 6'd4 && (req_xo == 10'd0 || req_xo == 10'd32 || req_xo == 10'd64 || req_xo == 10'd96)) begin
-                            // ps_cmpu0 / ps_cmpo0 / ps_cmpu1 / ps_cmpo1: pipeline 1 cycle in FS_CMP
-                            fst           <= FS_CMP;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd40) begin // ps_neg
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd72) begin // ps_mr
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd136) begin // ps_nabs
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd264) begin // ps_abs
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd528) begin // ps_merge00
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd560) begin // ps_merge01
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd592) begin // ps_merge10
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else if (req_opcd == 6'd4 && req_xo == 10'd624) begin // ps_merge11
-                            if (req_rc) begin resp_cr_we <= 1'b1; resp_cr_field <= 3'd1; resp_cr_val <= fpscr[31:28]; end
-                            resp_valid       <= 1'b1;
-                        end else begin
-                            // Multi-cycle arithmetic: enter pipelined FP64/FP32 engine
-                            fst <= FS_DECODE_LANE;
-                        end
+                            5'd30: begin // fnmsub / non-exact fnmsubs
+                                do_fma    <= 1'b1;
+                                sub_b     <= 1'b1;
+                                neg_final <= 1'b1;
+                                fst       <= FS_MUL_P1;
+                            end
+                            5'd31: begin // fnmadd / non-exact fnmadds
+                                do_fma    <= 1'b1;
+                                neg_final <= 1'b1;
+                                fst       <= FS_MUL_P1;
+                            end
+                            5'd18, 5'd23: begin // fdiv / fdivs / ps_div / fsel
+                                fst <= FS_DECODE_EXEC;
+                            end
+                            default: begin // fres / frsqrte / ps_res / ps_rsqrte (need 1-cyc BRAM ROM read)
+                                fst <= FS_DECODE_LANE;
+                            end
+                        endcase
                     end
                 end
 
                 // -------------------------------------------------------------
-                // DECODE LANE: Load operands (reset-free block above) & read fres/rsqrt BRAM ROM
-                // Only op 63 (FP64), op 59 (fdivs/fres), and op 4 (ps_div/ps_res/ps_rsqrte) reach here!
+                // DECODE LANE: Used for fres/frsqrte BRAM ROM read & PS lane 1 conversion
                 // -------------------------------------------------------------
                 FS_DECODE_LANE: begin
                     do_fma    <= 1'b0;
                     sub_b     <= 1'b0;
                     neg_final <= 1'b0;
                     if (r_is_ps && r_lane && (r_xo[4:0] == 5'd18))
-                        fst <= FS_DECODE_LA1; // Convert r_a1 via shared fp32_to_fp64 for ps_div lane 1
+                        fst <= FS_DECODE_LA1; // Convert r_a1 via dedicated FSM fp32_to_fp64 for ps_div lane 1
                     else
                         fst <= FS_DECODE_EXEC;
                 end
@@ -1248,34 +1351,29 @@ module gekko_fpu_ps (
                             fst <= FS_LANE_DONE;
                         end
                         5'd25: begin // fmul (FP64)
-                            m_step <= 3'd0;
-                            fst    <= FS_MUL_P1;
+                            fst <= FS_MUL_P1;
                         end
                         5'd29: begin // fmadd (FP64)
                             do_fma <= 1'b1;
-                            m_step <= 3'd0;
                             fst    <= FS_MUL_P1;
                         end
                         5'd28: begin // fmsub (FP64)
                             do_fma <= 1'b1;
                             sub_b  <= 1'b1;
-                            m_step <= 3'd0;
                             fst    <= FS_MUL_P1;
                         end
                         5'd30: begin // fnmsub (FP64)
                             do_fma    <= 1'b1;
                             sub_b     <= 1'b1;
                             neg_final <= 1'b1;
-                            m_step    <= 3'd0;
                             fst       <= FS_MUL_P1;
                         end
                         5'd31: begin // fnmadd (FP64)
                             do_fma    <= 1'b1;
                             neg_final <= 1'b1;
-                            m_step    <= 3'd0;
                             fst       <= FS_MUL_P1;
                         end
-                        5'd18: begin // fdiv / fdivs / ps_div (27-cycle FP32 fast path vs 56-cycle FP64!)
+                        5'd18: begin // B10-F2: Radix-4 fdiv / fdivs / ps_div (14 cyc FP32, 28 cyc FP64!)
                             d_sign <= op_a[63] ^ op_b[63];
                             if ((op_a[62:52] == 11'h7FF && op_a[51:0] != 0) ||
                                 (op_b[62:52] == 11'h7FF && op_b[51:0] != 0) ||
@@ -1291,10 +1389,11 @@ module gekko_fpu_ps (
                                 fst      <= FS_LANE_DONE;
                             end else begin
                                 d_exp  <= $signed({2'b0, op_a[62:52]}) - $signed({2'b0, op_b[62:52]}) + 13'sd1023;
-                                d_rem  <= {3'b001, op_a[51:0], 1'b0};
-                                d_den  <= {3'b001, op_b[51:0], 1'b0};
+                                d_rem  <= {3'b000, 1'b1, op_a[51:0]};
+                                d_den  <= {3'b000, 1'b1, op_b[51:0]};
+                                d_den3 <= {3'b000, 1'b1, op_b[51:0]} + {2'b00, 1'b1, op_b[51:0], 1'b0};
                                 d_quot <= 56'd0;
-                                d_cnt  <= r_is_f32 ? 6'd27 : 6'd56;
+                                d_cnt  <= r_is_f32 ? 6'd14 : 6'd28;
                                 fst    <= FS_DIV_LOOP;
                             end
                         end
@@ -1347,12 +1446,11 @@ module gekko_fpu_ps (
                 end
 
                 // -------------------------------------------------------------
-                // SEQUENTIAL 1-DSP48E2 53x53 FP64 MULTIPLIER + 2-STAGE NORMALIZE
+                // PARALLEL 6-DSP48E2 53x53 FP64 MULTIPLIER (MREG=1, PREG=1) + 2-STAGE NORMALIZE
                 // -------------------------------------------------------------
                 FS_MUL_P1: begin
                     m_sign    <= op_a[63] ^ op_c[63];
                     m_special <= 1'b0;
-                    m_step    <= 3'd1;
                     if ((op_a[62:52] == 11'h7FF && op_a[51:0] != 0) ||
                         (op_c[62:52] == 11'h7FF && op_c[51:0] != 0) ||
                         (op_a[62:52] == 11'h7FF && op_c[62:0] == 0) ||
@@ -1375,11 +1473,13 @@ module gekko_fpu_ps (
                 end
 
                 FS_MUL_P2: begin
-                    if (m_step == 3'd6) begin
-                        fst <= FS_MUL_NORM1;
-                    end else begin
-                        m_step <= m_step + 3'd1;
-                    end
+                    // DSP48E2 PREG pipeline stage (m_p00..m_p12 <= m_m00..m_m12)
+                    fst <= FS_MUL_SUM;
+                end
+
+                FS_MUL_SUM: begin
+                    // 3:2 CSA + 106-bit CPA stage (prod106 <= mul_csa_sum)
+                    fst <= FS_MUL_NORM1;
                 end
 
                 // GK-5: Split FS_MUL_NORM -> NORM1 (shift + sticky) / NORM2 (round + pack)
@@ -1572,17 +1672,28 @@ module gekko_fpu_ps (
                 end
 
                 // -------------------------------------------------------------
-                // ITERATIVE 56-CYCLE IEEE-754 FP64 DIVIDER (fdiv / fdivs / fres)
+                // B10-F2: RADIX-4 IEEE-754 FP64/FP32 DIVIDER (2 bits/cycle!)
                 // -------------------------------------------------------------
                 FS_DIV_LOOP: begin
                     if (d_cnt > 6'd0) begin
-                        d_sub = {1'b0, d_rem} - {1'b0, d_den};
-                        if (!d_sub[56]) begin
-                            d_rem  <= {d_sub[54:0], 1'b0};
-                            d_quot <= {d_quot[54:0], 1'b1};
+                        logic [55:0] r2x;
+                        logic [56:0] sub1, sub2, sub3;
+                        r2x  = {d_rem[54:0], 1'b0};
+                        sub1 = {1'b0, r2x} - {1'b0, d_den};
+                        sub2 = {1'b0, r2x} - {1'b0, d_den[54:0], 1'b0};
+                        sub3 = {1'b0, r2x} - {1'b0, d_den3};
+                        if (!sub3[56]) begin
+                            d_rem  <= {sub3[54:0], 1'b0};
+                            d_quot <= {d_quot[53:0], 2'b11};
+                        end else if (!sub2[56]) begin
+                            d_rem  <= {sub2[54:0], 1'b0};
+                            d_quot <= {d_quot[53:0], 2'b10};
+                        end else if (!sub1[56]) begin
+                            d_rem  <= {sub1[54:0], 1'b0};
+                            d_quot <= {d_quot[53:0], 2'b01};
                         end else begin
-                            d_rem  <= {d_rem[54:0], 1'b0};
-                            d_quot <= {d_quot[54:0], 1'b0};
+                            d_rem  <= {r2x[54:0], 1'b0};
+                            d_quot <= {d_quot[53:0], 2'b00};
                         end
                         d_cnt <= d_cnt - 6'd1;
                     end else begin
@@ -1594,16 +1705,17 @@ module gekko_fpu_ps (
                     if (r_is_f32) begin
                         logic [22:0] m23_t;
                         logic [24:0] mr24_t;
-                        if (d_quot[26]) begin
+                        // 14 Radix-4 iterations produce 28 quotient bits d_quot[27:0]
+                        if (d_quot[27]) begin
                             e_tmp    = d_exp;
-                            m23_t    = d_quot[25:3];
-                            r_bit_t  = d_quot[2];
-                            sticky_t = d_quot[1] | d_quot[0] | (|d_rem);
+                            m23_t    = d_quot[26:4];
+                            r_bit_t  = d_quot[3];
+                            sticky_t = (|d_quot[2:0]) | (|d_rem);
                         end else begin
                             e_tmp    = d_exp - 13'sd1;
-                            m23_t    = d_quot[24:2];
-                            r_bit_t  = d_quot[1];
-                            sticky_t = d_quot[0] | (|d_rem);
+                            m23_t    = d_quot[25:3];
+                            r_bit_t  = d_quot[2];
+                            sticky_t = (|d_quot[1:0]) | (|d_rem);
                         end
                         r_inc_t = r_bit_t && (sticky_t || m23_t[0]);
                         mr24_t  = {2'b01, m23_t} + {24'd0, r_inc_t};
@@ -1650,59 +1762,41 @@ module gekko_fpu_ps (
                 end
 
                 // -------------------------------------------------------------
-                // LANE DONE: Writeback FP64 / FP32 / Paired-Singles
+                // B10-F2: Merged LANE DONE + WB (direct LUTRAM write; holds 1 cyc only on fpr_wr_en!)
                 // -------------------------------------------------------------
                 FS_LANE_DONE: begin
-                    if (r_is_ps) begin
-                        res_fp32 = f64_to_f32_w;
-                        if (r_lane == 1'b0) begin
-                            ps0_res_f32 <= res_fp32;
-                            r_lane      <= 1'b1;
-                            fst         <= FS_DECODE_LANE;
-                        end else begin
-                            // Register converted results; ps0_res_f32 is from fp64_to_fp32 (never subnormal!)
-                            wb_ps0     <= fp32_norm_to_fp64(ps0_res_f32);
-                            wb_ps0_f32 <= ps0_res_f32;
-                            wb_ps1     <= f64_to_f32_w;
-                            wb_ps1_we  <= 1'b1;
-                            fst        <= FS_LANE_WB;
+                    if (r_is_ps && (r_lane == 1'b0)) begin
+                        res_fp32     = f64_to_f32_w;
+                        ps0_res_f32 <= res_fp32;
+                        r_lane      <= 1'b1;
+                        fst         <= FS_DECODE_LANE;
+                    end else if (!fpr_wr_en) begin
+                        if (r_rc) begin
+                            resp_cr_we          <= 1'b1;
+                            resp_cr_field       <= 3'd1;
+                            resp_cr_val         <= fpscr[31:28];
+                            fpu_resp_ex_cr_done <= 1'b0;
                         end
-                    end else if (r_is_f32) begin
-                        wb_ps0     <= f64_to_f32_d64;
-                        wb_ps0_f32 <= f64_to_f32_w;
-                        wb_ps1     <= f64_to_f32_w;
-                        wb_ps1_we  <= 1'b1;
-                        fst        <= FS_LANE_WB;
-                    end else begin
-                        wb_ps0     <= lane_res;
-                        wb_ps0_f32 <= f64_to_f32_w;
-                        wb_ps1_we  <= 1'b0;
-                        fst        <= FS_LANE_WB;
+                        resp_valid <= 1'b1;
+                        fst        <= FS_IDLE;
                     end
-                end
-
-                FS_LANE_WB: begin
-                    if (r_rc) begin
-                        resp_cr_we    <= 1'b1;
-                        resp_cr_field <= 3'd1;
-                        resp_cr_val   <= fpscr[31:28];
-                    end
-                    resp_valid <= 1'b1;
-                    fst        <= FS_IDLE;
                 end
 
                 FS_FRSP: begin
-                    if (r_rc) begin
-                        resp_cr_we    <= 1'b1;
-                        resp_cr_field <= 3'd1;
-                        resp_cr_val   <= fpscr[31:28];
+                    if (!fpr_wr_en) begin
+                        if (r_rc) begin
+                            resp_cr_we          <= 1'b1;
+                            resp_cr_field       <= 3'd1;
+                            resp_cr_val         <= fpscr[31:28];
+                            fpu_resp_ex_cr_done <= 1'b0;
+                        end
+                        resp_valid <= 1'b1;
+                        fst        <= FS_IDLE;
                     end
-                    resp_valid     <= 1'b1;
-                    fst            <= FS_IDLE;
                 end
 
                 FS_CTIW: begin
-                    // Iterative 16/4/1-bit shift fp64->i32 (deletes 53-bit barrel shifter + sticky mask!)
+                    // B10-F2: 2-stage barrel-shift fp64->i32 (3 cycles total!)
                     if (r_b0[62:52] == 11'h7FF) begin
                         ctiw_res <= {32'hFFF8_0000, (r_b0[51:0] != 52'd0 || r_b0[63]) ? 32'h8000_0000 : 32'h7FFF_FFFF};
                         fst      <= FS_CTIW_WB;
@@ -1719,56 +1813,61 @@ module gekko_fpu_ps (
                         ctiw_res <= {32'hFFF8_0000, r_b0[63] ? 32'h8000_0000 : 32'h7FFF_FFFF};
                         fst      <= FS_CTIW_WB;
                     end else begin
-                        // sh = e - 1023 (0..30), right-shift count = 52 - sh = 1075 - e (22..52)
-                        a_m_sml <= {1'b0, 1'b1, r_b0[51:0], 2'b00};
-                        a_ediff <= 11'd1075 - r_b0[62:52];
+                        // Stage 1 (coarse 8-bit barrel shift): sh = 1075 - e in [22..52], c = sh[5:3] in [2..6]
+                        logic [55:0] v0;
+                        logic [10:0] sh_raw;
+                        v0     = {1'b0, 1'b1, r_b0[51:0], 2'b00};
+                        sh_raw = 11'd1075 - r_b0[62:52];
+                        case (sh_raw[5:3])
+                            3'd2:    a_m_sml <= {16'd0, v0[55:17], v0[16] | (|v0[15:0])};
+                            3'd3:    a_m_sml <= {24'd0, v0[55:25], v0[24] | (|v0[23:0])};
+                            3'd4:    a_m_sml <= {32'd0, v0[55:33], v0[32] | (|v0[31:0])};
+                            3'd5:    a_m_sml <= {40'd0, v0[55:41], v0[40] | (|v0[39:0])};
+                            default: a_m_sml <= {48'd0, v0[55:49], v0[48] | (|v0[47:0])};
+                        endcase
+                        a_ediff <= {8'd0, sh_raw[2:0]};
                         fst     <= FS_CTIW_SHIFT;
                     end
                 end
 
                 FS_CTIW_SHIFT: begin
-                    if (a_ediff >= 11'd16) begin
-                        a_m_sml <= {16'd0, a_m_sml[55:17], a_m_sml[16] | (|a_m_sml[15:0])};
-                        a_ediff <= a_ediff - 11'd16;
-                    end else if (a_ediff >= 11'd4) begin
-                        a_m_sml <= {4'd0, a_m_sml[55:5], a_m_sml[4] | (|a_m_sml[3:0])};
-                        a_ediff <= a_ediff - 11'd4;
-                    end else if (a_ediff != 11'd0) begin
-                        a_m_sml <= {1'd0, a_m_sml[55:2], a_m_sml[1] | a_m_sml[0]};
-                        a_ediff <= a_ediff - 11'd1;
-                    end else begin
-                        logic [31:0] mag_t, i32_t;
-                        mag_t = a_m_sml[33:2];
-                        if ((r_xo != 10'd15) && a_m_sml[1] && (a_m_sml[0] || mag_t[0]))
-                            mag_t = mag_t + 32'd1;
-                        if (r_b0[63])
-                            i32_t = (~mag_t) + 32'd1;
-                        else if (mag_t[31])
-                            i32_t = 32'h7FFF_FFFF;
-                        else
-                            i32_t = mag_t;
-                        ctiw_res <= {32'hFFF8_0000, i32_t};
-                        fst      <= FS_CTIW_WB;
-                    end
+                    // Stage 2 (fine 0..7 barrel shift + round-to-nearest-even + sign/clamp -> FS_CTIW_WB)
+                    logic [55:0] m_fin;
+                    logic [31:0] mag_t, i32_t;
+                    case (a_ediff[2:0])
+                        3'd0: m_fin = a_m_sml;
+                        3'd1: m_fin = {1'd0, a_m_sml[55:2], a_m_sml[1] | a_m_sml[0]};
+                        3'd2: m_fin = {2'd0, a_m_sml[55:3], a_m_sml[2] | (|a_m_sml[1:0])};
+                        3'd3: m_fin = {3'd0, a_m_sml[55:4], a_m_sml[3] | (|a_m_sml[2:0])};
+                        3'd4: m_fin = {4'd0, a_m_sml[55:5], a_m_sml[4] | (|a_m_sml[3:0])};
+                        3'd5: m_fin = {5'd0, a_m_sml[55:6], a_m_sml[5] | (|a_m_sml[4:0])};
+                        3'd6: m_fin = {6'd0, a_m_sml[55:7], a_m_sml[6] | (|a_m_sml[5:0])};
+                        default: m_fin = {7'd0, a_m_sml[55:8], a_m_sml[7] | (|a_m_sml[6:0])};
+                    endcase
+                    mag_t = m_fin[33:2];
+                    if ((r_xo != 10'd15) && m_fin[1] && (m_fin[0] || mag_t[0]))
+                        mag_t = mag_t + 32'd1;
+                    if (r_b0[63])
+                        i32_t = (~mag_t) + 32'd1;
+                    else if (mag_t[31])
+                        i32_t = 32'h7FFF_FFFF;
+                    else
+                        i32_t = mag_t;
+                    ctiw_res <= {32'hFFF8_0000, i32_t};
+                    fst      <= FS_CTIW_WB;
                 end
 
                 FS_CTIW_WB: begin
-                    if (r_rc) begin
-                        resp_cr_we    <= 1'b1;
-                        resp_cr_field <= 3'd1;
-                        resp_cr_val   <= fpscr[31:28];
+                    if (!fpr_wr_en) begin
+                        if (r_rc) begin
+                            resp_cr_we          <= 1'b1;
+                            resp_cr_field       <= 3'd1;
+                            resp_cr_val         <= fpscr[31:28];
+                            fpu_resp_ex_cr_done <= 1'b0;
+                        end
+                        resp_valid <= 1'b1;
+                        fst        <= FS_IDLE;
                     end
-                    resp_valid     <= 1'b1;
-                    fst            <= FS_IDLE;
-                end
-
-                FS_CMP: begin
-                    resp_cr_we     <= 1'b1;
-                    resp_cr_field  <= r_frd[4:2];
-                    resp_cr_val    <= cmp_res_w;
-                    fpscr[15:12]   <= cmp_res_w;
-                    resp_valid     <= 1'b1;
-                    fst            <= FS_IDLE;
                 end
 
                 default: fst <= FS_IDLE;
