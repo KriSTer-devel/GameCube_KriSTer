@@ -223,29 +223,29 @@ module kv260_gamecube_bd_wrapper (
     assign m_axi_mem_arid   = {2'b00, mem_arid_4};
     assign m_axi_mem_awlock = 1'b0;
     assign m_axi_mem_arlock = 1'b0;
-    assign m_axi_mem_awqos  = 4'd0;
-    assign m_axi_mem_arqos  = 4'd0;
+    assign m_axi_mem_awqos  = 4'h4;
+    assign m_axi_mem_arqos  = 4'hC;
 
     assign m_axi_dp_awid    = {2'b00, dp_awid_4};
     assign m_axi_dp_arid    = {2'b00, dp_arid_4};
     assign m_axi_dp_awlock  = 1'b0;
     assign m_axi_dp_arlock  = 1'b0;
     assign m_axi_dp_awqos   = 4'd0;
-    assign m_axi_dp_arqos   = 4'd0;
+    assign m_axi_dp_arqos   = 4'hF;
 
     assign m_axi_gx_awid    = {2'b00, gx_awid_4};
     assign m_axi_gx_arid    = {2'b00, gx_arid_4};
     assign m_axi_gx_awlock  = 1'b0;
     assign m_axi_gx_arlock  = 1'b0;
-    assign m_axi_gx_awqos   = 4'd0;
-    assign m_axi_gx_arqos   = 4'd0;
+    assign m_axi_gx_awqos   = 4'h4;
+    assign m_axi_gx_arqos   = 4'h8;
 
     assign m_axi_dma_awid   = {2'b00, dma_awid_4};
     assign m_axi_dma_arid   = {2'b00, dma_arid_4};
     assign m_axi_dma_awlock = 1'b0;
     assign m_axi_dma_arlock = 1'b0;
-    assign m_axi_dma_awqos  = 4'd0;
-    assign m_axi_dma_arqos  = 4'd0;
+    assign m_axi_dma_awqos  = 4'h2;
+    assign m_axi_dma_arqos  = 4'h2;
 
     // Wave 3 full-chip 135 MHz build: GC_CLK_DIV=6 -> MMCM CLKOUT0 = 810/6 = 135.000 MHz.
     kv260_gamecube_bd_top #(.GC_CLK_DIV(6)) u_top (
