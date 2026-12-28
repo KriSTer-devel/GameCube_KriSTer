@@ -5,10 +5,12 @@ set build_dir  [expr {[info exists ::env(GC_BUILD_DIR)] ? $::env(GC_BUILD_DIR) :
 set proj_name "gamecube_kv260"
 set part_name "xck26-sfvc784-2LV-c"
 set jobs      [expr {[info exists ::env(GC_JOBS)] ? $::env(GC_JOBS) : 4}]
-set impl_strat [expr {[info exists ::env(GC_IMPL_STRATEGY)] ? $::env(GC_IMPL_STRATEGY) : "Performance_ExplorePostRoutePhysOpt"}]
-# Core clock defaults to safe 81 MHz (GC_CLK_DIV=10 in kv260_gamecube_bd_top.sv).
-# Use vivado/synth_s8_ooc.tcl to prove 135 MHz (GC_CLK_DIV=6) or 162 MHz (GC_CLK_DIV=5) OOC timing
-# before promoting full-chip builds (also update FREQ_HZ in kv260_gamecube_bd_wrapper.v and 28b rtc_div in flipper_exi_dma.sv).
+set impl_strat     [expr {[info exists ::env(GC_IMPL_STRATEGY)] ? $::env(GC_IMPL_STRATEGY) : "Performance_ExplorePostRoutePhysOpt"}]
+set opt_directive  [expr {[info exists ::env(GC_OPT_DIRECTIVE)] ? $::env(GC_OPT_DIRECTIVE) : "ExploreWithRemap"}]
+set synth_retiming [expr {[info exists ::env(GC_SYNTH_RETIMING)] ? $::env(GC_SYNTH_RETIMING) : 0}]
+# Wave 3 full-chip 135 MHz build: kv260_gamecube_bd_wrapper.v instantiates GC_CLK_DIV=6 (810/6 = 135.000 MHz,
+# FREQ_HZ 135000000); 108 MHz (GC_CLK_DIV=7) and 81 MHz (GC_CLK_DIV=10) presets remain intact in bd_top.
+# Set GC_SYNTH_RETIMING=1 to enable synth_design -retiming once all lanes verify async-reset-free datapaths.
 
 file mkdir $build_dir
 create_project -force $proj_name $build_dir -part $part_name
@@ -43,6 +45,8 @@ set rtl_files [list \
 ]
 add_files -norecurse $rtl_files
 add_files -fileset constrs_1 -norecurse "$repo_dir/vivado/kv260_gamecube.xdc"
+# Apply CDC + soft pblock constraints in implementation (gc_0 is an OOC blackbox stub during top synth_1)
+set_property USED_IN implementation [get_files "$repo_dir/vivado/kv260_gamecube.xdc"]
 update_compile_order -fileset sources_1
 
 create_bd_design "${proj_name}_bd"
@@ -77,7 +81,7 @@ connect_bd_net [get_bd_pins gc_0/dp_live_video_in_de] [get_bd_pins zynq_ps/dp_li
 connect_bd_net [get_bd_pins gc_0/clk_aud_out] [get_bd_pins zynq_ps/dp_s_axis_audio_clk]
 connect_bd_intf_net [get_bd_intf_pins gc_0/dp_audio] [get_bd_intf_pins zynq_ps/S_AXIS_AUDIO]
 
-# Keep sc_ctrl ONLY for 32-bit AXI4-Lite control registers (pl_clk0 100 MHz -> clk_gc_out 81 MHz)
+# Keep sc_ctrl ONLY for 32-bit AXI4-Lite control registers (pl_clk0 100 MHz -> clk_gc_out 135 MHz)
 set sc_ctrl [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:* sc_ctrl]
 set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}] $sc_ctrl
 connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins sc_ctrl/aclk]
@@ -99,9 +103,28 @@ if { [llength $ctrl_seg] > 0 } { set_property offset 0x80000000 $ctrl_seg; set_p
 validate_bd_design
 save_bd_design
 
-make_wrapper -files [get_files $build_dir/$proj_name.srcs/sources_1/bd/${proj_name}_bd/${proj_name}_bd.bd] -top
+set bd_file [get_files $build_dir/$proj_name.srcs/sources_1/bd/${proj_name}_bd/${proj_name}_bd.bd]
+generate_target all $bd_file
+create_ip_run $bd_file
+
+make_wrapper -files $bd_file -top
 add_files -norecurse $build_dir/$proj_name.gen/sources_1/bd/${proj_name}_bd/hdl/${proj_name}_bd_wrapper.v
 set_property top ${proj_name}_bd_wrapper [current_fileset]
+
+# Wave 3 B.4: apply synthesis directives to BOTH top synth_1 and the gc_0 OOC synth run
+# (-control_set_opt_threshold 16 collapses <16-fanout control sets; -shreg_min_size 5 preserves 2-4 stage pipelines)
+foreach rname [list synth_1 "${proj_name}_bd_gc_0_0_synth_1"] {
+    set r [get_runs -quiet $rname]
+    if { [llength $r] > 0 } {
+        set_property STEPS.SYNTH_DESIGN.ARGS.CONTROL_SET_OPT_THRESHOLD 16 $r
+        set_property STEPS.SYNTH_DESIGN.ARGS.SHREG_MIN_SIZE 5 $r
+        if { $synth_retiming } {
+            if { [catch { set_property STEPS.SYNTH_DESIGN.ARGS.RETIMING true $r }] } {
+                set_property {STEPS.SYNTH_DESIGN.ARGS.MORE OPTIONS} {-retiming} $r
+            }
+        }
+    }
+}
 
 launch_runs synth_1 -jobs $jobs
 wait_on_run synth_1
@@ -111,8 +134,9 @@ set dcp_src "$build_dir/$proj_name.runs/${proj_name}_bd_gc_0_0_synth_1/${proj_na
 set dcp_dst "$build_dir/$proj_name.gen/sources_1/bd/${proj_name}_bd/ip/${proj_name}_bd_gc_0_0/${proj_name}_bd_gc_0_0.dcp"
 if { [file exists $dcp_src] && ![file exists $dcp_dst] } { file copy -force $dcp_src $dcp_dst; add_files -norecurse $dcp_src }
 
-# Wave 2 S8: enable Performance_ExplorePostRoutePhysOpt + post-route phys_opt for 135/162 MHz timing closure
+# Wave 3 B.4: Performance_ExplorePostRoutePhysOpt + opt_design ExploreWithRemap + post-route phys_opt
 set_property strategy $impl_strat [get_runs impl_1]
+set_property STEPS.OPT_DESIGN.ARGS.DIRECTIVE $opt_directive [get_runs impl_1]
 set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
 set_property STEPS.WRITE_BITSTREAM.ARGS.BIN_FILE true [get_runs impl_1]
 launch_runs impl_1 -to_step write_bitstream -jobs $jobs
