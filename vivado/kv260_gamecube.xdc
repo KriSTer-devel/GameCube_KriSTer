@@ -30,17 +30,10 @@ set_max_delay -datapath_only 6.734 \
 #   Col X1: 48 RAMB36, 576 DSP48E2, 0 URAM, u_mmcm_gc (X1Y3) & u_mmcm_dp (X1Y1)
 #   Col X2: ALL 64 URAM288 (16/row in X2Y0..X2Y3), 96 RAMB36, 96 DSP48E2
 
-# EFB (56 URAM288 + DSPs): span X1Y0..X2Y3 so all 56 URAMs fit without overutilization and DSPs stay out of X0
-create_pblock pblock_efb
-resize_pblock pblock_efb -add {CLOCKREGION_X1Y0:CLOCKREGION_X2Y3}
-set_property IS_SOFT TRUE [get_pblocks pblock_efb]
-add_cells_to_pblock pblock_efb [get_cells -quiet -hier -filter {NAME =~ *u_gamecube/u_gx_efb}]
-
-# L2 cache (8 URAM288 + 3.5 BRAM36): anchor near top URAM column X1Y3..X2Y3
-create_pblock pblock_l2
-resize_pblock pblock_l2 -add {CLOCKREGION_X1Y3:CLOCKREGION_X2Y3}
-set_property IS_SOFT TRUE [get_pblocks pblock_l2]
-add_cells_to_pblock pblock_l2 [get_cells -quiet -hier -filter {NAME =~ *u_gamecube/u_l2_cache}]
+# URAM placement fix (Wave 3): removed pblock_efb and pblock_l2.
+# XCK26 has ONE URAM column (URAM288_X0Y0..Y63, 16 per clock region X2Y0..X2Y3), 64/64 used.
+# The soft L2 pblock (X1Y3..X2Y3) plus EFB cascade_height=4 (4+3 splits) made global placement
+# infeasible (Place 30-365 / "Too many URAM cascades"). URAMs are now uncascaded and unpblocked.
 
 # PS8 HP0/HP2/HP3 fabric masters (u_mi, u_wgp: 0 BRAM/URAM): keep adjacent to PS8 in X0Y1..X0Y3
 create_pblock pblock_ps_io

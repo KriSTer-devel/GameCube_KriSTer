@@ -19,7 +19,7 @@ module efb_uram_bank #(
     input  logic [71:0] wdata,
     output logic [71:0] rdata
 );
-    (* ram_style = "ultra", cascade_height = 4 *) logic [71:0] mem [0:DEPTH-1];
+    (* ram_style = "ultra", cascade_height = 1 *) logic [71:0] mem [0:DEPTH-1];
     logic [71:0] rd_stage0;
 
     // Native URAM288 READ_FIRST with matched CE on rd_stage0 & rdata for 100% OREG_A absorption!

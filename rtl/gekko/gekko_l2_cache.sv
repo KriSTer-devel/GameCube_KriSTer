@@ -20,7 +20,7 @@ module l2_uram_bank #(
     input  logic [71:0] wdata,
     output logic [71:0] rdata
 );
-    (* ram_style = "ultra" *) logic [71:0] mem [0:DEPTH-1];
+    (* ram_style = "ultra", cascade_height = 1 *) logic [71:0] mem [0:DEPTH-1];
     logic [71:0] mem_pipe;
     integer b;
     always_ff @(posedge clk) begin
