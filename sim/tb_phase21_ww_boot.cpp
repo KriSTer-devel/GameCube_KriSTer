@@ -107,7 +107,8 @@ static void copy_sig_to_hp3(const Axi4PortSignals& s, Vgamecube_top* d) {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     const char* dol_path = (argc > 1) ? argv[1] : "/tmp/ww_main.dol";
-    uint64_t target_insns = (argc > 2) ? strtoull(argv[2], nullptr, 0) : 600000ULL;
+    uint64_t target_insns = (argc > 2) ? strtoull(argv[2], nullptr, 0) : 5000000ULL;
+    uint64_t max_cycs = (argc > 3) ? strtoull(argv[3], nullptr, 0) : 80000000ULL;
 
     Axi4MemBacking mem;
     Axi4Ddr4Port hp0("HP0_CPU", mem, 8);
@@ -122,7 +123,7 @@ int main(int argc, char** argv) {
     Vgamecube_top* dut = new Vgamecube_top;
     dut->clk = 0; dut->rst_n = 0; dut->cpu_enable = 0; dut->axi_quiesce = 0;
     dut->boot_pc = entry_pc;
-    dut->font_load_we = 0; dut->font_load_addr = 0; dut->font_load_data = 0;
+    dut->font_load_we = 0; dut->font_load_addr = 0; dut->font_load_data = 0; dut->di_host_read_done = 0;
 
     auto step = [&]() {
         Axi4PortSignals s0{}, s2{}, s3{};
@@ -147,9 +148,21 @@ int main(int argc, char** argv) {
     uint64_t cyc = 0;
     uint64_t insns = 0;
     uint64_t stall_cycs = 0;
+    uint64_t di_rds = 0;
+    uint64_t gx_loop_hits = 0;
+    bool prev_di_req = false;
     bool stalled = false;
 
-    while (cyc < 10000000ULL) {
+    while (cyc < max_cycs) {
+        dut->di_host_read_done = 0;
+        if (dut->di_host_read_req && !prev_di_req) {
+            di_rds++;
+            printf("[DI_READ #%llu insns=%llu cyc=%llu] off_words=0x%08X mem=0x%08X len=0x%08X\n",
+                   (unsigned long long)di_rds, (unsigned long long)insns, (unsigned long long)cyc,
+                   dut->di_host_disc_off_words, dut->di_host_mem_addr, dut->di_host_length);
+            dut->di_host_read_done = 1;
+        }
+        prev_di_req = dut->di_host_read_req;
         step();
         cyc++;
         if (dut->dbg_retired) {
@@ -165,6 +178,29 @@ int main(int argc, char** argv) {
                     buf[k] = (ch >= 32 && ch < 127) ? char(ch) : 32;
                 }
                 printf("[OSReport insns=%llu] %s\n", (unsigned long long)insns, buf);
+            }
+            if (dut->dbg_pc == 0x803237A4 || dut->dbg_pc == 0x80323924 || dut->dbg_pc == 0x80323944 ||
+                dut->dbg_pc == 0x8032394C || dut->dbg_pc == 0x80323958 || dut->dbg_pc == 0x8032395C ||
+                dut->dbg_pc == 0x80328E10 || dut->dbg_pc == 0x80328E58) {
+                if (dut->dbg_pc == 0x80323924) gx_loop_hits++;
+                if (gx_loop_hits <= 3) {
+                    auto* r = dut->rootp;
+                    printf("[GX_YSCALE hit=%llu insns=%llu] PC=0x%08X insn=0x%08X r3=0x%08X r4=0x%08X f0=%016llX(f32=%08X) f1=%016llX(f32=%08X) f30=%016llX(f32=%08X)\n",
+                           (unsigned long long)gx_loop_hits, (unsigned long long)insns,
+                           dut->dbg_pc, dut->dbg_insn, dut->dbg_r3, dut->dbg_r4,
+                           (unsigned long long)r->gamecube_top__DOT__u_gekko__DOT__u_fpu_ps__DOT__fpr_ps0[0],
+                           r->gamecube_top__DOT__u_gekko__DOT__u_fpu_ps__DOT__fpr_ps0_f32[0],
+                           (unsigned long long)r->gamecube_top__DOT__u_gekko__DOT__u_fpu_ps__DOT__fpr_ps0[1],
+                           r->gamecube_top__DOT__u_gekko__DOT__u_fpu_ps__DOT__fpr_ps0_f32[1],
+                           (unsigned long long)r->gamecube_top__DOT__u_gekko__DOT__u_fpu_ps__DOT__fpr_ps0[30],
+                           r->gamecube_top__DOT__u_gekko__DOT__u_fpu_ps__DOT__fpr_ps0_f32[30]);
+                }
+                if (gx_loop_hits >= 500) {
+                    printf("[FAIL_LOOP] Infinite loop at 0x80323924 (hits=%llu, insns=%llu, cyc=%llu)\n",
+                           (unsigned long long)gx_loop_hits, (unsigned long long)insns, (unsigned long long)cyc);
+                    stalled = true;
+                    break;
+                }
             }
             if (0) {
                 printf("[RETIRE %llu] cyc=%llu PC=0x%08X insn=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X\n",
@@ -225,14 +261,15 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        if ((cyc % 500000ULL) == 0) {
-            printf("[PROG] cyc=%llu PC=0x%08X insns=%llu CPI=%.2f\n",
+        if ((cyc % 2000000ULL) == 0) {
+            printf("[PROG] cyc=%llu PC=0x%08X insns=%llu CPI=%.2f DI_rds=%llu gx_loop=%llu\n",
                    (unsigned long long)cyc, dut->dbg_pc, (unsigned long long)insns,
-                   insns ? double(cyc) / double(insns) : 0.0);
+                   insns ? double(cyc) / double(insns) : 0.0, (unsigned long long)di_rds, (unsigned long long)gx_loop_hits);
         }
         if (insns >= target_insns) {
-            printf("[PASS] Reached %llu insns in %llu cyc (CPI=%.2f) PC=0x%08X proto_err=%llu\n",
+            printf("[PASS] Reached %llu insns in %llu cyc (CPI=%.2f) PC=0x%08X DI_rds=%llu gx_loop=%llu proto_err=%llu\n",
                    (unsigned long long)insns, (unsigned long long)cyc, double(cyc) / double(insns), dut->dbg_pc,
+                   (unsigned long long)di_rds, (unsigned long long)gx_loop_hits,
                    (unsigned long long)(hp0.proto_errors + hp2.proto_errors + hp3.proto_errors));
             break;
         }

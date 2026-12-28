@@ -41,7 +41,8 @@ module gekko_fpu_ps (
     output logic        fpu_can_accept_pipe,
     output logic        fpu_can_accept_nonpipe,
     output logic        fpu_pipe_busy,
-    output logic [31:0] fpu_pending_mask
+    output logic [31:0] fpu_pending_mask,
+    output logic [31:0] fpr_ps0_exact_f32
 );
 
     // -------------------------------------------------------------------------
@@ -51,7 +52,10 @@ module gekko_fpu_ps (
     (* ram_style = "distributed" *) logic [63:0] fpr_ps0     [0:31];
     (* ram_style = "distributed" *) logic [31:0] fpr_ps0_f32 [0:31];
     (* ram_style = "distributed" *) logic [31:0] fpr_ps1     [0:31];
+    logic [31:0] fpr_ps0_exact_f32_r;
+    assign fpr_ps0_exact_f32 = fpr_ps0_exact_f32_r;
     initial begin
+        fpr_ps0_exact_f32_r = 32'hFFFF_FFFF;
         for (int ii = 0; ii < 32; ii = ii + 1) begin
             fpr_ps0[ii]     = 64'd0;
             fpr_ps0_f32[ii] = 32'd0;
@@ -383,6 +387,12 @@ module gekko_fpu_ps (
 
     wire [31:0] wr_f32_in  = (fpr_wr_mode == 2'd0) ? fpr_wr_data[31:0] : fpr_wr_data[63:32];
     wire [31:0] wr_lfd_f32 = fp64_to_fp32(fpr_wr_data);
+    wire [10:0] wr_lfd_e   = fpr_wr_data[62:52];
+    wire        wr_lfd_exact_f32 = (fpr_wr_data[28:0] == 29'd0) &&
+                                   ((wr_lfd_e == 11'd0 && fpr_wr_data[51:0] == 52'd0) ||
+                                    (wr_lfd_e == 11'h7FF) ||
+                                    (wr_lfd_e >= 11'd897 && wr_lfd_e <= 11'd1150));
+    wire        wr_f32_exact     = (wr_f32_in[30:23] != 8'd0) || (wr_f32_in[22:0] == 23'd0);
 
     // 1 shared fp64_to_fp32 unit for FSM (LANE_DONE, FRSP)
     wire [63:0] f64_to_f32_in   = (fst == FS_LANE_DONE) ? lane_res : r_b0;
@@ -425,7 +435,16 @@ module gekko_fpu_ps (
         req_xo5 == 5'd23 || req_xo5 == 5'd25 || req_xo5 == 5'd28 || req_xo5 == 5'd29 ||
         req_xo5 == 5'd30 || req_xo5 == 5'd31
     );
-    wire req_is_f32_pipe = (req_opcd == 6'd59) && (
+    // Op 59 (fadds/fsubs/fmuls/fmadds/etc.) operates on 64-bit FP64 FPRs in PowerPC Gekko
+    // (critical for CodeWarrior int->float via lfd 0x43300000_xxxxxxxx + fsubs!).
+    // Use the fast pipelined FP32 engine only when all active source FPRs are exact FP32 values;
+    // otherwise fall back to the exact 53-bit FP64 FSM and round the result to single precision.
+    wire req_f32_uses_b = (req_xo5 != 5'd25);
+    wire req_f32_uses_c = (req_xo5 != 5'd20) && (req_xo5 != 5'd21);
+    wire req_f32_exact  = fpr_ps0_exact_f32_r[req_fra] &&
+                          (!req_f32_uses_b || fpr_ps0_exact_f32_r[req_frb]) &&
+                          (!req_f32_uses_c || fpr_ps0_exact_f32_r[req_frc]);
+    wire req_is_f32_pipe = (req_opcd == 6'd59) && req_f32_exact && (
         req_xo5 == 5'd20 || req_xo5 == 5'd21 || req_xo5 == 5'd25 ||
         req_xo5 == 5'd28 || req_xo5 == 5'd29 || req_xo5 == 5'd30 || req_xo5 == 5'd31
     );
@@ -824,17 +843,20 @@ module gekko_fpu_ps (
     logic [31:0] wb_ps0_f32, wb_ps1;
     logic        wb_ps1_we;
     logic [31:0] ps0_f32_wdata;
+    logic        ps0_exact_wdata;
     logic [31:0] ps1_wdata;
 
     always_comb begin
         ps0_we        = 1'b0; ps0_widx  = 5'd0; ps0_wdata = 64'd0; ps0_f32_wdata = 32'd0;
+        ps0_exact_wdata = 1'b0;
         ps1_we        = 1'b0; ps1_widx  = 5'd0; ps1_wdata = 32'd0;
 
         if (fpr_wr_en) begin
-            ps0_we        = 1'b1;
-            ps0_widx      = fpr_wr_idx;
-            ps0_wdata     = (fpr_wr_mode == 2'd1) ? fpr_wr_data : f32_to_f64_w;
-            ps0_f32_wdata = (fpr_wr_mode == 2'd1) ? wr_lfd_f32  : wr_f32_in;
+            ps0_we          = 1'b1;
+            ps0_widx        = fpr_wr_idx;
+            ps0_wdata       = (fpr_wr_mode == 2'd1) ? fpr_wr_data : f32_to_f64_w;
+            ps0_f32_wdata   = (fpr_wr_mode == 2'd1) ? wr_lfd_f32  : wr_f32_in;
+            ps0_exact_wdata = (fpr_wr_mode == 2'd1) ? wr_lfd_exact_f32 : wr_f32_exact;
             if (fpr_wr_mode != 2'd1) begin
                 ps1_we    = 1'b1;
                 ps1_widx  = fpr_wr_idx;
@@ -842,13 +864,14 @@ module gekko_fpu_ps (
             end
         end else if (p5_v) begin
             // Dual-lane pipelined PS / FP32 FMA writeback (1-cycle throughput!)
-            ps0_we        = 1'b1;
-            ps0_widx      = p5_frd;
-            ps0_wdata     = p5_res0_d64;
-            ps0_f32_wdata = p5_res[0];
-            ps1_we        = 1'b1;
-            ps1_widx      = p5_frd;
-            ps1_wdata     = p5_f32 ? p5_res[0] : p5_res[1];
+            ps0_we          = 1'b1;
+            ps0_widx        = p5_frd;
+            ps0_wdata       = p5_res0_d64;
+            ps0_f32_wdata   = p5_res[0];
+            ps0_exact_wdata = 1'b1;
+            ps1_we          = 1'b1;
+            ps1_widx        = p5_frd;
+            ps1_wdata       = p5_f32 ? p5_res[0] : p5_res[1];
         end else begin
             case (fst)
                 FS_IDLE: begin
@@ -856,49 +879,62 @@ module gekko_fpu_ps (
                         if (req_opcd == 6'd63 && req_xo == 10'd40) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {~rb_ps0_w[63], rb_ps0_w[62:0]};
                             ps0_f32_wdata = {~rb_ps0_f32_w[31], rb_ps0_f32_w[30:0]};
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
                         end else if (req_opcd == 6'd63 && req_xo == 10'd72) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = rb_ps0_w;
                             ps0_f32_wdata = rb_ps0_f32_w;
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
                         end else if (req_opcd == 6'd63 && req_xo == 10'd136) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {1'b1, rb_ps0_w[62:0]};
                             ps0_f32_wdata = {1'b1, rb_ps0_f32_w[30:0]};
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
                         end else if (req_opcd == 6'd63 && req_xo == 10'd264) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {1'b0, rb_ps0_w[62:0]};
                             ps0_f32_wdata = {1'b0, rb_ps0_f32_w[30:0]};
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
                         end else if (req_opcd == 6'd63 && req_xo == 10'd583) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {32'hFFF8_0000, fpscr};
                             ps0_f32_wdata = 32'h7FC0_0000;
+                            ps0_exact_wdata = 1'b0;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd40) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {~rb_ps0_w[63], rb_ps0_w[62:0]};
                             ps0_f32_wdata = {~rb_ps0_f32_w[31], rb_ps0_f32_w[30:0]};
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = {~rb_ps1_w[31], rb_ps1_w[30:0]};
                         end else if (req_opcd == 6'd4 && req_xo == 10'd72) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = rb_ps0_w;
                             ps0_f32_wdata = rb_ps0_f32_w;
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps1_w;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd136) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {1'b1, rb_ps0_w[62:0]};
                             ps0_f32_wdata = {1'b1, rb_ps0_f32_w[30:0]};
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = {1'b1, rb_ps1_w[30:0]};
                         end else if (req_opcd == 6'd4 && req_xo == 10'd264) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = {1'b0, rb_ps0_w[62:0]};
                             ps0_f32_wdata = {1'b0, rb_ps0_f32_w[30:0]};
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_frb];
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = {1'b0, rb_ps1_w[30:0]};
                         end else if (req_opcd == 6'd4 && req_xo == 10'd528) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = ra_ps0_w;
                             ps0_f32_wdata = ra_ps0_f32_w;
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_fra];
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps0_f32_w;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd560) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = ra_ps0_w;
                             ps0_f32_wdata = ra_ps0_f32_w;
+                            ps0_exact_wdata = fpr_ps0_exact_f32_r[req_fra];
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps1_w;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd592) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = f32_to_f64_w;
                             ps0_f32_wdata = ra_ps1_w;
+                            ps0_exact_wdata = (ra_ps1_w[30:23] != 8'd0) || (ra_ps1_w[22:0] == 23'd0);
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps0_f32_w;
                         end else if (req_opcd == 6'd4 && req_xo == 10'd624) begin
                             ps0_we = 1'b1; ps0_widx = req_frd; ps0_wdata = f32_to_f64_w;
                             ps0_f32_wdata = ra_ps1_w;
+                            ps0_exact_wdata = (ra_ps1_w[30:23] != 8'd0) || (ra_ps1_w[22:0] == 23'd0);
                             ps1_we = 1'b1; ps1_widx = req_frd; ps1_wdata = rb_ps1_w;
                         end
                     end
@@ -906,6 +942,7 @@ module gekko_fpu_ps (
                 FS_LANE_WB: begin
                     ps0_we = 1'b1; ps0_widx = r_frd; ps0_wdata = wb_ps0;
                     ps0_f32_wdata = wb_ps0_f32;
+                    ps0_exact_wdata = r_is_ps || r_is_f32;
                     if (wb_ps1_we) begin
                         ps1_we = 1'b1; ps1_widx = r_frd; ps1_wdata = wb_ps1;
                     end
@@ -917,11 +954,13 @@ module gekko_fpu_ps (
                 FS_FRSP: begin
                     ps0_we = 1'b1; ps0_widx = r_frd; ps0_wdata = f64_to_f32_d64;
                     ps0_f32_wdata = f64_to_f32_w;
+                    ps0_exact_wdata = 1'b1;
                     ps1_we = 1'b1; ps1_widx = r_frd; ps1_wdata = f64_to_f32_w;
                 end
                 FS_CTIW_WB: begin
                     ps0_we = 1'b1; ps0_widx = r_frd; ps0_wdata = ctiw_res;
                     ps0_f32_wdata = 32'h7FC0_0000;
+                    ps0_exact_wdata = 1'b0;
                 end
                 default: ;
             endcase
@@ -934,6 +973,13 @@ module gekko_fpu_ps (
             fpr_ps0_f32[ps0_widx] <= ps0_f32_wdata;
         end
         if (ps1_we) fpr_ps1[ps1_widx] <= ps1_wdata;
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            fpr_ps0_exact_f32_r <= 32'hFFFF_FFFF;
+        else if (ps0_we)
+            fpr_ps0_exact_f32_r[ps0_widx] <= ps0_exact_wdata;
     end
 
     // GK-5: Reset-free 1x DSP48E2 Sequential 53x53 FP64 Multiplier (clears DPIR-2, saves 9 DSPs!)

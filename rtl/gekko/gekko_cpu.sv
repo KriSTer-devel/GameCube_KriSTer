@@ -412,7 +412,7 @@ module gekko_cpu
     logic [3:0]  fpu_resp_cr_val;
     logic [31:0] fpscr_val;
     logic        fpu_can_accept_pipe, fpu_can_accept_nonpipe, fpu_pipe_busy;
-    logic [31:0] fpu_pending_mask;
+    logic [31:0] fpu_pending_mask, fpu_ps0_exact_f32;
 
     gekko_fpu_ps u_fpu_ps (
         .clk                    (clk),
@@ -443,7 +443,8 @@ module gekko_cpu
         .fpu_can_accept_pipe    (fpu_can_accept_pipe),
         .fpu_can_accept_nonpipe (fpu_can_accept_nonpipe),
         .fpu_pipe_busy          (fpu_pipe_busy),
-        .fpu_pending_mask       (fpu_pending_mask)
+        .fpu_pending_mask       (fpu_pending_mask),
+        .fpr_ps0_exact_f32      (fpu_ps0_exact_f32)
     );
 
     // -------------------------------------------------------------------------
@@ -1692,12 +1693,22 @@ module gekko_cpu
     wire [31:0] fpu_pend_eff = fpu_pending_mask | (fpu_req_valid ? (32'd1 << fpu_req_frd) : 32'd0);
     wire        fpu_busy_eff = fpu_pipe_busy || fpu_req_valid;
 
-    wire ex_fpu_pipe_haz = (ex_cls == CLS_FPU_PIPE) && !ex_fp_trap && (
+    // Op 59 (fadds/fsubs/fmuls/fmadds/etc.) must run on the exact FP64 FSM whenever any
+    // active source FPR holds a non-FP32 double (e.g., CodeWarrior lfd 0x43300000_xxxxxxxx + fsubs).
+    wire ex_f32_needs_fp64 = (ex_cls == CLS_FPU_PIPE) && (ex_opcd == 6'd59) && (
+        (ex_fpu_pipe_uses_a && !fpu_ps0_exact_f32[ex_ra]) ||
+        (ex_fpu_pipe_uses_b && !fpu_ps0_exact_f32[ex_rb]) ||
+        (ex_fpu_pipe_uses_c && !fpu_ps0_exact_f32[ex_rC])
+    );
+    wire ex_is_fpu_pipe_eff = (ex_cls == CLS_FPU_PIPE) && !ex_f32_needs_fp64;
+    wire ex_is_fpu_slow_eff = (ex_cls == CLS_FPU_SLOW) || ex_f32_needs_fp64;
+
+    wire ex_fpu_pipe_haz = ex_is_fpu_pipe_eff && !ex_fp_trap && (
         !fpu_can_accept_pipe ||
-        (ex_fpu_pipe_uses_a && (fpu_pend_eff[ex_ra] || (mem_is_fp_load && mem_dst == ex_ra))) ||
-        (ex_fpu_pipe_uses_b && (fpu_pend_eff[ex_rb] || (mem_is_fp_load && mem_dst == ex_rb))) ||
-        (ex_fpu_pipe_uses_c && (fpu_pend_eff[ex_rC] || (mem_is_fp_load && mem_dst == ex_rC))) ||
-        fpu_pend_eff[ex_rD] || (mem_is_fp_load && mem_dst == ex_rD) ||
+        (ex_fpu_pipe_uses_a && (fpu_pend_eff[ex_ra] || (mem_is_fp_load && mem_dst == ex_ra) || (fpr_wr_en && fpr_wr_idx == ex_ra))) ||
+        (ex_fpu_pipe_uses_b && (fpu_pend_eff[ex_rb] || (mem_is_fp_load && mem_dst == ex_rb) || (fpr_wr_en && fpr_wr_idx == ex_rb))) ||
+        (ex_fpu_pipe_uses_c && (fpu_pend_eff[ex_rC] || (mem_is_fp_load && mem_dst == ex_rC) || (fpr_wr_en && fpr_wr_idx == ex_rC))) ||
+        fpu_pend_eff[ex_rD] || (mem_is_fp_load && mem_dst == ex_rD) || (fpr_wr_en && fpr_wr_idx == ex_rD) ||
         (ex_rc_f && fpu_busy_eff)
     );
     wire ex_fp_st_haz = (ex_cls == CLS_STORE) && ex_is_fp_mem && !ex_fp_trap && (
@@ -1706,8 +1717,8 @@ module gekko_cpu
     wire ex_fp_ld_haz = (ex_cls == CLS_LOAD) && ex_is_fp_mem && !ex_fp_trap && (
         fpu_pend_eff[ex_rD] || (fpr_wr_en && fpr_wr_idx == ex_rD)
     );
-    wire ex_fpu_drain_haz = (ex_fp_trap || ex_cls == CLS_FPU_SLOW || ex_cls == CLS_SERIAL) &&
-                            (fpu_busy_eff || mem_v);
+    wire ex_fpu_drain_haz = (ex_fp_trap || ex_is_fpu_slow_eff || ex_cls == CLS_SERIAL) &&
+                            (fpu_busy_eff || mem_v || fpr_wr_en);
     wire ex_stwcx_haz = ex_is_stwcx && mem_v;
     wire ex_dc_port_haz = (ex_cls == CLS_LOAD || ex_cls == CLS_STORE || ex_cls == CLS_CACHE) &&
                           (!dc_scrub_done || snp_dc_inv_any || mm_tag_inval_any);
@@ -4676,7 +4687,7 @@ module gekko_cpu
                         end
 
                         // Dual-Lane Pipelined PS/FP32 FMA Issue (1-cycle throughput!)
-                        if (ex_cls == CLS_FPU_PIPE) begin
+                        if (ex_is_fpu_pipe_eff) begin
                             fpu_req_valid <= 1'b1;
                             fpu_req_opcd  <= ex_opcd;
                             fpu_req_xo    <= ex_xo10;
@@ -4693,7 +4704,8 @@ module gekko_cpu
                         mem_v      <= 1'b1;
                         mem_pc     <= ex_pc;
                         mem_insn   <= ex_insn;
-                        mem_cls    <= (ex_is_stwcx && !ex_stwcx_ok) ? CLS_NOP : ex_cls;
+                        mem_cls    <= (ex_is_stwcx && !ex_stwcx_ok) ? CLS_NOP :
+                                      ex_f32_needs_fp64             ? CLS_FPU_SLOW : ex_cls;
                         mem_dst    <= ex_dst;
                         mem_ra     <= ex_ra;
                         mem_gpr_we <= ex_gpr_we;
