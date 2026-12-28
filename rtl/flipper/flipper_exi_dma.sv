@@ -30,6 +30,32 @@ module gc_exi_font_bram (
     end
 endmodule
 
+module gc_exi_sram_bram (
+    input  logic       clk,
+    input  logic       we,
+    input  logic [5:0] addr,    // 64 x 8-bit = 512 bits (1x RAMB18E2; replaces 512-FF array + wide muxes)
+    input  logic [7:0] wdata,
+    output logic [7:0] rdata
+);
+    (* ram_style = "block" *) logic [7:0] mem [0:63];
+
+    // Authentic DOL-001 64-byte NTSC Progressive Stereo English SRAM with exact checksums
+    initial begin
+        for (int i = 0; i < 64; i = i + 1) mem[i] = 8'h00;
+        mem[0]  = 8'h84; mem[1]  = 8'h00; // Checksum 1 = 0x8400
+        mem[2]  = 8'h7B; mem[3]  = 8'hFC; // Checksum 2 = 0x7BFC
+        mem[16] = 8'h84;                  // Flags: Progressive=1 (0x80), Stereo=1 (0x04), NTSC (0x00)
+        mem[17] = 8'h00;                  // Language: English (0)
+        mem[58] = 8'hFF;                  // sramEx.flashIDCheckSum[0] = ~sum(flashID[0][0..11]) = 0xFF
+        mem[59] = 8'hFF;                  // sramEx.flashIDCheckSum[1] = ~sum(flashID[1][0..11]) = 0xFF
+    end
+
+    always_ff @(posedge clk) begin
+        if (we) mem[addr] <= wdata;
+        rdata <= mem[addr];
+    end
+endmodule
+
 module flipper_exi_dma #(
     parameter int RTC_CLK_DIV = 81_000_000 // Exact 1.000000 Hz at 81.000 MHz
 ) (
@@ -94,7 +120,16 @@ module flipper_exi_dma #(
     logic        ipl_is_rom;
     logic [31:0] rtc_counter;
     logic [27:0] rtc_div;
-    logic [7:0]  sram [0:63];
+
+    // EXI-1: 64-byte SRAM stored in 1x RAMB18E2 (byte-serial R/W + 64-cycle soft-reset re-init)
+    logic        sram_init_busy;
+    logic [5:0]  sram_init_idx;
+    logic        sram_op_is_dma;
+    logic [2:0]  sram_cnt;
+    logic [2:0]  sram_nbytes;
+    logic [31:0] sram_wr_buf;
+    logic [23:0] sram_rd_buf;
+    logic [7:0]  sram_rdata;
 
     // Ch0 Dev0 (Slot A 251-Block / 2 MB GameCube Memory Card) state
     localparam logic [31:0] MC_CARD_ID = 32'h0000_0010; // 16 Mbit = 2 MB (251 blocks)
@@ -124,7 +159,9 @@ module flipper_exi_dma #(
         EDMA_MC_WR_CARD,   // Write mc_buf_word -> DDR4 MemCard (0x4300_0000)
         EDMA_MC_ERASE,     // Write 0xFFFF_FFFF words to DDR4 MemCard (Sector/Chip Erase)
         EDMA_MC_IMM_RD,    // Immediate read 1 word from DDR4 MemCard -> data[0]
-        EDMA_MC_IMM_WR     // Immediate write data[0] -> DDR4 MemCard
+        EDMA_MC_IMM_WR,    // Immediate write data[0] -> DDR4 MemCard
+        EDMA_SRAM_RD,      // Byte-serial 4-byte read from RAMB18E2 SRAM (Imm or DMA)
+        EDMA_SRAM_WR       // Byte-serial 1..4-byte write to RAMB18E2 SRAM (Imm or DMA)
     } edma_state_t;
 
     edma_state_t edma_st;
@@ -159,9 +196,33 @@ module flipper_exi_dma #(
     wire ch2_irq = (csr[2][1] & csr[2][0]) | (csr[2][3] & csr[2][2]) | (csr[2][11] & csr[2][10]);
     assign exi_irq = ch0_irq | ch1_irq | ch2_irq;
 
-    function automatic logic [31:0] read_sram32(input logic [5:0] off);
-        return {sram[off], sram[off + 6'd1], sram[off + 6'd2], sram[off + 6'd3]};
+    function automatic logic [7:0] sram_default_byte(input logic [5:0] idx);
+        case (idx)
+            6'd0:    return 8'h84; // Checksum 1 = 0x8400
+            6'd1:    return 8'h00;
+            6'd2:    return 8'h7B; // Checksum 2 = 0x7BFC
+            6'd3:    return 8'hFC;
+            6'd16:   return 8'h84; // Flags: Progressive=1 (0x80), Stereo=1 (0x04), NTSC (0x00)
+            6'd58:   return 8'hFF; // sramEx.flashIDCheckSum[0]
+            6'd59:   return 8'hFF; // sramEx.flashIDCheckSum[1]
+            default: return 8'h00;
+        endcase
     endfunction
+
+    wire       sram_fsm_we     = (edma_st == EDMA_SRAM_WR) && !sram_init_busy;
+    wire [5:0] sram_fsm_addr   = ipl_byte_pos[5:0] + {4'd0, sram_cnt[1:0]};
+    wire [7:0] sram_fsm_wdata  = sram_wr_buf[31:24];
+    wire       sram_port_we    = sram_init_busy ? 1'b1                             : sram_fsm_we;
+    wire [5:0] sram_port_addr  = sram_init_busy ? sram_init_idx                    : sram_fsm_addr;
+    wire [7:0] sram_port_wdata = sram_init_busy ? sram_default_byte(sram_init_idx) : sram_fsm_wdata;
+
+    gc_exi_sram_bram u_sram (
+        .clk   (clk),
+        .we    (sram_port_we),
+        .addr  (sram_port_addr),
+        .wdata (sram_port_wdata),
+        .rdata (sram_rdata)
+    );
 
     // Full 16 KB Western ANSI Font window (0x001FCF00..0x001FFFFF)
     wire        rom_in_font   = (ipl_byte_pos >= 24'h1FCF00) && (ipl_byte_pos < 24'h200000);
@@ -172,7 +233,6 @@ module flipper_exi_dma #(
     logic [1:0]  tlen, rw_mode;
     logic [2:0]  nbytes;
     logic [31:0] cmd_a;
-    logic [5:0]  soff;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -220,17 +280,25 @@ module flipper_exi_dma #(
             dma_addr       <= 26'd0;
             dma_wdata      <= 32'd0;
 
-            // Authentic DOL-001 64-byte NTSC Progressive Stereo English SRAM with exact checksums
-            for (k = 0; k < 64; k = k + 1) sram[k] <= 8'h00;
-            sram[0]  <= 8'h84; sram[1]  <= 8'h00; // Checksum 1 = 0x8400
-            sram[2]  <= 8'h7B; sram[3]  <= 8'hFC; // Checksum 2 = 0x7BFC
-            sram[16] <= 8'h84;                    // Flags: Progressive=1 (0x80), Stereo=1 (0x04), NTSC (0x00)
-            sram[17] <= 8'h00;                    // Language: English (0)
-            sram[58] <= 8'hFF;                    // sramEx.flashIDCheckSum[0] = ~sum(flashID[0][0..11]) = 0xFF
-            sram[59] <= 8'hFF;                    // sramEx.flashIDCheckSum[1] = ~sum(flashID[1][0..11]) = 0xFF
+            // Re-initialize 64-byte DOL-001 NTSC Progressive SRAM in RAMB18E2 over 64 cycles on reset
+            sram_init_busy <= 1'b1;
+            sram_init_idx  <= 6'd0;
+            sram_op_is_dma <= 1'b0;
+            sram_cnt       <= 3'd0;
+            sram_nbytes    <= 3'd4;
+            sram_wr_buf    <= 32'd0;
+            sram_rd_buf    <= 24'd0;
         end else begin
             uart_valid <= 1'b0;
             csr[0][12] <= 1'b1; // Slot A Memory Card always present (EXT=1)
+
+            // Background 64-cycle SRAM default re-initialization after reset
+            if (sram_init_busy) begin
+                if (sram_init_idx == 6'd63)
+                    sram_init_busy <= 1'b0;
+                else
+                    sram_init_idx <= sram_init_idx + 6'd1;
+            end
 
             // Exact 1 Hz RTC divider (RTC_CLK_DIV = 81,000,000 at 81 MHz)
             if (rtc_div == 28'(RTC_CLK_DIV - 1)) begin
@@ -275,10 +343,9 @@ module flipper_exi_dma #(
                         end else begin
                             edma_rem <= edma_rem - 25'd4;
                             if (edma_ch == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_sram) begin
-                                dma_req   <= 1'b1;
-                                dma_we    <= 1'b1;
-                                dma_addr  <= {1'b0, edma_mar + 25'd4};
-                                dma_wdata <= read_sram32(ipl_byte_pos[5:0] + 6'd4);
+                                sram_op_is_dma <= 1'b1;
+                                sram_cnt       <= 3'd0;
+                                edma_st        <= EDMA_SRAM_RD;
                             end else if (edma_ch == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_rom) begin
                                 edma_st <= EDMA_ROM_RD;
                             end else begin
@@ -296,25 +363,26 @@ module flipper_exi_dma #(
                     if (dma_ready) begin
                         dma_req <= 1'b0;
                         if (edma_ch == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_sram) begin
-                            soff = ipl_byte_pos[5:0];
-                            sram[soff]        <= dma_rdata[31:24];
-                            sram[soff + 6'd1] <= dma_rdata[23:16];
-                            sram[soff + 6'd2] <= dma_rdata[15:8];
-                            sram[soff + 6'd3] <= dma_rdata[7:0];
-                        end
-                        edma_mar     <= edma_mar + 25'd4;
-                        ipl_byte_pos <= ipl_byte_pos + 24'd4;
-                        if (edma_rem <= 25'd4) begin
-                            edma_rem        <= 25'd0;
-                            len[edma_ch]    <= 32'd0;
-                            cr[edma_ch][0]  <= 1'b0;
-                            csr[edma_ch][3] <= 1'b1;
-                            edma_st         <= EDMA_IDLE;
+                            sram_wr_buf    <= dma_rdata;
+                            sram_nbytes    <= 3'd4;
+                            sram_cnt       <= 3'd0;
+                            sram_op_is_dma <= 1'b1;
+                            edma_st        <= EDMA_SRAM_WR;
                         end else begin
-                            edma_rem <= edma_rem - 25'd4;
-                            dma_req  <= 1'b1;
-                            dma_we   <= 1'b0;
-                            dma_addr <= {1'b0, edma_mar + 25'd4};
+                            edma_mar     <= edma_mar + 25'd4;
+                            ipl_byte_pos <= ipl_byte_pos + 24'd4;
+                            if (edma_rem <= 25'd4) begin
+                                edma_rem        <= 25'd0;
+                                len[edma_ch]    <= 32'd0;
+                                cr[edma_ch][0]  <= 1'b0;
+                                csr[edma_ch][3] <= 1'b1;
+                                edma_st         <= EDMA_IDLE;
+                            end else begin
+                                edma_rem <= edma_rem - 25'd4;
+                                dma_req  <= 1'b1;
+                                dma_we   <= 1'b0;
+                                dma_addr <= {1'b0, edma_mar + 25'd4};
+                            end
                         end
                     end
                 end
@@ -437,6 +505,63 @@ module flipper_exi_dma #(
                     end
                 end
 
+                // --- Byte-Serial RAMB18E2 SRAM Read (Immediate or DMA) ---
+                EDMA_SRAM_RD: begin
+                    if (!sram_init_busy) begin
+                        if (sram_cnt == 3'd4) begin
+                            if (sram_op_is_dma) begin
+                                dma_req   <= 1'b1;
+                                dma_we    <= 1'b1;
+                                dma_addr  <= {1'b0, edma_mar};
+                                dma_wdata <= {sram_rd_buf, sram_rdata};
+                                edma_st   <= EDMA_WR_MEM;
+                            end else begin
+                                data[0]      <= {sram_rd_buf, sram_rdata};
+                                ipl_byte_pos <= ipl_byte_pos + {21'd0, sram_nbytes};
+                                cr[0][0]     <= 1'b0;
+                                csr[0][3]    <= 1'b1;
+                                edma_st      <= EDMA_IDLE;
+                            end
+                        end else begin
+                            if (sram_cnt != 3'd0)
+                                sram_rd_buf <= {sram_rd_buf[15:0], sram_rdata};
+                            sram_cnt <= sram_cnt + 3'd1;
+                        end
+                    end
+                end
+
+                // --- Byte-Serial RAMB18E2 SRAM Write (Immediate or DMA) ---
+                EDMA_SRAM_WR: begin
+                    if (!sram_init_busy) begin
+                        if ((sram_cnt + 3'd1) >= sram_nbytes) begin
+                            ipl_byte_pos <= ipl_byte_pos + {21'd0, sram_nbytes};
+                            if (sram_op_is_dma) begin
+                                edma_mar <= edma_mar + 25'd4;
+                                if (edma_rem <= 25'd4) begin
+                                    edma_rem        <= 25'd0;
+                                    len[edma_ch]    <= 32'd0;
+                                    cr[edma_ch][0]  <= 1'b0;
+                                    csr[edma_ch][3] <= 1'b1;
+                                    edma_st         <= EDMA_IDLE;
+                                end else begin
+                                    edma_rem <= edma_rem - 25'd4;
+                                    dma_req  <= 1'b1;
+                                    dma_we   <= 1'b0;
+                                    dma_addr <= {1'b0, edma_mar + 25'd4};
+                                    edma_st  <= EDMA_RD_MEM;
+                                end
+                            end else begin
+                                cr[0][0]  <= 1'b0;
+                                csr[0][3] <= 1'b1;
+                                edma_st   <= EDMA_IDLE;
+                            end
+                        end else begin
+                            sram_cnt    <= sram_cnt + 3'd1;
+                            sram_wr_buf <= {sram_wr_buf[23:0], 8'h00};
+                        end
+                    end
+                end
+
                 default: edma_st <= EDMA_IDLE;
             endcase
 
@@ -514,14 +639,16 @@ module flipper_exi_dma #(
                                     end else begin
                                         if (ch_idx == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_rom) begin
                                             edma_st <= EDMA_ROM_RD;
+                                        end else if (ch_idx == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_sram) begin
+                                            sram_op_is_dma <= 1'b1;
+                                            sram_cnt       <= 3'd0;
+                                            edma_st        <= EDMA_SRAM_RD;
                                         end else begin
                                             dma_req   <= 1'b1;
                                             dma_we    <= 1'b1;
                                             dma_addr  <= {1'b0, mar[ch_idx][24:0]};
-                                            dma_wdata <= (ch_idx == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_sram)
-                                                         ? read_sram32(ipl_byte_pos[5:0])
-                                                         : ((ch_idx == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_rtc)
-                                                            ? rtc_counter : 32'hFFFF_FFFF);
+                                            dma_wdata <= (ch_idx == 2'd0 && csr[0][9:7] == 3'b010 && ipl_is_rtc)
+                                                         ? rtc_counter : 32'hFFFF_FFFF;
                                             edma_st   <= EDMA_WR_MEM;
                                         end
                                     end
@@ -651,8 +778,23 @@ module flipper_exi_dma #(
                                             csr[0][3] <= 1'b1;
                                         end
                                     end
+                                end else if (ch_idx == 2'd0 && csr[0][9:7] == 3'b010 && ipl_cmd_active && ipl_is_sram &&
+                                             (rw_mode == 2'd1 || rw_mode == 2'd2)) begin
+                                    // Byte-serial Immediate SRAM Write via RAMB18E2
+                                    sram_wr_buf    <= data[0];
+                                    sram_nbytes    <= nbytes;
+                                    sram_cnt       <= 3'd0;
+                                    sram_op_is_dma <= 1'b0;
+                                    edma_st        <= EDMA_SRAM_WR;
+                                end else if (ch_idx == 2'd0 && csr[0][9:7] == 3'b010 && ipl_cmd_active && ipl_is_sram &&
+                                             (rw_mode == 2'd0)) begin
+                                    // Byte-serial Immediate SRAM Read via RAMB18E2
+                                    sram_nbytes    <= nbytes;
+                                    sram_cnt       <= 3'd0;
+                                    sram_op_is_dma <= 1'b0;
+                                    edma_st        <= EDMA_SRAM_RD;
                                 end else begin
-                                    // Non-MemCard Immediate Transfer (completes in 1 cycle)
+                                    // Non-MemCard / Non-SRAM Immediate Transfer (completes in 1 cycle)
                                     cr[ch_idx][0]  <= 1'b0;
                                     csr[ch_idx][3] <= 1'b1;
 
@@ -677,22 +819,12 @@ module flipper_exi_dma #(
                                             if (ipl_is_uart) begin
                                                 uart_valid <= 1'b1;
                                                 uart_char  <= data[0][31:24];
-                                            end else if (ipl_is_sram) begin
-                                                soff = ipl_byte_pos[5:0];
-                                                sram[soff] <= data[0][31:24];
-                                                if (tlen >= 2'd1) sram[soff + 6'd1] <= data[0][23:16];
-                                                if (tlen >= 2'd2) sram[soff + 6'd2] <= data[0][15:8];
-                                                if (tlen == 2'd3) sram[soff + 6'd3] <= data[0][7:0];
-                                                ipl_byte_pos <= ipl_byte_pos + {21'd0, nbytes};
                                             end else if (ipl_is_rtc) begin
                                                 rtc_counter <= data[0];
                                             end
                                         end else if (rw_mode == 2'd0) begin
                                             if (ipl_is_rtc) begin
                                                 data[0] <= rtc_counter;
-                                            end else if (ipl_is_sram) begin
-                                                data[0]      <= read_sram32(ipl_byte_pos[5:0]);
-                                                ipl_byte_pos <= ipl_byte_pos + {21'd0, nbytes};
                                             end else if (ipl_is_rom) begin
                                                 data[0]      <= rom_in_font ? font_rd_data : 32'h0000_0000;
                                                 ipl_byte_pos <= ipl_byte_pos + {21'd0, nbytes};

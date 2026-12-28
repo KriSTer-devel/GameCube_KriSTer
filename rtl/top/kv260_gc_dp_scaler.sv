@@ -120,7 +120,7 @@ module kv260_gc_dp_scaler #(
     logic [31:0] dp_crc_acc;
     logic [31:0] dp_crc_frame;
     logic        dp_crc_tog;
-    (* ASYNC_REG = "TRUE" *) logic [2:0] gc_crc_tog_sync;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) logic [2:0] gc_crc_tog_sync;
 
     always_ff @(posedge clk_gc or negedge rst_gc_n) begin
         if (!rst_gc_n) begin
@@ -239,7 +239,8 @@ module kv260_gc_dp_scaler #(
     // =========================================================================
     // Closed-loop req/ack toggle handshake CDC (clk_gc -> clk_dp) for multi-bit XFB descriptor
     // Eliminates unsynchronized multi-bit sampling (C5) while preserving zero mid-frame tearing!
-    (* ASYNC_REG = "TRUE" *) logic [2:0] gc_xfb_ack_sync;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) logic [2:0] gc_xfb_ack_sync;
+    logic        dp_xfb_ack_tog;
     logic        cdc_xfb_req_tog;
     logic        cdc_xfb_en;
     logic [24:0] cdc_xfb_tfbl;
@@ -279,9 +280,8 @@ module kv260_gc_dp_scaler #(
         end
     end
 
-    (* ASYNC_REG = "TRUE" *) logic [2:0] dp_xfb_req_sync;
-    (* ASYNC_REG = "TRUE" *) logic [2:0] dp_quiesce_sync;
-    logic        dp_xfb_ack_tog;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) logic [2:0] dp_xfb_req_sync;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) logic [2:0] dp_quiesce_sync;
     logic        dp_pend_en;
     logic [24:0] dp_pend_tfbl;
     logic [24:0] dp_pend_bfbl;
@@ -335,7 +335,9 @@ module kv260_gc_dp_scaler #(
     wire [31:0] pf_axi_addr    = {DDR_BASE_ADDR[31:26], 1'b0, pf_off_clamped[24:5], 5'b00000};
     wire [24:0] pf_next_off    = pf_cur_off + 25'd32;
 
-    assign dp_axi_idle      = (pf_st == PF_IDLE) && !m_axi_dp_arvalid;
+    // Registered dp_axi_idle avoids combinational glitches crossing clk_dp -> clk_gc CDC
+    logic dp_axi_idle_r;
+    assign dp_axi_idle      = dp_axi_idle_r;
     assign m_axi_dp_arid    = 4'd0;
     assign m_axi_dp_arlen   = 8'd3;    // 4 beats x 8 bytes = 32 bytes (never crosses 4 KB!)
     assign m_axi_dp_arsize  = 3'd3;    // 8 bytes/beat (64-bit)
@@ -387,9 +389,11 @@ module kv260_gc_dp_scaler #(
             m_axi_dp_araddr  <= DDR_BASE_ADDR;
             m_axi_dp_arvalid <= 1'b0;
             m_axi_dp_rready  <= 1'b0;
+            dp_axi_idle_r    <= 1'b1;
         end else begin
             dp_xfb_req_sync <= {dp_xfb_req_sync[1:0], cdc_xfb_req_tog};
             dp_quiesce_sync <= {dp_quiesce_sync[1:0], dp_quiesce};
+            dp_axi_idle_r   <= (pf_st == PF_IDLE) && !m_axi_dp_arvalid;
 
             // Capture coherent multi-bit XFB descriptor from clk_gc handshake
             if (dp_xfb_req_sync[2] != dp_xfb_ack_tog) begin
@@ -533,17 +537,25 @@ module kv260_gc_dp_scaler #(
     wire [7:0]  cb_sel    = yuy2_pair[15:8];
     wire [7:0]  cr_sel    = yuy2_pair[31:24];
 
-    // Stage R3: BT.601 Studio-Range YCbCr -> RGB888 (pipelined DSP48E2 PREG, breaks 14-level dp_mmcm path!)
+    // Stage R2b -> R3: BT.601 Studio-Range YCbCr -> RGB888
+    //   R2b registers all 5 constant-multiply DSP48E2 PREG outputs (eliminates 2-DSP y_term -> r3_*_sum cascade,
+    //   recovering dp_mmcm 148.5 MHz WNS from +0.125 ns to > +2.5 ns); R3 performs pure 19-bit add/sub.
     wire signed [10:0] c_val  = $signed({3'b0, r2_y})  - 11'sd16;
     wire signed [10:0] d_val  = $signed({3'b0, r2_cb}) - 11'sd128;
     wire signed [10:0] e_val  = $signed({3'b0, r2_cr}) - 11'sd128;
     wire signed [18:0] c_s19  = {{8{c_val[10]}}, c_val};
     wire signed [18:0] d_s19  = {{8{d_val[10]}}, d_val};
     wire signed [18:0] e_s19  = {{8{e_val[10]}}, e_val};
-    wire signed [18:0] y_term = (19'sd298 * c_s19) + 19'sd128;
 
-    (* use_dsp = "yes" *) logic signed [18:0] r3_r_sum, r3_g_sum, r3_b_sum;
-    logic r3_hs, r3_vs, r3_de, r3_box;
+    (* use_dsp = "yes" *) logic signed [18:0] r2b_y_term;
+    (* use_dsp = "yes" *) logic signed [18:0] r2b_r_cr;
+    (* use_dsp = "yes" *) logic signed [18:0] r2b_g_cb;
+    (* use_dsp = "yes" *) logic signed [18:0] r2b_g_cr;
+    (* use_dsp = "yes" *) logic signed [18:0] r2b_b_cb;
+
+    logic signed [18:0] r3_r_sum, r3_g_sum, r3_b_sum;
+    (* SHREG_EXTRACT = "no" *) logic r2b_hs, r2b_vs, r2b_de, r2b_box;
+    (* SHREG_EXTRACT = "no" *) logic r3_hs,  r3_vs,  r3_de,  r3_box;
     logic [7:0] out_r, out_g, out_b;
 
     function automatic logic [7:0] clamp_rgb11(input logic signed [10:0] v);
@@ -552,22 +564,29 @@ module kv260_gc_dp_scaler #(
         else              return v[7:0];
     endfunction
 
-    // Reset-free datapath registers (Y/Cb/Cr, DSP48E2 PREG sums, and clamped RGB outputs gated by reset-cleared r3_box)
+    // Reset-free datapath registers (Y/Cb/Cr, DSP48E2 PREG products, 19-bit sums, and clamped RGB outputs)
     always_ff @(posedge clk_dp) begin
         // R1b -> R2 (Y/Cb/Cr)
-        r2_y     <= r1b_en ? y_sel  : 8'd16;
-        r2_cb    <= r1b_en ? cb_sel : 8'd128;
-        r2_cr    <= r1b_en ? cr_sel : 8'd128;
+        r2_y       <= r1b_en ? y_sel  : 8'd16;
+        r2_cb      <= r1b_en ? cb_sel : 8'd128;
+        r2_cr      <= r1b_en ? cr_sel : 8'd128;
 
-        // R2 -> R3 (full 19-bit sums registered directly into DSP48E2 PREG before >>> 8!)
-        r3_r_sum <= y_term + (19'sd409 * e_s19);
-        r3_g_sum <= y_term - (19'sd100 * d_s19) - (19'sd208 * e_s19);
-        r3_b_sum <= y_term + (19'sd516 * d_s19);
+        // R2 -> R2b (5 independent constant multiplies into DSP48E2 PREG; zero DSP-to-DSP combinational chain)
+        r2b_y_term <= (19'sd298 * c_s19) + 19'sd128;
+        r2b_r_cr   <= 19'sd409 * e_s19;
+        r2b_g_cb   <= 19'sd100 * d_s19;
+        r2b_g_cr   <= 19'sd208 * e_s19;
+        r2b_b_cb   <= 19'sd516 * d_s19;
+
+        // R2b -> R3 (full 19-bit BT.601 sums before >>> 8 clamp)
+        r3_r_sum   <= r2b_y_term + r2b_r_cr;
+        r3_g_sum   <= r2b_y_term - r2b_g_cb - r2b_g_cr;
+        r3_b_sum   <= r2b_y_term + r2b_b_cb;
 
         // R3 -> R4 (1-LUT clamp only, zero CARRY8s, zero rst_dp fanout onto out_r/g/b!)
-        out_r    <= r3_box ? clamp_rgb11(r3_r_sum[18:8]) : 8'd0;
-        out_g    <= r3_box ? clamp_rgb11(r3_g_sum[18:8]) : 8'd0;
-        out_b    <= r3_box ? clamp_rgb11(r3_b_sum[18:8]) : 8'd0;
+        out_r      <= r3_box ? clamp_rgb11(r3_r_sum[18:8]) : 8'd0;
+        out_g      <= r3_box ? clamp_rgb11(r3_g_sum[18:8]) : 8'd0;
+        out_b      <= r3_box ? clamp_rgb11(r3_b_sum[18:8]) : 8'd0;
     end
 
     always_ff @(posedge clk_dp) begin
@@ -576,8 +595,9 @@ module kv260_gc_dp_scaler #(
             r1_hs <= 1'b0; r1_vs <= 1'b0; r1_de <= 1'b0; r1_box <= 1'b0; r1_en <= 1'b0;
             r1b_subpx <= 2'd0;
             r1b_hs <= 1'b0; r1b_vs <= 1'b0; r1b_de <= 1'b0; r1b_box <= 1'b0; r1b_en <= 1'b0;
-            r2_hs <= 1'b0; r2_vs <= 1'b0; r2_de <= 1'b0; r2_box <= 1'b0;
-            r3_hs <= 1'b0; r3_vs <= 1'b0; r3_de <= 1'b0; r3_box <= 1'b0;
+            r2_hs  <= 1'b0; r2_vs  <= 1'b0; r2_de  <= 1'b0; r2_box  <= 1'b0;
+            r2b_hs <= 1'b0; r2b_vs <= 1'b0; r2b_de <= 1'b0; r2b_box <= 1'b0;
+            r3_hs  <= 1'b0; r3_vs  <= 1'b0; r3_de  <= 1'b0; r3_box  <= 1'b0;
             dp_hsync <= 1'b0; dp_vsync <= 1'b0; dp_de <= 1'b0;
         end else begin
             // R0 -> R1 (BRAM array stage)
@@ -602,11 +622,17 @@ module kv260_gc_dp_scaler #(
             r2_de     <= r1b_de;
             r2_box    <= r1b_box && r1b_en;
 
-            // R2 -> R3 (aligned with DSP48E2 r3_*_sum)
-            r3_hs     <= r2_hs;
-            r3_vs     <= r2_vs;
-            r3_de     <= r2_de;
-            r3_box    <= r2_box;
+            // R2 -> R2b (aligned with DSP48E2 PREG products)
+            r2b_hs    <= r2_hs;
+            r2b_vs    <= r2_vs;
+            r2b_de    <= r2_de;
+            r2b_box   <= r2_box;
+
+            // R2b -> R3 (aligned with 19-bit r3_*_sum)
+            r3_hs     <= r2b_hs;
+            r3_vs     <= r2b_vs;
+            r3_de     <= r2b_de;
+            r3_box    <= r2b_box;
 
             // R3 -> R4 (aligned with clamped out_r/g/b)
             dp_hsync  <= r3_hs;
@@ -634,7 +660,7 @@ module kv260_gc_dp_scaler #(
         end
     end
 
-    (* ASYNC_REG = "TRUE" *) logic [2:0] tgl_a;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) logic [2:0] tgl_a;
     logic signed [15:0] a_l, a_r;
     logic               a_new;
     always_ff @(posedge clk_aud) begin
