@@ -580,6 +580,12 @@ int main(int argc, char** argv) {
     }
 
     int pass = 0, fail = 0;
+    // Wave 3 integration: the DONE marker lives in mailbox line 0x80010000, which dcbst/sync writes back
+    // BEFORE lines 0x80010020/0x80010040. With the Wave 3 registered L2/WB path the later lines land in MEM1
+    // ~67 cycles after the marker is first observed (baseline: 0). Let posted write-backs drain before sampling.
+    if (marker == 0xCAFE1901u) {
+        for (int extra = 0; extra < 1024; extra++) { step(); cyc++; }
+    }
     if (marker != 0xCAFE1901u) {
         fprintf(stderr, "[FAIL] Simulation timed out after %llu cyc! marker=0x%08X copy_st=0x%08X pc=0x%08X gx_stat=0x%08X pe_stat=0x%08X\n",
                 (unsigned long long)cyc, marker, mem.read32_be(0x40010008u), dut->dbg_pc, dut->dbg_gx_stat, dut->dbg_pe_stat);
