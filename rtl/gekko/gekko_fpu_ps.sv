@@ -430,7 +430,12 @@ module gekko_fpu_ps (
     //   - Rare op 63 (FP64), divides, fres/rsqrte, cmp, frsp, ctiw use legacy FSM
     // =========================================================================
     wire [4:0] req_xo5 = req_xo[4:0];
-    wire req_is_ps_x_pipe = (req_opcd == 6'd4) && (
+    wire req_ps_x_exact =
+        ((req_xo == 10'd40 || req_xo == 10'd72 || req_xo == 10'd136 || req_xo == 10'd264) ? fpr_ps0_exact_f32_r[req_frb] :
+         (req_xo == 10'd528) ? (fpr_ps0_exact_f32_r[req_fra] && fpr_ps0_exact_f32_r[req_frb]) :
+         (req_xo == 10'd560) ? fpr_ps0_exact_f32_r[req_fra] :
+         (req_xo == 10'd592) ? fpr_ps0_exact_f32_r[req_frb] : 1'b1);
+    wire req_is_ps_x_pipe = (req_opcd == 6'd4) && req_ps_x_exact && (
         req_xo == 10'd40  || req_xo == 10'd72  || req_xo == 10'd136 || req_xo == 10'd264 ||
         req_xo == 10'd528 || req_xo == 10'd560 || req_xo == 10'd592 || req_xo == 10'd624
     );

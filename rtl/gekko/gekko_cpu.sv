@@ -1767,22 +1767,29 @@ module gekko_cpu
     wire [31:0] fpu_pipe_pend_eff = fpu_pipe_pending_mask | (fpu_req_valid ? (32'd1 << fpu_req_frd) : 32'd0);
     wire        fpu_busy_eff = fpu_pipe_busy || fpu_req_valid;
 
-    // Op 59 (fadds/fsubs/fmuls/fmadds/etc.) must run on the exact FP64 FSM whenever any
-    // active source FPR holds a non-FP32 double (e.g., CodeWarrior lfd 0x43300000_xxxxxxxx + fsubs).
-    wire ex_f32_needs_fp64 = (ex_cls == CLS_FPU_PIPE) && (ex_opcd == 6'd59) && (
+    // Op 59 (fadds/fsubs/fmuls/fmadds/etc.) and op 4 X-form copy/merge (ps_mr/neg/abs/nabs/merge*)
+    // must run on the exact 64-bit FSM whenever any active ps0 source FPR holds a non-FP32 double
+    // (e.g., CodeWarrior lfd 0x43300000_xxxxxxxx + fsubs or 64-bit ps_mr/ps_merge copies).
+    wire ex_ps_x_needs_fp64 = (ex_cls == CLS_FPU_PIPE) && (
+        (ex_ps_is_unary && !fpu_ps0_exact_f32[ex_rb]) ||
+        ((ex_opcd == 6'd4) && (ex_xo10 == 10'd528) && (!fpu_ps0_exact_f32[ex_ra] || !fpu_ps0_exact_f32[ex_rb])) ||
+        ((ex_opcd == 6'd4) && (ex_xo10 == 10'd560) && !fpu_ps0_exact_f32[ex_ra]) ||
+        ((ex_opcd == 6'd4) && (ex_xo10 == 10'd592) && !fpu_ps0_exact_f32[ex_rb])
+    );
+    wire ex_f32_needs_fp64 = ((ex_cls == CLS_FPU_PIPE) && (ex_opcd == 6'd59) && (
         (ex_fpu_pipe_uses_a && !fpu_ps0_exact_f32[ex_ra]) ||
         (ex_fpu_pipe_uses_b && !fpu_ps0_exact_f32[ex_rb]) ||
         (ex_fpu_pipe_uses_c && !fpu_ps0_exact_f32[ex_rC])
-    );
+    )) || ex_ps_x_needs_fp64;
     wire ex_is_fpu_pipe_eff = (ex_cls == CLS_FPU_PIPE) && !ex_f32_needs_fp64;
     wire ex_is_fpu_slow_eff = (ex_cls == CLS_FPU_SLOW) || ex_f32_needs_fp64;
 
     wire ex_fpu_pipe_haz = ex_is_fpu_pipe_eff && !ex_fp_trap && (
         !fpu_can_accept_pipe ||
-        (ex_fpu_pipe_uses_a && (fpu_pipe_pend_eff[ex_ra] || (mem_is_fp_load && mem_dst == ex_ra))) ||
-        (ex_fpu_pipe_uses_b && (fpu_pipe_pend_eff[ex_rb] || (mem_is_fp_load && mem_dst == ex_rb))) ||
-        (ex_fpu_pipe_uses_c && (fpu_pipe_pend_eff[ex_rC] || (mem_is_fp_load && mem_dst == ex_rC))) ||
-        fpu_pipe_pend_eff[ex_rD] || (mem_is_fp_load && mem_dst == ex_rD) ||
+        (ex_fpu_pipe_uses_a && (fpu_pipe_pend_eff[ex_ra] || (mem_is_fp_load && mem_dst == ex_ra) || (fpr_wr_en && fpr_wr_idx == ex_ra))) ||
+        (ex_fpu_pipe_uses_b && (fpu_pipe_pend_eff[ex_rb] || (mem_is_fp_load && mem_dst == ex_rb) || (fpr_wr_en && fpr_wr_idx == ex_rb))) ||
+        (ex_fpu_pipe_uses_c && (fpu_pipe_pend_eff[ex_rC] || (mem_is_fp_load && mem_dst == ex_rC) || (fpr_wr_en && fpr_wr_idx == ex_rC))) ||
+        fpu_pipe_pend_eff[ex_rD] || (mem_is_fp_load && mem_dst == ex_rD) || (fpr_wr_en && fpr_wr_idx == ex_rD) ||
         (ex_rc_f && fpu_busy_eff)
     );
     wire ex_fp_st_haz = (ex_cls == CLS_STORE) && ex_is_fp_mem && !ex_fp_trap && (
