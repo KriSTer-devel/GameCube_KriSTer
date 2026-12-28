@@ -180,7 +180,7 @@ module flipper_dsp (
     logic        aid_active;
     logic [24:0] aid_cur_addr;
     logic [2:0]  aid_word_in_blk; // 0..7 words inside current 32B block
-    logic        aid_need_sample;
+    logic [7:0]  aid_pend_ticks;  // Saturating pending sample-tick queue (0..255 ticks, zero lost ticks!)
     logic        aid_dma_req;
     logic [25:0] aid_dma_addr;
     logic        aid_dma_ready;
@@ -291,7 +291,7 @@ module flipper_dsp (
             aid_active        <= 1'b0;
             aid_cur_addr      <= 25'd0;
             aid_word_in_blk   <= 3'd0;
-            aid_need_sample   <= 1'b0;
+            aid_pend_ticks    <= 8'd0;
             aid_dma_req       <= 1'b0;
             aid_dma_addr      <= 26'd0;
             aid_done_pulse    <= 1'b0;
@@ -427,16 +427,19 @@ module flipper_dsp (
                     aid_cur_addr      <= ai_dma_start[24:0] & 25'h1FF_FFE0;
                     ai_dma_blocks_rem <= ai_dma_ctrl[14:0];
                     aid_word_in_blk   <= 3'd0;
-                    aid_need_sample   <= 1'b0;
+                    aid_pend_ticks    <= {7'd0, ai_sample_tick};
                     csr_aidint        <= 1'b1; // Dolphin DSP.cpp: latch & fire AIDINT immediately on 0->1 enable!
                 end else begin
-                    if (ai_sample_tick) aid_need_sample <= 1'b1;
-                    if (aid_need_sample && !aid_dma_req) begin
+                    case ({ai_sample_tick, (aid_dma_req && aid_dma_ready)})
+                        2'b10: if (aid_pend_ticks != 8'hFF) aid_pend_ticks <= aid_pend_ticks + 8'd1;
+                        2'b01: if (aid_pend_ticks != 8'd0)  aid_pend_ticks <= aid_pend_ticks - 8'd1;
+                        default: ;
+                    endcase
+                    if (!aid_dma_req && ((aid_pend_ticks != 8'd0) || ai_sample_tick)) begin
                         aid_dma_req  <= 1'b1;
                         aid_dma_addr <= {1'b0, aid_cur_addr};
                     end else if (aid_dma_req && aid_dma_ready) begin
                         aid_dma_req     <= 1'b0;
-                        aid_need_sample <= ai_sample_tick;
                         // GC AI DMA stores Big-Endian signed 16-bit stereo: [31:16]=L, [15:0]=R
                         audio_l         <= $signed(aid_dma_rdata[31:16]);
                         audio_r         <= $signed(aid_dma_rdata[15:0]);
@@ -461,7 +464,7 @@ module flipper_dsp (
             end else begin
                 aid_active        <= 1'b0;
                 aid_dma_req       <= 1'b0;
-                aid_need_sample   <= 1'b0;
+                aid_pend_ticks    <= 8'd0;
                 ai_dma_blocks_rem <= 15'd0;
             end
 

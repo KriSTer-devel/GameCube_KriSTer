@@ -8,9 +8,11 @@ module flipper_ai #(
     // Base integer divider at 81.000 MHz:
     //   48 kHz = 81,000,000 / 48,000 = 1687.5  -> alternates 1687 / 1688 cycles (exact 48,000.000 Hz)
     //   32 kHz = 81,000,000 / 32,000 = 2531.25 -> 3x 2531 + 1x 2532 cycles     (exact 32,000.000 Hz)
-    parameter int DIV_48KHZ = 1687,
-    parameter int DIV_32KHZ = 2531,
-    parameter bit FRAC_EN   = 1'b1
+    parameter int DIV_48KHZ    = 1687,
+    parameter int DIV_32KHZ    = 2531,
+    parameter bit FRAC_EN      = 1'b1,
+    parameter int FRAC_48K_NUM = 2,    // +N/4 cycles (81/135 MHz: 2=+0.50; 108/162 MHz: 0)
+    parameter int FRAC_32K_NUM = 1     // +N/4 cycles (81 MHz: 1=+0.25; 108 MHz: 0; 135 MHz: 3=+0.75; 162 MHz: 2=+0.50)
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -54,11 +56,19 @@ module flipper_ai #(
     logic [1:0]  dsp_frac_acc;
     logic [1:0]  stream_frac_acc;
 
-    // Fractional +1 cycle cadence:
-    //   48 kHz: +1 every 2nd sample (dsp_frac_acc[0] == 1) -> avg = DIV_48KHZ + 0.50 = 1687.5
-    //   32 kHz: +1 every 4th sample (dsp_frac_acc == 2'd3) -> avg = DIV_32KHZ + 0.25 = 2531.25
-    wire dsp_extra    = FRAC_EN && (dsp_rate_32k ? (dsp_frac_acc == 2'd3)    : dsp_frac_acc[0]);
-    wire stream_extra = FRAC_EN && (afr          ? stream_frac_acc[0]        : (stream_frac_acc == 2'd3));
+    // Exact fractional +N/4 cycle cadence (N in 0..3) for 81/108/135/162 MHz:
+    //   N=0: +0.00, N=1: +0.25 (acc==3), N=2: +0.50 (acc[0]), N=3: +0.75 (acc!=0)
+    wire [1:0] dsp_frac_num    = dsp_rate_32k ? 2'(FRAC_32K_NUM) : 2'(FRAC_48K_NUM);
+    wire [1:0] stream_frac_num = afr          ? 2'(FRAC_48K_NUM) : 2'(FRAC_32K_NUM);
+
+    wire dsp_extra    = FRAC_EN && (
+                            (dsp_frac_num == 2'd1) ? (dsp_frac_acc == 2'd3) :
+                            (dsp_frac_num == 2'd2) ?  dsp_frac_acc[0]       :
+                            (dsp_frac_num == 2'd3) ? (dsp_frac_acc != 2'd0) : 1'b0);
+    wire stream_extra = FRAC_EN && (
+                            (stream_frac_num == 2'd1) ? (stream_frac_acc == 2'd3) :
+                            (stream_frac_num == 2'd2) ?  stream_frac_acc[0]       :
+                            (stream_frac_num == 2'd3) ? (stream_frac_acc != 2'd0) : 1'b0);
 
     wire [15:0] dsp_base_m1    = (dsp_rate_32k ? 16'(DIV_32KHZ) : 16'(DIV_48KHZ)) - 16'd1;
     wire [15:0] stream_base_m1 = (afr          ? 16'(DIV_48KHZ) : 16'(DIV_32KHZ)) - 16'd1;
@@ -74,11 +84,11 @@ module flipper_ai #(
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             pstat           <= 1'b0;
-            afr             <= 1'b0;
+            afr             <= 1'b1; // Dolphin AudioInterfaceManager::Init(): AISFR=1 (48 kHz)
             aiintmsk        <= 1'b0;
             aiint           <= 1'b0;
             aiintvld        <= 1'b0;
-            dsp_rate_32k    <= 1'b0;
+            dsp_rate_32k    <= 1'b1; // Dolphin AudioInterfaceManager::Init(): AIDFR=1 (32 kHz)
             aivr            <= 16'hFFFF;
             aiscnt          <= 32'd0;
             aiit            <= 32'd0;
@@ -125,6 +135,10 @@ module flipper_ai #(
                         if (mmio_wdata[3]) aiint <= 1'b0; // W1C
                         aiintvld     <= mmio_wdata[4];
                         if (mmio_wdata[5]) aiscnt <= 32'd0; // SCRESET
+                        if (mmio_wdata[6] != dsp_rate_32k) begin
+                            dsp_div_cnt  <= 16'd0;
+                            dsp_frac_acc <= 2'd0;
+                        end
                         dsp_rate_32k <= mmio_wdata[6];
                     end
                     4'h1: aivr <= mmio_wdata[15:0]; // 0x04 AIVR

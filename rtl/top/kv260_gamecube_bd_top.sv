@@ -221,13 +221,17 @@ module kv260_gamecube_bd_top #(
     localparam int  GC_VI_PIX_DIV    = (GC_CLK_DIV == 5) ? 6      :
                                        (GC_CLK_DIV == 6) ? 5      :
                                        (GC_CLK_DIV == 7) ? 4      : 3;
-    localparam int  GC_AI_DIV_48KHZ  = (GC_CLK_DIV == 5) ? 3375   :
-                                       (GC_CLK_DIV == 6) ? 2812   :
-                                       (GC_CLK_DIV == 7) ? 2250   : 1687;
-    localparam int  GC_AI_DIV_32KHZ  = (GC_CLK_DIV == 5) ? 5063   :
-                                       (GC_CLK_DIV == 6) ? 4218   :
-                                       (GC_CLK_DIV == 7) ? 3375   : 2531;
-    localparam bit  GC_AI_FRAC_EN    = ((GC_CLK_DIV == 5) || (GC_CLK_DIV == 7)) ? 1'b0 : 1'b1;
+    localparam int  GC_AI_DIV_48KHZ     = (GC_CLK_DIV == 5) ? 3375   :
+                                          (GC_CLK_DIV == 6) ? 2812   :
+                                          (GC_CLK_DIV == 7) ? 2250   : 1687;
+    localparam int  GC_AI_DIV_32KHZ     = (GC_CLK_DIV == 5) ? 5062   :
+                                          (GC_CLK_DIV == 6) ? 4218   :
+                                          (GC_CLK_DIV == 7) ? 3375   : 2531;
+    localparam bit  GC_AI_FRAC_EN       = (GC_CLK_DIV == 7) ? 1'b0 : 1'b1;
+    localparam int  GC_AI_FRAC_48K_NUM  = ((GC_CLK_DIV == 6) || (GC_CLK_DIV == 10)) ? 2 : 0;
+    localparam int  GC_AI_FRAC_32K_NUM  = (GC_CLK_DIV == 5) ? 2 :
+                                          (GC_CLK_DIV == 6) ? 3 :
+                                          (GC_CLK_DIV == 7) ? 0 : 1;
     localparam int  GC_TB_CLK_DIV    = (GC_TB_DIV_OVERRIDE > 0) ? GC_TB_DIV_OVERRIDE :
                                        (GC_CLK_DIV == 5) ? 4      :
                                        (GC_CLK_DIV == 6) ? 3      :
@@ -763,9 +767,11 @@ module kv260_gamecube_bd_top #(
         .DDR_BASE_ADDR  (32'h4000_0000),
         .ARAM_BASE_ADDR (32'h4200_0000),
         .VI_PIX_DIV     (GC_VI_PIX_DIV),    // Exact 27.000 MHz 480p pixel clock (81/3, 108/4, 135/5, 162/6)
-        .AI_DIV_48KHZ   (GC_AI_DIV_48KHZ),  // Exact 48.000 kHz audio tick (81/1687.5, 108/2250, 135/2812.5, 162/3375)
-        .AI_DIV_32KHZ   (GC_AI_DIV_32KHZ),  // 32.000 kHz audio tick (exact @ 81/108, +118ppm @ 135, -99ppm @ 162)
-        .AI_FRAC_EN     (GC_AI_FRAC_EN),
+        .AI_DIV_48KHZ    (GC_AI_DIV_48KHZ),    // Exact 48,000.000 Hz audio tick across 81/108/135/162 MHz
+        .AI_DIV_32KHZ    (GC_AI_DIV_32KHZ),    // Exact 32,000.000 Hz audio tick across 81/108/135/162 MHz
+        .AI_FRAC_EN      (GC_AI_FRAC_EN),
+        .AI_FRAC_48K_NUM (GC_AI_FRAC_48K_NUM),
+        .AI_FRAC_32K_NUM (GC_AI_FRAC_32K_NUM),
         .TB_CLK_DIV     (GC_TB_CLK_DIV),    // Exact 40.5 MHz Timebase (81/2, 108:8/3, 135:10/3, 162/4)
         .RTC_CLK_DIV    (GC_RTC_CLK_DIV),   // Exact 1.000000 Hz RTC (28b rtc_div in flipper_exi_dma)
         .ENABLE_VI_DMA  (1'b0)              // HP1 DP scaler reads XFB directly; eliminates 91.4% HP2 lock!

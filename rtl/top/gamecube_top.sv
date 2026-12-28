@@ -15,9 +15,11 @@ module gamecube_top
     parameter logic [31:0] ARAM_BASE_ADDR  = 32'h4200_0000,
     parameter logic [31:0] MCARD_BASE_ADDR = 32'h4300_0000,
     parameter int          VI_PIX_DIV      = 3,          // 81 MHz / 3 = 27.000 MHz (108 MHz / 4 = 27.000 MHz)
-    parameter int          AI_DIV_48KHZ    = 1687,       // 81 MHz: 1687.5; 108 MHz: 2250 exact
-    parameter int          AI_DIV_32KHZ    = 2531,       // 81 MHz: 2531.25; 108 MHz: 3375 exact
-    parameter bit          AI_FRAC_EN      = 1'b1,       // 1 for 81 MHz fractional, 0 for 108 MHz exact integer
+    parameter int          AI_DIV_48KHZ    = 1687,       // 81:1687.5, 108:2250, 135:2812.5, 162:3375 exact
+    parameter int          AI_DIV_32KHZ    = 2531,       // 81:2531.25, 108:3375, 135:4218.75, 162:5062.5 exact
+    parameter bit          AI_FRAC_EN      = 1'b1,       // 0 only for 108 MHz exact integer; 1 otherwise
+    parameter int          AI_FRAC_48K_NUM = 2,          // +N/4 cycles for 48 kHz
+    parameter int          AI_FRAC_32K_NUM = 1,          // +N/4 cycles for 32 kHz
     parameter int          TB_CLK_DIV      = 2,          // 81 MHz / 2 = 40.5 MHz (108 MHz / 3 = 36.0 MHz)
     parameter int          RTC_CLK_DIV     = 81_000_000, // 1.000000 Hz RTC tick divider
     parameter bit          ENABLE_VI_DMA   = 1'b1        // 0 on KV260 (HP1 DP scaler reads XFB; eliminates 91.4% HP2 lock)
@@ -1019,9 +1021,11 @@ module gamecube_top
     logic [7:0] ai_vol_l, ai_vol_r;
 
     flipper_ai #(
-        .DIV_48KHZ (AI_DIV_48KHZ),
-        .DIV_32KHZ (AI_DIV_32KHZ),
-        .FRAC_EN   (AI_FRAC_EN)
+        .DIV_48KHZ    (AI_DIV_48KHZ),
+        .DIV_32KHZ    (AI_DIV_32KHZ),
+        .FRAC_EN      (AI_FRAC_EN),
+        .FRAC_48K_NUM (AI_FRAC_48K_NUM),
+        .FRAC_32K_NUM (AI_FRAC_32K_NUM)
     ) u_ai (
         .clk             (clk),
         .rst_n           (rst_n),
