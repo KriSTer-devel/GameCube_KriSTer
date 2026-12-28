@@ -881,6 +881,124 @@ module flipper_dsp_core (
         end
     end
 
+    // =========================================================================
+    // 5d. DSP-2: Single Shared 40-bit Bidirectional Barrel Shifter
+    //     Replaces all 16 duplicated 40-bit shifters with 1 explicit 3-stage
+    //     4:1 mux right-shifter + bit-reversal for left shifts (~160 LUTs)
+    // =========================================================================
+    logic [39:0] bsh_val_in;
+    logic [5:0]  bsh_amt;       // clamped 0..40 (>= 40 saturates to fill)
+    logic        bsh_is_right;
+    logic        bsh_is_arith;
+    logic [39:0] bsh_res;
+
+    always_comb begin
+        logic signed [15:0] sh16_c;
+        logic [15:0]        neg16_c;
+        logic [6:0]         ramt7_c;
+        logic               use_sh16;
+
+        bsh_val_in   = ac[0];
+        bsh_amt      = 6'd0;
+        bsh_is_right = 1'b0;
+        bsh_is_arith = 1'b0;
+        sh16_c       = 16'sd0;
+        neg16_c      = 16'd0;
+        ramt7_c      = 7'd0;
+        use_sh16     = 1'b0;
+
+        if (op1 == 16'h02CA || op1 == 16'h02CB) begin
+            // LSRN / ASRN
+            bsh_val_in   = ac[0];
+            sh16_c       = $signed(ac[1][31:16]);
+            bsh_is_arith = op1[0];
+            use_sh16     = 1'b1;
+        end else if ((op1 & 16'hFE00) == 16'h1400) begin
+            // LSL (00) / LSR (01) / ASL (10) / ASR (11)
+            bsh_val_in   = ac[op1[8]];
+            bsh_is_right = op1[6];
+            bsh_is_arith = op1[7] && op1[6];
+            if (!op1[6]) begin
+                bsh_amt = (op1[5:0] >= 6'd40) ? 6'd40 : op1[5:0];
+            end else begin
+                ramt7_c = 7'd64 - {1'b0, op1[5:0]};
+                bsh_amt = (ramt7_c >= 7'd40) ? 6'd40 : ramt7_c[5:0];
+            end
+        end else if (op1[15:12] == 4'h3 && op1[7]) begin
+            // LSRNRX / ASRNRX / LSRNR / ASRNR
+            bsh_val_in = ac[op1[8]];
+            if (op1[11:10] == 2'd1 || op1[11:10] == 2'd2) begin
+                sh16_c       = $signed(ax_h[op1[9]]);
+                bsh_is_arith = op1[11];
+                use_sh16     = 1'b1;
+            end else if (op1[11:10] == 2'd3) begin
+                sh16_c       = $signed(ac[~op1[8]][31:16]);
+                bsh_is_arith = op1[9];
+                use_sh16     = 1'b1;
+            end
+        end else if ((op1 & 16'hF700) == 16'h9100) begin
+            // ASR16
+            bsh_val_in   = ac[op1[11]];
+            bsh_amt      = 6'd16;
+            bsh_is_right = 1'b1;
+            bsh_is_arith = 1'b1;
+        end else if (op1[15:12] == 4'hF && (op1[11:9] == 3'd0 || op1[11:9] == 3'd2)) begin
+            // LSL16 (3'd0) / LSR16 (3'd2)
+            bsh_val_in   = ac[op1[8]];
+            bsh_amt      = 6'd16;
+            bsh_is_right = op1[10];
+            bsh_is_arith = 1'b0;
+        end
+
+        if (use_sh16) begin
+            neg16_c = $unsigned(-sh16_c);
+            if (!sh16_c[15]) begin
+                bsh_is_right = 1'b0;
+                bsh_amt      = (sh16_c >= 16'sd40) ? 6'd40 : sh16_c[5:0];
+            end else begin
+                bsh_is_right = 1'b1;
+                bsh_amt      = (neg16_c >= 16'd40) ? 6'd40 : neg16_c[5:0];
+            end
+        end
+    end
+
+    always_comb begin
+        logic [39:0] rev_in, stg0, stg1, stg2, stg3, rev_out;
+        logic        fill_b;
+
+        for (int i = 0; i < 40; i++) rev_in[i] = bsh_val_in[39 - i];
+        stg0   = bsh_is_right ? bsh_val_in : rev_in;
+        fill_b = (bsh_is_right && bsh_is_arith) ? bsh_val_in[39] : 1'b0;
+
+        case (bsh_amt[1:0])
+            2'd0: stg1 = stg0;
+            2'd1: stg1 = {{1{fill_b}}, stg0[39:1]};
+            2'd2: stg1 = {{2{fill_b}}, stg0[39:2]};
+            2'd3: stg1 = {{3{fill_b}}, stg0[39:3]};
+        endcase
+
+        case (bsh_amt[3:2])
+            2'd0: stg2 = stg1;
+            2'd1: stg2 = {{4{fill_b}},  stg1[39:4]};
+            2'd2: stg2 = {{8{fill_b}},  stg1[39:8]};
+            2'd3: stg2 = {{12{fill_b}}, stg1[39:12]};
+        endcase
+
+        if (bsh_amt >= 6'd40) begin
+            stg3 = {40{fill_b}};
+        end else begin
+            case (bsh_amt[5:4])
+                2'd0:    stg3 = stg2;
+                2'd1:    stg3 = {{16{fill_b}}, stg2[39:16]};
+                2'd2:    stg3 = {{32{fill_b}}, stg2[39:32]};
+                default: stg3 = {40{fill_b}};
+            endcase
+        end
+
+        for (int i = 0; i < 40; i++) rev_out[i] = stg3[39 - i];
+        bsh_res = bsh_is_right ? stg3 : rev_out;
+    end
+
     // Fetch / IMEM read mux
     logic [15:0] fetch_word;
     logic [15:0] fetch_pc_lat;
@@ -1688,25 +1806,9 @@ module flipper_dsp_core (
                                 // ANDCF $acD.m, #imm16: LZ = ((acD.m & imm16) == imm16)
                                 sr[SR_LZ] <= ((ac[op1[8]][31:16] & op2) == op2);
                             end else if (op1 == 16'h02CA || op1 == 16'h02CB) begin
-                                // LSRN (02CA) / ASRN (02CB): shift ac0 by signed 16-bit ac1.m (pos=LEFT, neg=RIGHT!)
-                                sh16   = $signed(ac[1][31:16]);
-                                neg_sh = $unsigned(-sh16);
-                                if (op1 == 16'h02CA) begin
-                                    if (sh16 >= 16'sd40)       acc_r = 40'd0;
-                                    else if (sh16 > 16'sd0)    acc_r = ac[0] << sh16[5:0];
-                                    else if (sh16 <= -16'sd40) acc_r = 40'd0;
-                                    else if (sh16 < 16'sd0)    acc_r = ac[0] >> neg_sh[5:0];
-                                    else                       acc_r = ac[0];
-                                end else begin
-                                    s_acc = $signed(ac[0]);
-                                    if (sh16 >= 16'sd40)       acc_r = 40'd0;
-                                    else if (sh16 > 16'sd0)    acc_r = $unsigned(s_acc <<< sh16[5:0]);
-                                    else if (sh16 <= -16'sd40) acc_r = {40{s_acc[39]}};
-                                    else if (sh16 < 16'sd0)    acc_r = $unsigned(s_acc >>> neg_sh[5:0]);
-                                    else                       acc_r = ac[0];
-                                end
-                                ac[0] <= acc_r;
-                                sr    <= update_sr40(sr, acc_r, 1'b0, 1'b0);
+                                // LSRN (02CA) / ASRN (02CB) -> shared barrel shifter
+                                ac[0] <= bsh_res;
+                                sr    <= update_sr40(sr, bsh_res, 1'b0, 1'b0);
                             end else if ((op1 & 16'hFFF0) == 16'h02D0) begin
                                 // RETcc
                                 if (cond_true(op1[3:0], sr)) begin
@@ -1773,20 +1875,9 @@ module flipper_dsp_core (
                                 // SBSET #I: set SR bit (I + 6)
                                 sr[op1[2:0] + 4'd6] <= 1'b1;
                             end else if ((op1 & 16'hFE00) == 16'h1400) begin
-                                // LSL (00) / LSR (01) / ASL (10) / ASR (11)
-                                d_idx = op1[8];
-                                sh6   = op1[5:0];
-                                case (op1[7:6])
-                                    2'd0: acc_r = ac[d_idx] << sh6;
-                                    2'd1: acc_r = (sh6 == 6'd0) ? 40'd0 : (ac[d_idx] >> (7'd64 - {1'b0, sh6}));
-                                    2'd2: acc_r = ac[d_idx] << sh6;
-                                    2'd3: begin
-                                        s_acc = $signed(ac[d_idx]);
-                                        acc_r = (sh6 == 6'd0) ? {40{s_acc[39]}} : $unsigned(s_acc >>> (7'd64 - {1'b0, sh6}));
-                                    end
-                                endcase
-                                ac[d_idx] <= acc_r;
-                                sr        <= update_sr40(sr, acc_r, 1'b0, 1'b0);
+                                // LSL / LSR / ASL / ASR -> shared barrel shifter
+                                ac[op1[8]] <= bsh_res;
+                                sr         <= update_sr40(sr, bsh_res, 1'b0, 1'b0);
                             end else if ((op1 & 16'hFF00) == 16'h1600) begin
                                 // SI @sign_ext(imm8), #imm16
                                 do_dmem_write({{8{op1[7]}}, op1[7:0]}, op2, started_wr);
@@ -1892,52 +1983,10 @@ module flipper_dsp_core (
                                             v16 = ~ac[d_idx][31:16];
                                             ac[d_idx][31:16] <= v16;
                                             sr <= update_sr16(sr, v16, 1'b0, 1'b0, 1'b0);
-                                        end else if (op1[11:10] == 2'd1) begin
-                                            // LSRNRX $acD, $axS.h (positive = left, negative = right, full 16-bit signed!)
-                                            sh16   = $signed(ax_h[s_idx]);
-                                            neg_sh = $unsigned(-sh16);
-                                            if (sh16 >= 16'sd40)       acc_r = 40'd0;
-                                            else if (sh16 > 16'sd0)    acc_r = ac[d_idx] << sh16[5:0];
-                                            else if (sh16 <= -16'sd40) acc_r = 40'd0;
-                                            else if (sh16 < 16'sd0)    acc_r = ac[d_idx] >> neg_sh[5:0];
-                                            else                       acc_r = ac[d_idx];
-                                            ac[d_idx] <= acc_r;
-                                            sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
-                                        end else if (op1[11:10] == 2'd2) begin
-                                            // ASRNRX $acD, $axS.h (positive = left, negative = right, full 16-bit signed!)
-                                            sh16   = $signed(ax_h[s_idx]);
-                                            neg_sh = $unsigned(-sh16);
-                                            s_acc  = $signed(ac[d_idx]);
-                                            if (sh16 >= 16'sd40)       acc_r = 40'd0;
-                                            else if (sh16 > 16'sd0)    acc_r = $unsigned(s_acc <<< sh16[5:0]);
-                                            else if (sh16 <= -16'sd40) acc_r = {40{s_acc[39]}};
-                                            else if (sh16 < 16'sd0)    acc_r = $unsigned(s_acc >>> neg_sh[5:0]);
-                                            else                       acc_r = ac[d_idx];
-                                            ac[d_idx] <= acc_r;
-                                            sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
-                                        end else if (op1[11:9] == 3'b110) begin
-                                            // LSRNR $acD (shift by signed 16-bit ac[1-D].m!)
-                                            sh16   = $signed(ac[~d_idx][31:16]);
-                                            neg_sh = $unsigned(-sh16);
-                                            if (sh16 >= 16'sd40)       acc_r = 40'd0;
-                                            else if (sh16 > 16'sd0)    acc_r = ac[d_idx] << sh16[5:0];
-                                            else if (sh16 <= -16'sd40) acc_r = 40'd0;
-                                            else if (sh16 < 16'sd0)    acc_r = ac[d_idx] >> neg_sh[5:0];
-                                            else                       acc_r = ac[d_idx];
-                                            ac[d_idx] <= acc_r;
-                                            sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
-                                        end else if (op1[11:9] == 3'b111) begin
-                                            // ASRNR $acD (shift by signed 16-bit ac[1-D].m!)
-                                            sh16   = $signed(ac[~d_idx][31:16]);
-                                            neg_sh = $unsigned(-sh16);
-                                            s_acc  = $signed(ac[d_idx]);
-                                            if (sh16 >= 16'sd40)       acc_r = 40'd0;
-                                            else if (sh16 > 16'sd0)    acc_r = $unsigned(s_acc <<< sh16[5:0]);
-                                            else if (sh16 <= -16'sd40) acc_r = {40{s_acc[39]}};
-                                            else if (sh16 < 16'sd0)    acc_r = $unsigned(s_acc >>> neg_sh[5:0]);
-                                            else                       acc_r = ac[d_idx];
-                                            ac[d_idx] <= acc_r;
-                                            sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
+                                        end else if (op1[11:10] == 2'd1 || op1[11:10] == 2'd2 || op1[11:10] == 2'd3) begin
+                                            // LSRNRX / ASRNRX / LSRNR / ASRNR -> shared barrel shifter
+                                            ac[d_idx] <= bsh_res;
+                                            sr        <= update_sr40(sr, bsh_res, 1'b0, 1'b0);
                                         end else if (op1[11:9] == 3'b000) begin
                                             // XORC $acD.m, $ac(1-D).m (3080/3180)
                                             v16 = ac[d_idx][31:16] ^ ac[~d_idx][31:16];
@@ -2141,12 +2190,9 @@ module flipper_dsp_core (
                                 end else if (op1[15:8] == 8'h8F) begin
                                     sr[SR_S40]  <= 1'b1; // SET40
                                 end else if ((op1 & 16'hF700) == 16'h9100) begin
-                                    // ASR16 $acD (9100 / 9900)
-                                    d_idx = op1[11];
-                                    s_acc = $signed(ac[d_idx]);
-                                    acc_r = $unsigned(s_acc >>> 16);
-                                    ac[d_idx] <= acc_r;
-                                    sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
+                                    // ASR16 $acD (9100 / 9900) -> shared barrel shifter
+                                    ac[op1[11]] <= bsh_res;
+                                    sr          <= update_sr40(sr, bsh_res, 1'b0, 1'b0);
                                 end else if ((op1 & 16'hF700) == 16'hB100) begin
                                     // TST $acR (B100 / B900)
                                     sr <= update_sr40(sr, ac[op1[11]], 1'b0, 1'b0);
@@ -2285,10 +2331,9 @@ module flipper_dsp_core (
                                     // Fxxx: LSL16(F0/F1), MADD(F2/F3), LSR16(F4/F5), MSUB(F6/F7), ADDPAXZ(F8..FB), CLRL(FC/FD), MOVPZ(FE/FF)
                                     d_idx = op1[8];
                                     case (op1[11:9])
-                                        3'd0: begin // LSL16
-                                            acc_r = ac[d_idx] << 16;
-                                            ac[d_idx] <= acc_r;
-                                            sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
+                                        3'd0: begin // LSL16 -> shared barrel shifter
+                                            ac[d_idx] <= bsh_res;
+                                            sr        <= update_sr40(sr, bsh_res, 1'b0, 1'b0);
                                         end
                                         3'd1: begin // MADD $axS.l, $axS.h
                                             mul_p = dsp_mul(ax_l[d_idx], ax_h[d_idx], 2'd0, sr);
@@ -2296,10 +2341,9 @@ module flipper_dsp_core (
                                             prod_l <= acc_r[15:0]; prod_m1 <= acc_r[31:16];
                                             prod_h <= {8'd0, acc_r[39:32]}; prod_m2 <= 16'd0;
                                         end
-                                        3'd2: begin // LSR16
-                                            acc_r = ac[d_idx] >> 16;
-                                            ac[d_idx] <= acc_r;
-                                            sr <= update_sr40(sr, acc_r, 1'b0, 1'b0);
+                                        3'd2: begin // LSR16 -> shared barrel shifter
+                                            ac[d_idx] <= bsh_res;
+                                            sr        <= update_sr40(sr, bsh_res, 1'b0, 1'b0);
                                         end
                                         3'd3: begin // MSUB $axS.l, $axS.h
                                             mul_p = dsp_mul(ax_l[d_idx], ax_h[d_idx], 2'd0, sr);
