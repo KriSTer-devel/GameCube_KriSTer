@@ -394,6 +394,7 @@ module gekko_cpu
 
     // Dual-Lane Pipelined PS/FP32 + Iterative FP64 FPU
     logic        fpu_req_valid;
+    logic        fpu_req_is_pipe;
     logic [5:0]  fpu_req_opcd;
     logic [9:0]  fpu_req_xo;
     logic [4:0]  fpu_req_frd, fpu_req_fra, fpu_req_frb, fpu_req_frc;
@@ -1696,6 +1697,7 @@ module gekko_cpu
 
     // Include registered fpu_req_valid in effective scoreboard/busy so back-to-back dependent
     // FPU/FP-store ops in EX see a just-issued pipelined FPU op 1 cycle before u_fpu latches it!
+    wire        fpu_req_hold = fpu_req_valid && fpu_req_is_pipe && !fpu_can_accept_pipe;
     wire [31:0] fpu_pend_eff = fpu_pending_mask | (fpu_req_valid ? (32'd1 << fpu_req_frd) : 32'd0);
     wire        fpu_busy_eff = fpu_pipe_busy || fpu_req_valid;
 
@@ -2791,7 +2793,7 @@ module gekko_cpu
             dc_fill_way <= 1'b0; dc_fill_cancel <= 1'b0; dc_fill_pa <= 32'd0; dc_fill_seen <= 4'd0;
 
             wgp_wr_en   <= 1'b0; wgp_wr_size <= 3'd4; wgp_wr_data <= 32'd0; wgp_flush <= 1'b0;
-            fpu_req_valid <= 1'b0; fpu_req_opcd <= 6'd0; fpu_req_xo <= 10'd0;
+            fpu_req_valid <= 1'b0; fpu_req_is_pipe <= 1'b0; fpu_req_opcd <= 6'd0; fpu_req_xo <= 10'd0;
             fpu_req_frd <= 5'd0; fpu_req_fra <= 5'd0; fpu_req_frb <= 5'd0; fpu_req_frc <= 5'd0;
             fpu_req_rc <= 1'b0; fpu_req_fm <= 8'd0; fpu_req_imm <= 4'd0;
             fpr_wr_en <= 1'b0; fpr_wr_mode <= 2'd0; fpr_wr_idx <= 5'd0; fpr_wr_data <= 64'd0;
@@ -2876,7 +2878,7 @@ module gekko_cpu
             dbg_retired     <= 1'b0;
             wgp_wr_en       <= 1'b0;
             wgp_flush       <= 1'b0;
-            fpu_req_valid   <= 1'b0;
+            if (!fpu_req_hold) fpu_req_valid <= 1'b0;
             fpr_wr_en       <= 1'b0;
             cache_inval_en  <= 1'b0;
             icbi_req_v      <= 1'b0;
@@ -3663,7 +3665,8 @@ module gekko_cpu
                                 end
 
                                 CLS_FPU_SLOW: begin
-                                    fpu_req_valid <= 1'b1;
+                                    fpu_req_valid   <= 1'b1;
+                                    fpu_req_is_pipe <= 1'b0;
                                     fpu_req_opcd  <= mem_fpu_opcd;
                                     fpu_req_xo    <= mem_fpu_xo;
                                     fpu_req_frd   <= mem_dst;
@@ -4684,7 +4687,8 @@ module gekko_cpu
 
                         // Dual-Lane Pipelined PS/FP32 FMA Issue (1-cycle throughput!)
                         if (ex_is_fpu_pipe_eff) begin
-                            fpu_req_valid <= 1'b1;
+                            fpu_req_valid   <= 1'b1;
+                            fpu_req_is_pipe <= 1'b1;
                             fpu_req_opcd  <= ex_opcd;
                             fpu_req_xo    <= ex_xo10;
                             fpu_req_frd   <= ex_rD;

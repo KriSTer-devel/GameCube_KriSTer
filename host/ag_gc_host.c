@@ -1062,6 +1062,9 @@ int main(int argc, char **argv) {
                 if ((uint32_t)got < len) ddr_memset(ddr + dst_pa + got, 0, len - (uint32_t)got);
             }
             __sync_synchronize();
+#if defined(__aarch64__)
+            __asm__ volatile("dsb sy" ::: "memory");
+#endif
             mmio[REG_CTRL] = 3; /* di_done_pulse=1, gc_rst_n=1 */
             mmio[REG_CTRL] = 1;
             di_reads++;

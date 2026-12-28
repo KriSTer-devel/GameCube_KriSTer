@@ -690,7 +690,7 @@ module gekko_l2_cache #(
                         st              <= L2_DI_INVAL;
                     end else if (inv32_pop) begin
                         st <= L2_IDLE;
-                    end else if (!snoop_chk_pend && !l2_upd_pend && !inv32_pending && (di_inv_pend || snoop_ovf_sweep)) begin
+                    end else if (!snoop_chk_pend && !l2_upd_pend && !inv32_pending && pw_all_drained && (di_inv_pend || snoop_ovf_sweep)) begin
                         if (!di_inv_pend && snoop_ovf_sweep) begin
                             snoop_ovf_sweep <= 1'b0;
                             snoop_cnt       <= 6'd0;
@@ -752,19 +752,23 @@ module gekko_l2_cache #(
                 end
 
                 L2_DI_INVAL: begin
-                    if (!di_inv_all_r && di_inv_is_di) begin
-                        di_ic_inval_en   <= 1'b1;
-                        di_ic_inval_addr <= di_inv_pa;
-                    end
-                    if (di_inv_rem <= 20'd1) begin
-                        di_inv_pend   <= 1'b0;
-                        di_inval_done <= di_inv_is_di;
-                        di_inv_is_di  <= 1'b0;
-                        di_inv_all_r  <= 1'b0;
-                        st            <= L2_IDLE;
+                    if (snoop_inval_en && !di_inv_all_r && di_inv_is_di) begin
+                        // Yield 1 cycle so dma_snoop_en owns CPU Port B exclusively (zero dropped L1 snoops)
                     end else begin
-                        di_inv_pa  <= di_inv_pa + 20'd1;
-                        di_inv_rem <= di_inv_rem - 20'd1;
+                        if (!di_inv_all_r && di_inv_is_di) begin
+                            di_ic_inval_en   <= 1'b1;
+                            di_ic_inval_addr <= di_inv_pa;
+                        end
+                        if (di_inv_rem <= 20'd1) begin
+                            di_inv_pend   <= 1'b0;
+                            di_inval_done <= di_inv_is_di;
+                            di_inv_is_di  <= 1'b0;
+                            di_inv_all_r  <= 1'b0;
+                            st            <= L2_IDLE;
+                        end else begin
+                            di_inv_pa  <= di_inv_pa + 20'd1;
+                            di_inv_rem <= di_inv_rem - 20'd1;
+                        end
                     end
                 end
 
