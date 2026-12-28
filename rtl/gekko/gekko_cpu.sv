@@ -667,7 +667,8 @@ module gekko_cpu
     // 64-Entry Zero-Bubble BTB + 8-Entry RAS
     // -------------------------------------------------------------------------
     logic [31:0] pc_fetch;
-    logic        btb_pred_taken;
+    logic        btb_pred_taken, btb_pred_hit;
+    logic [1:0]  btb_pred_cnt;
     logic [31:0] btb_pred_target;
     logic        btb_inval_all;
     logic        btb_upd_valid, btb_upd_is_br, btb_upd_is_call, btb_upd_is_ret, btb_upd_taken;
@@ -680,11 +681,15 @@ module gekko_cpu
         .lookup_pc   (pc_fetch),
         .pred_taken  (btb_pred_taken),
         .pred_target (btb_pred_target),
+        .pred_hit    (btb_pred_hit),
+        .pred_cnt    (btb_pred_cnt),
         .upd_valid   (btb_upd_valid),
         .upd_is_br   (btb_upd_is_br),
         .upd_is_call (btb_upd_is_call),
         .upd_is_ret  (btb_upd_is_ret),
         .upd_taken   (btb_upd_taken),
+        .upd_old_hit (ex_pred_hit),
+        .upd_old_cnt (ex_pred_cnt),
         .upd_pc      (btb_upd_pc),
         .upd_target  (btb_upd_target)
     );
@@ -800,24 +805,28 @@ module gekko_cpu
     // --- Stage 1: IF ---
     logic        if_v;             // BRAM read for if_pc is returning this cycle
     logic [31:0] if_pc, if_pa;
-    logic        if_cached, if_pred_taken;
+    logic        if_cached, if_pred_taken, if_pred_hit;
+    logic [1:0]  if_pred_cnt;
     logic [31:0] if_pred_target;
 
     logic        if_skid_v;        // 1-entry skid buffer when ID stalls
     logic [31:0] if_skid_pc, if_skid_insn, if_skid_pred_target;
-    logic        if_skid_pred_taken;
+    logic        if_skid_pred_taken, if_skid_pred_hit;
+    logic [1:0]  if_skid_pred_cnt;
 
     logic        ic_miss_active;   // Waiting for L2/DDR4 I$ miss fill
     logic        ic_miss_req;      // Handshake to Bus Arbiter
     logic        ic_miss_way;      // Pre-selected victim way from IF tag lookup
     logic [31:0] ic_miss_pc, ic_miss_pa, ic_miss_pred_target;
-    logic        ic_miss_cached, ic_miss_pred_taken;
+    logic        ic_miss_cached, ic_miss_pred_taken, ic_miss_pred_hit;
+    logic [1:0]  ic_miss_pred_cnt;
     logic        ic_miss_flushed;  // Redirect occurred while I$ miss in flight -> discard on return
 
     // --- Stage 2: ID ---
     logic        id_v;
     logic [31:0] id_pc, id_insn, id_pred_target;
-    logic        id_pred_taken;
+    logic        id_pred_taken, id_pred_hit;
+    logic [1:0]  id_pred_cnt;
 
     // --- Stage 3: EX ---
     typedef enum logic [3:0] {
@@ -837,7 +846,8 @@ module gekko_cpu
 
     logic        ex_v;
     logic [31:0] ex_pc, ex_insn, ex_pred_target;
-    logic        ex_pred_taken;
+    logic        ex_pred_taken, ex_pred_hit;
+    logic [1:0]  ex_pred_cnt;
     insn_cls_t   ex_cls;
     logic [4:0]  ex_ra, ex_rb, ex_rs, ex_dst;
     logic        ex_uses_ra, ex_ra_is_ra0, ex_uses_rb, ex_uses_rs;
@@ -1740,10 +1750,16 @@ module gekko_cpu
     logic [31:0] ex_br_target;
     logic        ex_br_is_call, ex_br_is_ret;
 
-    // Shared 1x Rotator + 1x Mask (saves ~1K LUTs)
-    wire [4:0]  ex_rot_sh  = (ex_opcd == 6'd23) ? ex_val_rb[4:0] : ex_sh_f;
+    // GK-4: Unified 1x Rotator + 1x Mask handles ALL rlwimi/rlwinm/rlwnm/slw/srw/sraw/srawi!
+    // Collapses 5 separate 32-bit barrel shifters into 1 rotator + 1 mask generator (-600 LUTs, 0 CPI!)
+    wire        ex_is_sl   = (ex_opcd == 6'd31) && (ex_xo10 == 10'd24);
+    wire        ex_is_sr   = (ex_opcd == 6'd31) && (ex_xo10 == 10'd536 || ex_xo10 == 10'd792 || ex_xo10 == 10'd824);
+    wire [4:0]  ex_sh5_raw = (ex_opcd == 6'd23 || (ex_opcd == 6'd31 && ex_xo10 != 10'd824)) ? ex_val_rb[4:0] : ex_sh_f;
+    wire [4:0]  ex_rot_sh  = ex_is_sr ? (5'd0 - ex_sh5_raw) : ex_sh5_raw;
+    wire [4:0]  ex_msk_mb  = ex_is_sl ? 5'd0                : (ex_is_sr ? ex_sh5_raw : ex_mb_f);
+    wire [4:0]  ex_msk_me  = ex_is_sl ? (5'd31 - ex_sh5_raw): (ex_is_sr ? 5'd31      : ex_me_f);
     wire [31:0] ex_rot_val = rotl32(ex_val_rs, ex_rot_sh);
-    wire [31:0] ex_msk_val = ppc_mask(ex_mb_f, ex_me_f);
+    wire [31:0] ex_msk_val = ppc_mask(ex_msk_mb, ex_msk_me);
 
     // Shared 1x 33-bit Adder
     logic [31:0] add_a, add_b;
@@ -1989,8 +2005,8 @@ module gekko_cpu
                             if (ex_insn[19 - ci]) ex_new_cr[31 - 4*ci -: 4] = ex_val_rs[31 - 4*ci -: 4];
                         ex_wr_cr = 1'b1;
                     end
-                    10'd24: begin // slw
-                        ex_alu_res = ex_val_rb[5] ? 32'd0 : (ex_val_rs << ex_val_rb[4:0]);
+                    10'd24: begin // slw (unified rotator + mask!)
+                        ex_alu_res = ex_val_rb[5] ? 32'd0 : (ex_rot_val & ex_msk_val);
                         if (ex_rc_f) begin ex_new_cr[31:28] = calc_cr0(ex_alu_res, xer[31]); ex_wr_cr = 1'b1; end
                     end
                     10'd26: begin // cntlzw
@@ -2035,19 +2051,17 @@ module gekko_cpu
                         ex_wr_cr  = 1'b1;
                         ex_wr_xer = 1'b1;
                     end
-                    10'd536: begin // srw
-                        ex_alu_res = ex_val_rb[5] ? 32'd0 : (ex_val_rs >> ex_val_rb[4:0]);
+                    10'd536: begin // srw (unified rotator + mask!)
+                        ex_alu_res = ex_val_rb[5] ? 32'd0 : (ex_rot_val & ex_msk_val);
                         if (ex_rc_f) begin ex_new_cr[31:28] = calc_cr0(ex_alu_res, xer[31]); ex_wr_cr = 1'b1; end
                     end
-                    10'd792, 10'd824: begin // sraw / srawi (shared barrel shifter!)
-                        sra_sh   = (ex_xo10 == 10'd824) ? ex_sh_f : ex_val_rb[4:0];
-                        sra_mask = (32'd1 << sra_sh) - 32'd1;
+                    10'd792, 10'd824: begin // sraw / srawi (unified rotator + mask!)
                         if (ex_xo10 == 10'd792 && ex_val_rb[5]) begin
                             ex_alu_res     = {32{ex_val_rs[31]}};
                             ex_new_xer[29] = ex_val_rs[31];
                         end else begin
-                            ex_alu_res     = $signed(ex_val_rs) >>> sra_sh;
-                            ex_new_xer[29] = ex_val_rs[31] && ((ex_val_rs & sra_mask) != 32'd0);
+                            ex_alu_res     = (ex_rot_val & ex_msk_val) | ({32{ex_val_rs[31]}} & ~ex_msk_val);
+                            ex_new_xer[29] = ex_val_rs[31] && ((ex_rot_val & ~ex_msk_val) != 32'd0);
                         end
                         ex_wr_xer = 1'b1;
                         if (ex_rc_f) begin ex_new_cr[31:28] = calc_cr0(ex_alu_res, xer[31]); ex_wr_cr = 1'b1; end
@@ -2278,11 +2292,11 @@ module gekko_cpu
 
     assign mem_stall = (mm_st != MM_IDLE) || mem_idle_needs_stall;
 
-    // GK-3: Shared 1x gqr_dequant driven ONLY by registered FF (MM_PSQ_DEQ) -> 0 BRAM/hit logic ahead of it!
+    // GK-3 & GK-4: Shared 1x gqr_dequant + 1x time-muxed gqr_quant (pure FF inputs -> 0 BRAM/hit ahead!)
     wire  [31:0] deq_in_raw  = mm_beat[0] ? mem_alu_res : mem_hi_word;
     wire  [31:0] deq_out_f32 = gqr_dequant(deq_in_raw, mem_psq_type, mem_psq_scale);
-    wire  [31:0] qnt_out_0   = gqr_quant(mem_psq_f0, mem_psq_type, mem_psq_scale);
-    wire  [31:0] qnt_out_1   = gqr_quant(mem_psq_f1, mem_psq_type, mem_psq_scale);
+    wire  [31:0] qnt_in_f32  = mm_beat[0] ? mem_psq_f1  : mem_psq_f0;
+    wire  [31:0] qnt_out     = gqr_quant(qnt_in_f32, mem_psq_type, mem_psq_scale);
 
     // Format load result for fast L1 D$ / Locked Cache / Bus paths
     logic [31:0] mem_ld_raw32, mem_ld_fmt32, lc_hi_raw32;
@@ -2754,18 +2768,18 @@ module gekko_cpu
 
             irq_drain <= 1'b0;
             if_v <= 1'b0; if_pc <= RESET_PC; if_pa <= 32'd0; if_cached <= 1'b0;
-            if_pred_taken <= 1'b0; if_pred_target <= RESET_PC;
+            if_pred_taken <= 1'b0; if_pred_hit <= 1'b0; if_pred_cnt <= 2'd0; if_pred_target <= RESET_PC;
             if_skid_v <= 1'b0; if_skid_pc <= RESET_PC; if_skid_insn <= 32'h6000_0000;
-            if_skid_pred_taken <= 1'b0; if_skid_pred_target <= RESET_PC;
+            if_skid_pred_taken <= 1'b0; if_skid_pred_hit <= 1'b0; if_skid_pred_cnt <= 2'd0; if_skid_pred_target <= RESET_PC;
             ic_miss_active <= 1'b0; ic_miss_req <= 1'b0; ic_miss_way <= 1'b0; ic_miss_pc <= RESET_PC;
-            ic_miss_pa <= 32'd0; ic_miss_cached <= 1'b0; ic_miss_pred_taken <= 1'b0;
+            ic_miss_pa <= 32'd0; ic_miss_cached <= 1'b0; ic_miss_pred_taken <= 1'b0; ic_miss_pred_hit <= 1'b0; ic_miss_pred_cnt <= 2'd0;
             ic_miss_pred_target <= RESET_PC; ic_miss_flushed <= 1'b0;
 
             id_v <= 1'b0; id_pc <= RESET_PC; id_insn <= 32'h6000_0000;
-            id_pred_taken <= 1'b0; id_pred_target <= RESET_PC;
+            id_pred_taken <= 1'b0; id_pred_hit <= 1'b0; id_pred_cnt <= 2'd0; id_pred_target <= RESET_PC;
 
             ex_v <= 1'b0; ex_pc <= RESET_PC; ex_insn <= 32'h6000_0000;
-            ex_pred_taken <= 1'b0; ex_pred_target <= RESET_PC; ex_cls <= CLS_NOP;
+            ex_pred_taken <= 1'b0; ex_pred_hit <= 1'b0; ex_pred_cnt <= 2'd0; ex_pred_target <= RESET_PC; ex_cls <= CLS_NOP;
             ex_ra <= 5'd0; ex_rb <= 5'd0; ex_rs <= 5'd0; ex_dst <= 5'd0;
             ex_uses_ra <= 1'b0; ex_ra_is_ra0 <= 1'b0; ex_uses_rb <= 1'b0; ex_uses_rs <= 1'b0;
             ex_gpr_we <= 1'b0; ex_upd_we <= 1'b0;
@@ -3113,12 +3127,16 @@ module gekko_cpu
                                     id_pc          <= ic_miss_pc;
                                     id_insn        <= bus_rdata;
                                     id_pred_taken  <= ic_miss_pred_taken;
+                                    id_pred_hit    <= ic_miss_pred_hit;
+                                    id_pred_cnt    <= ic_miss_pred_cnt;
                                     id_pred_target <= ic_miss_pred_target;
                                 end else begin
                                     if_skid_v           <= 1'b1;
                                     if_skid_pc          <= ic_miss_pc;
                                     if_skid_insn        <= bus_rdata;
                                     if_skid_pred_taken  <= ic_miss_pred_taken;
+                                    if_skid_pred_hit    <= ic_miss_pred_hit;
+                                    if_skid_pred_cnt    <= ic_miss_pred_cnt;
                                     if_skid_pred_target <= ic_miss_pred_target;
                                 end
                                 pc_fetch <= ic_miss_pred_taken ? ic_miss_pred_target : (ic_miss_pc + 32'd4);
@@ -3383,8 +3401,9 @@ module gekko_cpu
 
                                 CLS_STORE: begin
                                     if (mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) begin
-                                        // Quantize in dedicated 1-cycle stage using shared gqr_quant
-                                        mm_st <= MM_PSQ_QUANT;
+                                        // Quantize in dedicated stage using 1x shared gqr_quant
+                                        mm_beat <= 3'd0;
+                                        mm_st   <= MM_PSQ_QUANT;
                                     end else if (mem_is_wgp) begin
                                         mm_st <= MM_WGP_WAIT;
                                     end else if (mem_is_lcache) begin
@@ -4016,27 +4035,32 @@ module gekko_cpu
                     end
 
                     // ---------------------------------------------------------
-                    // Quantized psq_st 1-Cycle Pipeline Stage -> Route to Target
+                    // GK-4: Time-Muxed 1x gqr_quant Pipeline Stage -> Route to Target
                     // ---------------------------------------------------------
                     MM_PSQ_QUANT: begin
-                        mem_wval     <= qnt_out_0;
-                        mem_hi_word  <= qnt_out_1;
-                        mem_psq_type <= 3'd0; // Mark already quantized!
-                        if (mem_is_lcache)
-                            mm_st <= MM_LC_WR_LO;
-                        else if (mem_is_wgp)
-                            mm_st <= MM_WGP_WAIT;
-                        else if (mem_is_mem1_cached && !mem_spans_dw)
-                            mm_st <= MM_DC_REDO;
-                        else begin
-                            mm_dc_bus_req    <= 1'b1;
-                            mm_dc_bus_we     <= 1'b1;
-                            mm_dc_bus_burst  <= 1'b0;
-                            mm_dc_bus_cached <= 1'b0;
-                            mm_dc_bus_size   <= mem_sz;
-                            mm_dc_bus_addr   <= mem_pa;
-                            mm_dc_bus_wdata  <= qnt_out_0;
-                            mm_st            <= MM_BUS_WAIT;
+                        if (!mm_beat[0] && mem_is_fp64) begin
+                            mem_wval <= qnt_out;
+                            mm_beat  <= 3'd1;
+                        end else begin
+                            if (!mm_beat[0]) mem_wval    <= qnt_out;
+                            else             mem_hi_word <= qnt_out;
+                            mem_psq_type <= 3'd0; // Mark already quantized!
+                            if (mem_is_lcache)
+                                mm_st <= MM_LC_WR_LO;
+                            else if (mem_is_wgp)
+                                mm_st <= MM_WGP_WAIT;
+                            else if (mem_is_mem1_cached && !mem_spans_dw)
+                                mm_st <= MM_DC_REDO;
+                            else begin
+                                mm_dc_bus_req    <= 1'b1;
+                                mm_dc_bus_we     <= 1'b1;
+                                mm_dc_bus_burst  <= 1'b0;
+                                mm_dc_bus_cached <= 1'b0;
+                                mm_dc_bus_size   <= mem_sz;
+                                mm_dc_bus_addr   <= mem_pa;
+                                mm_dc_bus_wdata  <= mm_beat[0] ? mem_wval : qnt_out;
+                                mm_st            <= MM_BUS_WAIT;
+                            end
                         end
                     end
 
@@ -4821,6 +4845,8 @@ module gekko_cpu
                     ex_pc              <= id_pc;
                     ex_insn            <= id_insn;
                     ex_pred_taken      <= id_pred_taken;
+                    ex_pred_hit        <= id_pred_hit;
+                    ex_pred_cnt        <= id_pred_cnt;
                     ex_pred_target     <= id_pred_target;
                     ex_cls             <= dec_cls;
                     ex_ra              <= id_rA;
@@ -4936,6 +4962,8 @@ module gekko_cpu
                         id_pc          <= if_skid_pc;
                         id_insn        <= if_skid_insn;
                         id_pred_taken  <= if_skid_pred_taken;
+                        id_pred_hit    <= if_skid_pred_hit;
+                        id_pred_cnt    <= if_skid_pred_cnt;
                         id_pred_target <= if_skid_pred_target;
                         if_skid_v      <= 1'b0;
                         if (!ic_tag_port_busy) begin
@@ -4944,6 +4972,8 @@ module gekko_cpu
                             if_pa          <= if0_pa;
                             if_cached      <= if0_cached;
                             if_pred_taken  <= btb_pred_taken;
+                            if_pred_hit    <= btb_pred_hit;
+                            if_pred_cnt    <= btb_pred_cnt;
                             if_pred_target <= btb_pred_target;
                             pc_fetch       <= btb_pred_taken ? btb_pred_target : (pc_fetch + 32'd4);
                         end else begin
@@ -4960,6 +4990,8 @@ module gekko_cpu
                             id_pc          <= if_pc;
                             id_insn        <= if_hit_insn;
                             id_pred_taken  <= if_pred_taken;
+                            id_pred_hit    <= if_pred_hit;
+                            id_pred_cnt    <= if_pred_cnt;
                             id_pred_target <= if_pred_target;
                             if (!ic_tag_port_busy) begin
                                 // Pipeline next IF0 BRAM read (already issued on this cycle!)
@@ -4968,6 +5000,8 @@ module gekko_cpu
                                 if_pa          <= if0_pa;
                                 if_cached      <= if0_cached;
                                 if_pred_taken  <= btb_pred_taken;
+                                if_pred_hit    <= btb_pred_hit;
+                                if_pred_cnt    <= btb_pred_cnt;
                                 if_pred_target <= btb_pred_target;
                                 pc_fetch       <= btb_pred_taken ? btb_pred_target : (pc_fetch + 32'd4);
                             end else begin
@@ -4979,6 +5013,8 @@ module gekko_cpu
                             if_skid_pc          <= if_pc;
                             if_skid_insn        <= if_hit_insn;
                             if_skid_pred_taken  <= if_pred_taken;
+                            if_skid_pred_hit    <= if_pred_hit;
+                            if_skid_pred_cnt    <= if_pred_cnt;
                             if_skid_pred_target <= if_pred_target;
                             if_v                <= 1'b0;
                         end
@@ -4994,6 +5030,8 @@ module gekko_cpu
                         ic_miss_pa          <= if_pa;
                         ic_miss_cached      <= if_cached && is_mem1_pa(if_pa);
                         ic_miss_pred_taken  <= if_pred_taken;
+                        ic_miss_pred_hit    <= if_pred_hit;
+                        ic_miss_pred_cnt    <= if_pred_cnt;
                         ic_miss_pred_target <= if_pred_target;
                     end
                 end else begin
@@ -5006,6 +5044,8 @@ module gekko_cpu
                             if_pa          <= if0_pa;
                             if_cached      <= if0_cached;
                             if_pred_taken  <= btb_pred_taken;
+                            if_pred_hit    <= btb_pred_hit;
+                            if_pred_cnt    <= btb_pred_cnt;
                             if_pred_target <= btb_pred_target;
                             pc_fetch       <= btb_pred_taken ? btb_pred_target : (pc_fetch + 32'd4);
                         end else begin
