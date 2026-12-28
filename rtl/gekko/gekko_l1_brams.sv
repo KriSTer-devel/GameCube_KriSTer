@@ -50,20 +50,26 @@ module gekko_l1_data_sdp_bram (
     end
 endmodule
 
-// 512 x 11-bit True Dual-Port Tag BRAM (1 x RAMB18E2 per way; NO distributed LUTRAM!)
-// Port A: CPU lookup / fill tag write. Port B: Snoop / DI range invalidation / icbi tag check.
+// 512 x 18-bit True Dual-Port Tag+Epoch BRAM (1 x RAMB18E2 per way; NO distributed LUTRAM!)
+// Word format: {epoch[6:0], tag[10:0]} — epoch==0 is always invalid; active epochs are 1..127.
+// Port A: CPU lookup / fill tag+epoch write / snoop & CPU invalidation / wrap scrub.
+// Port B: Snoop / DI range invalidation / icbi tag+epoch check.
 module gekko_l1_tag_tdp_bram (
     input  logic        clk,
     input  logic        a_en,
     input  logic        a_we,
     input  logic [8:0]  a_addr,
-    input  logic [10:0] a_wdata,
-    output logic [10:0] a_rdata,
+    input  logic [17:0] a_wdata,
+    output logic [17:0] a_rdata,
     input  logic        b_en,
     input  logic [8:0]  b_addr,
-    output logic [10:0] b_rdata
+    output logic [17:0] b_rdata
 );
-    (* ram_style = "block" *) logic [10:0] mem [0:511];
+    (* ram_style = "block" *) logic [17:0] mem [0:511];
+    integer ti;
+    initial begin
+        for (ti = 0; ti < 512; ti = ti + 1) mem[ti] = 18'd0;
+    end
     always_ff @(posedge clk) begin
         if (a_en) begin
             if (a_we) mem[a_addr] <= a_wdata;
