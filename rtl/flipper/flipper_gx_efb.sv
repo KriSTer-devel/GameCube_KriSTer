@@ -677,11 +677,7 @@ module flipper_gx_efb
     wire         be_wants_uram = bl_s2_v;
     assign efb_busy   = (st != ST_IDLE) || (meta_cnt != 5'd0) || bl_s1_v || bl_s2_v;
     assign dbg_efb_st = st[4:0];
-<<<<<<< ours
-    assign tri_ready  = (st == ST_IDLE) && (meta_cnt == 5'd0) && !bl_s1_v && !bl_s2_v && !copy_start && !(cpu_efb_req && cpu_efb_we);
-=======
-    assign tri_ready  = (st == ST_IDLE) && (meta_cnt == 4'd0) && !bl_s1_v && !bl_s2_v && !copy_start && !cpu_efb_req;
->>>>>>> theirs
+    assign tri_ready  = (st == ST_IDLE) && (meta_cnt == 5'd0) && !bl_s1_v && !bl_s2_v && !copy_start && !cpu_efb_req;
 
     // -------------------------------------------------------------------------
     // Datapath Registers (Reset-free so Vivado packs DSP48E2 AREG/BREG/MREG/PREG with 0 DPIR-2!)
@@ -1000,46 +996,6 @@ module flipper_gx_efb
     wire [9:0]  cx_p_c         = cpu_efb_addr[11:2];
     wire [9:0]  cy_p_c         = cpu_efb_addr[21:12];
     wire        is_z_p_c       = cpu_efb_addr[22];
-<<<<<<< ours
-    // B9-1: Independent 4-cycle Port-B CPU EFB Peek micro-FSM (100% hazard-free)
-    logic [1:0] peek_st; // 0=IDLE, 1=W1, 2=W2, 3=W3
-    logic       peek_is_z_lat;
-    logic       peek_meta_haz;
-    always_comb begin
-        peek_meta_haz = 1'b0;
-        if (meta_cnt != 5'd0) begin
-            for (int mk = 0; mk < 16; mk = mk + 1) begin
-                if ((meta_px[mk] == cx_p_c) && (meta_py[mk] == cy_p_c))
-                    peek_meta_haz = 1'b1;
-            end
-        end
-    end
-    wire peek_uram_wr_r = (|b_we_lo_r[0]) || (|b_we_lo_r[1]) || (|b_we_lo_r[2]) || (|b_we_lo_r[3]) ||
-                          (|b_we_hi_r[0]) || (|b_we_hi_r[1]) || (|b_we_hi_r[2]) || (|b_we_hi_r[3]);
-    wire peek_be_haz = peek_meta_haz ||
-                       (bl_s1_v && (bl_px == cx_p_c) && (bl_py == cy_p_c)) ||
-                       (bl_s2_v && (bl2_px == cx_p_c) && (bl2_py == cy_p_c)) ||
-                       (uram_en && (uram_wr_color || uram_wr_z) && (uram_wr_all4 || ((uram_x == cx_p_c) && (uram_y == cy_p_c)))) ||
-                       (peek_uram_wr_r && (uram_addr_r == pk_bank_addr));
-    wire peek_oob_c  = (cx_p_c >= 10'd640) || (cy_p_c >= 10'd528);
-    wire peek_out_bb = (cx_p_c < min_x) || (cx_p_c > max_x) || (cy_p_c < min_y) || (cy_p_c > max_y);
-    wire peek_st_ro  = (st == ST_IDLE) ||
-                       (st == ST_TRI_AREA) || (st == ST_TRI_SETUP) || (st == ST_TRI_SETUP2) || (st == ST_TRI_SETUP2B) ||
-                       (st == ST_TRI_RCP1) || (st == ST_TRI_RCP2) || (st == ST_TRI_ZPLANE1) || (st == ST_TRI_ZPLANE1B) ||
-                       (st == ST_TRI_ZPLANE2) || (st == ST_TRI_ZPLANE2B) ||
-                       ((st == ST_TRI_RUN) && peek_out_bb) ||
-                       (!c_clear && (
-                           st == ST_COPY_BURST || st == ST_COPY_BURST_WAIT ||
-                           st == ST_COPY_YS_PREP || st == ST_COPY_YS_LOAD || st == ST_COPY_YS_EMIT ||
-                           st == ST_COPY_FLUSH || st == ST_TCOPY_TILE ||
-                           st == ST_COPY_RD0 || st == ST_COPY_RD1 || st == ST_COPY_W0 ||
-                           st == ST_COPY_CAP0 || st == ST_COPY_CAP1 ||
-                           st == ST_COPY_BRD0 || st == ST_COPY_BRD1 || st == ST_COPY_BW0 ||
-                           st == ST_COPY_BCAP0 || st == ST_COPY_BCAP1 ||
-                           st == ST_COPY_PACK_DMA || st == ST_COPY_DMA_WAIT));
-    wire peek_safe_c = peek_oob_c || (!peek_be_haz && peek_st_ro);
-=======
->>>>>>> theirs
 
     wire        tc_8bpp_c  = (c_tex_fmt == 4'h1) || (c_tex_fmt == 4'h2) ||
                              (c_tex_fmt == 4'h7) || (c_tex_fmt == 4'h8) ||
