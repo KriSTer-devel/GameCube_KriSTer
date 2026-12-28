@@ -17,35 +17,19 @@ module efb_uram_bank #(
     input  logic [8:0]  we,     // 9 byte-write enables for 72-bit word
     input  logic [14:0] addr,
     input  logic [71:0] wdata,
-    output logic [71:0] rdata,
-    // Port B: Read-only CPU EFB peek port (B9-1, uses idle URAM288 Port B -> 0 extra URAM!)
-    input  logic        en_b,
-    input  logic [14:0] addr_b,
-    output logic [71:0] rdata_b
+    output logic [71:0] rdata
 );
     (* ram_style = "ultra", cascade_height = 1 *) logic [71:0] mem [0:DEPTH-1];
-    logic [71:0] rd_stage0, rd_b_stage0;
+    logic [71:0] rd_stage0;
 
-    // Native URAM288 True Dual-Port NO_CHANGE with matched CE on rd_stage0 & rdata for 100% OREG_A absorption!
-    // ST_COPY_BURST / ST_COPY_YS_LOAD (copy_src_x[1:0]==0) read all 4 banks on even cycles (we==0)
-    // and clear the same x_group on odd cycles (we!=0), where NO_CHANGE holds rd_stage0 intact.
+    // Native URAM288 READ_FIRST with matched CE on rd_stage0 & rdata for 100% OREG_A absorption!
     always_ff @(posedge clk) begin
         if (en) begin
-            if (|we) begin
-                for (int b = 0; b < 9; b++) begin
-                    if (we[b]) mem[addr][b*8 +: 8] <= wdata[b*8 +: 8];
-                end
-            end else begin
-                rd_stage0 <= mem[addr];
+            for (int b = 0; b < 9; b++) begin
+                if (we[b]) mem[addr][b*8 +: 8] <= wdata[b*8 +: 8];
             end
-            rdata <= rd_stage0;
-        end
-    end
-    // Port B: Read-only with matched 2-stage OREG_B absorption
-    always_ff @(posedge clk) begin
-        if (en_b) begin
-            rd_b_stage0 <= mem[addr_b];
-            rdata_b     <= rd_b_stage0;
+            rd_stage0 <= mem[addr];
+            rdata     <= rd_stage0;
         end
     end
 endmodule
@@ -365,54 +349,21 @@ module flipper_gx_efb
         end
     end
 
-    // B9-1: Port-B CPU EFB Peek address pipeline (exact mirror of Port-A y_div3/row_sub)
-    wire [9:0]  pk_x_c        = cpu_efb_addr[11:2];
-    wire [9:0]  pk_y_raw      = cpu_efb_addr[21:12];
-    wire [9:0]  pk_y_c        = (pk_y_raw >= 10'd528) ? 10'd527 : pk_y_raw;
-    wire [1:0]  pk_bank_sel   = pk_x_c[1:0];
-    wire [7:0]  pk_x_group    = (pk_x_c >= 10'd640) ? 8'd159 : pk_x_c[9:2];
-    wire [12:0] pk_y_mul5     = {3'd0, pk_y_c} + {1'b0, pk_y_c, 2'd0};
-    wire [11:0] pk_y_mul3     = {2'd0, pk_y_c} + {1'b0, pk_y_c, 1'b0};
-    wire [16:0] pk_y_mul85    = {4'd0, pk_y_mul5} + {pk_y_mul5, 4'd0};
-    wire [19:0] pk_y_mul683   = {pk_y_mul85, 3'd0} + {8'd0, pk_y_mul3};
-    wire [7:0]  pk_y_div3     = pk_y_mul683[18:11];
-    wire [1:0]  pk_row_sub    = pk_y_c[1:0] + pk_y_div3[1:0];
-    wire [9:0]  pk_addr_hi    = {pk_y_div3, 2'b00} + {2'b00, pk_y_div3} + {7'd0, pk_x_group[7:5]};
-    wire [14:0] pk_bank_addr  = {pk_addr_hi, pk_x_group[4:0]};
-    (* SHREG_EXTRACT = "no" *) logic [14:0] pk_addr_r;
-    (* SHREG_EXTRACT = "no" *) logic [1:0]  pk_bank_r, pk_bank_d1, pk_bank_d2;
-    (* SHREG_EXTRACT = "no" *) logic [1:0]  pk_sub_r,  pk_sub_d1,  pk_sub_d2;
-    always_ff @(posedge clk) begin
-        pk_addr_r  <= pk_bank_addr;
-        pk_bank_r  <= pk_bank_sel; pk_bank_d1 <= pk_bank_r; pk_bank_d2 <= pk_bank_d1;
-        pk_sub_r   <= pk_row_sub;  pk_sub_d1  <= pk_sub_r;  pk_sub_d2  <= pk_sub_d1;
-    end
-
-    logic [71:0] bank_rd_lo [0:3], bank_rd_b_lo [0:3];
-    logic [71:0] bank_rd_hi [0:3], bank_rd_b_hi [0:3];
+    logic [71:0] bank_rd_lo [0:3];
+    logic [71:0] bank_rd_hi [0:3];
     genvar gi;
     generate
         for (gi = 0; gi < 4; gi = gi + 1) begin : gen_efb_bank
             efb_uram_bank #(.DEPTH(28672)) u_lo (
                 .clk(clk), .en(1'b1), .we(b_we_lo_r[gi]),
-                .addr(uram_addr_r), .wdata(uram_wr_lo_r), .rdata(bank_rd_lo[gi]),
-                .en_b(1'b1), .addr_b(pk_addr_r), .rdata_b(bank_rd_b_lo[gi])
+                .addr(uram_addr_r), .wdata(uram_wr_lo_r), .rdata(bank_rd_lo[gi])
             );
             efb_uram_bank #(.DEPTH(28672)) u_hi (
                 .clk(clk), .en(1'b1), .we(b_we_hi_r[gi]),
-                .addr(uram_addr_r), .wdata(uram_wr_hi_r), .rdata(bank_rd_hi[gi]),
-                .en_b(1'b1), .addr_b(pk_addr_r), .rdata_b(bank_rd_b_hi[gi])
+                .addr(uram_addr_r), .wdata(uram_wr_hi_r), .rdata(bank_rd_hi[gi])
             );
         end
     endgenerate
-
-    // Port-B unpack (color + Z24)
-    wire [143:0] pk_w144   = {bank_rd_b_hi[pk_bank_d2], bank_rd_b_lo[pk_bank_d2]};
-    wire [47:0]  pk_pix48  = (pk_sub_d2 == 2'd0) ? pk_w144[47:0] : (pk_sub_d2 == 2'd1) ? pk_w144[95:48] : pk_w144[143:96];
-    wire [23:0]  pk_col24  = pk_pix48[23:0];
-    wire [23:0]  pk_z24    = pk_pix48[47:24];
-    wire [23:0]  pk_rgb24  = is_rgba6 ? {pk_col24[23:18], pk_col24[23:22], pk_col24[17:12], pk_col24[17:16], pk_col24[11:6], pk_col24[11:10]} : pk_col24;
-    wire [7:0]   pk_alpha8 = is_rgba6 ? {pk_col24[5:0], pk_col24[5:4]} : 8'hFF;
 
     (* SHREG_EXTRACT = "no" *) logic [1:0] bank_d1, bank_d2, sub_d1, sub_d2;
     always_ff @(posedge clk) begin
@@ -726,7 +677,7 @@ module flipper_gx_efb
     wire         be_wants_uram = bl_s2_v;
     assign efb_busy   = (st != ST_IDLE) || (meta_cnt != 4'd0) || bl_s1_v || bl_s2_v;
     assign dbg_efb_st = st[4:0];
-    assign tri_ready  = (st == ST_IDLE) && (meta_cnt == 4'd0) && !bl_s1_v && !bl_s2_v && !copy_start && !(cpu_efb_req && cpu_efb_we);
+    assign tri_ready  = (st == ST_IDLE) && (meta_cnt == 4'd0) && !bl_s1_v && !bl_s2_v && !copy_start && !cpu_efb_req;
 
     // -------------------------------------------------------------------------
     // Datapath Registers (Reset-free so Vivado packs DSP48E2 AREG/BREG/MREG/PREG with 0 DPIR-2!)
@@ -1045,43 +996,6 @@ module flipper_gx_efb
     wire [9:0]  cx_p_c         = cpu_efb_addr[11:2];
     wire [9:0]  cy_p_c         = cpu_efb_addr[21:12];
     wire        is_z_p_c       = cpu_efb_addr[22];
-    // B9-1: Independent 4-cycle Port-B CPU EFB Peek micro-FSM (100% hazard-free)
-    logic [1:0] peek_st; // 0=IDLE, 1=W1, 2=W2, 3=W3
-    logic       peek_is_z_lat;
-    logic       peek_meta_haz;
-    always_comb begin
-        peek_meta_haz = 1'b0;
-        if (meta_cnt != 4'd0) begin
-            for (int mk = 0; mk < 8; mk = mk + 1) begin
-                if ((meta_px[mk] == cx_p_c) && (meta_py[mk] == cy_p_c))
-                    peek_meta_haz = 1'b1;
-            end
-        end
-    end
-    wire peek_uram_wr_r = (|b_we_lo_r[0]) || (|b_we_lo_r[1]) || (|b_we_lo_r[2]) || (|b_we_lo_r[3]) ||
-                          (|b_we_hi_r[0]) || (|b_we_hi_r[1]) || (|b_we_hi_r[2]) || (|b_we_hi_r[3]);
-    wire peek_be_haz = peek_meta_haz ||
-                       (bl_s1_v && (bl_px == cx_p_c) && (bl_py == cy_p_c)) ||
-                       (bl_s2_v && (bl2_px == cx_p_c) && (bl2_py == cy_p_c)) ||
-                       (uram_en && (uram_wr_color || uram_wr_z) && (uram_wr_all4 || ((uram_x == cx_p_c) && (uram_y == cy_p_c)))) ||
-                       (peek_uram_wr_r && (uram_addr_r == pk_bank_addr));
-    wire peek_oob_c  = (cx_p_c >= 10'd640) || (cy_p_c >= 10'd528);
-    wire peek_out_bb = (cx_p_c < min_x) || (cx_p_c > max_x) || (cy_p_c < min_y) || (cy_p_c > max_y);
-    wire peek_st_ro  = (st == ST_IDLE) ||
-                       (st == ST_TRI_AREA) || (st == ST_TRI_SETUP) || (st == ST_TRI_SETUP2) || (st == ST_TRI_SETUP2B) ||
-                       (st == ST_TRI_RCP1) || (st == ST_TRI_RCP2) || (st == ST_TRI_ZPLANE1) || (st == ST_TRI_ZPLANE1B) ||
-                       (st == ST_TRI_ZPLANE2) || (st == ST_TRI_ZPLANE2B) ||
-                       ((st == ST_TRI_RUN) && peek_out_bb) ||
-                       (!c_clear && (
-                           st == ST_COPY_BURST || st == ST_COPY_BURST_WAIT ||
-                           st == ST_COPY_YS_PREP || st == ST_COPY_YS_LOAD || st == ST_COPY_YS_EMIT ||
-                           st == ST_COPY_FLUSH || st == ST_TCOPY_TILE ||
-                           st == ST_COPY_RD0 || st == ST_COPY_RD1 || st == ST_COPY_W0 ||
-                           st == ST_COPY_CAP0 || st == ST_COPY_CAP1 ||
-                           st == ST_COPY_BRD0 || st == ST_COPY_BRD1 || st == ST_COPY_BW0 ||
-                           st == ST_COPY_BCAP0 || st == ST_COPY_BCAP1 ||
-                           st == ST_COPY_PACK_DMA || st == ST_COPY_DMA_WAIT));
-    wire peek_safe_c = peek_oob_c || (!peek_be_haz && peek_st_ro);
 
     wire        tc_8bpp_c  = (c_tex_fmt == 4'h1) || (c_tex_fmt == 4'h2) ||
                              (c_tex_fmt == 4'h7) || (c_tex_fmt == 4'h8) ||
@@ -1112,8 +1026,6 @@ module flipper_gx_efb
             tev_pix_valid      <= 1'b0;
             dma_req            <= 1'b0; dma_we <= 1'b0; dma_burst <= 1'b0;
             cpu_efb_ready      <= 1'b0;
-            peek_st            <= 2'd0;
-            peek_is_z_lat      <= 1'b0;
             tri_is_persp       <= 1'b0;
             area_neg_r         <= 1'b0;
             scan_done          <= 1'b0;
@@ -1153,25 +1065,6 @@ module flipper_gx_efb
             uram_wr_z     <= 1'b0;
             tev_pix_valid <= 1'b0;
             cpu_efb_ready <= 1'b0;
-            // B9-1: Independent Port-B CPU EFB Peek micro-FSM (runs concurrently with triangles & read-only copies!)
-            case (peek_st)
-                2'd0: begin
-                    if (cpu_efb_req && !cpu_efb_we && !cpu_efb_ready && peek_safe_c) begin
-                        if (peek_oob_c) begin
-                            cpu_efb_ready <= 1'b1;
-                        end else begin
-                            peek_is_z_lat <= is_z_p_c;
-                            peek_st       <= 2'd1;
-                        end
-                    end
-                end
-                2'd1: peek_st <= 2'd2;
-                2'd2: peek_st <= 2'd3;
-                2'd3: begin
-                    cpu_efb_ready <= 1'b1;
-                    peek_st       <= 2'd0;
-                end
-            endcase
 
             // Retire completed pipelined DMA bursts asynchronously while next chunk reads URAM
             if (dma_req && dma_ready &&
@@ -1206,7 +1099,7 @@ module flipper_gx_efb
                         else if (copy_dst_addr != 25'd0) st <= ST_TCOPY_TILE;
                         else if (copy_clear)             st <= ST_CLEAR_ONLY;
                         else                             st <= ST_IDLE;
-                    end else if (cpu_efb_req && cpu_efb_we) begin
+                    end else if (cpu_efb_req) begin
                         cpu_is_z_lat <= is_z_p_c;
                         if (cx_p_c < 10'd640 && cy_p_c < 10'd528) begin
                             uram_en <= 1'b1;
@@ -1738,12 +1631,6 @@ module flipper_gx_efb
     always_ff @(posedge clk) begin
         // GX-P1: 4-bank EFB dst pixels captured directly into q_fifo inside ST_TRI_RUN
 
-        // B9-1: Port-B CPU EFB Peek rdata capture
-        if (peek_st == 2'd0 && cpu_efb_req && !cpu_efb_we && !cpu_efb_ready && peek_oob_c) begin
-            cpu_efb_rdata <= 32'd0;
-        end else if (peek_st == 2'd3) begin
-            cpu_efb_rdata <= peek_is_z_lat ? {8'h00, pk_z24} : {pk_alpha8, pk_rgb24};
-        end
         case (st)
             ST_IDLE: begin
                 if (copy_start) begin
@@ -1770,7 +1657,7 @@ module flipper_gx_efb
                     c_pack_w        <= 32'd0;
                     ys_cleared_next <= 10'd0;
                     ys_clr_start_y  <= 10'd0;
-                end else if (cpu_efb_req && cpu_efb_we) begin
+                end else if (cpu_efb_req) begin
                     if (cx_p_c < 10'd640 && cy_p_c < 10'd528) begin
                         if (cpu_efb_we) begin
                             uram_wcolor <= is_rgba6 ?
