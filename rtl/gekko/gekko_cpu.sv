@@ -845,8 +845,12 @@ module gekko_cpu
     // 6. Pipeline Stage Declarations & Stall / Flush Controls
     // =========================================================================
     // Forward declarations for cross-stage wires
-    logic        mem_stall, ex_stall, id_stall;
-    logic        ex_flush_fe;      // Branch mispredict / sc / rfi / FP trap / serial flush of IF & ID
+    (* MAX_FANOUT = 32 *) logic mem_stall;
+    logic        ex_stall, ex_stall_nomem, id_stall;
+    (* MAX_FANOUT = 32 *) logic ex_flush_fe; // Branch mispredict / sc / rfi / FP trap / serial flush of IF & ID
+    // Precomputed EX->MEM 1-cycle fast-hit / stall-eligibility flags (cuts 6+ LUT levels off u_dc_tag_w0 -> mem_stall!)
+    logic        mem_fast_dc_ld_elig_q, mem_fast_dc_st_elig_q;
+    logic        mem_idle_always_stall_q, mem_idle_stall_on_miss_q;
     logic [31:0] ex_redirect_pc;
     logic        irq_drain;        // Drain pipeline before taking Ext/DEC IRQ
     logic [31:0] arch_next_pc;
@@ -1050,7 +1054,7 @@ module gekko_cpu
     wire [31:0] if_hit_insn = if_pa[2] ? if_hit_dw64[63:32] : if_hit_dw64[31:0];
     wire        ic_lru_val  = (ic_lru_we && (ic_lru_waddr == if_pa[13:5])) ? ic_lru_wdata : ic_lru_mem[if_pa[13:5]];
 
-    wire        fe_blocked  = id_stall || ex_stall || mem_stall;
+    wire        fe_blocked  = id_stall || ex_stall_nomem || mem_stall;
     wire        if_can_run  = rst_clr_done && ic_scrub_done && dc_scrub_done && !ic_wrap_req && !dc_wrap_req && cpu_enable && !dbg_halted && !irq_drain && !(mem_v && mem_is_halt);
     wire        if_feeding  = if_can_run && !ex_flush_fe && !fe_blocked && !ic_miss_active;
     wire        ic_tag_port_busy = snp_ic_inv_any || ic_victim_inval_pend;
@@ -1767,10 +1771,13 @@ module gekko_cpu
     wire ex_dc_port_haz = (ex_cls == CLS_LOAD || ex_cls == CLS_STORE || ex_cls == CLS_CACHE) &&
                           (!dc_scrub_done || snp_dc_inv_any || mm_tag_inval_any);
 
-    assign ex_stall = ex_v && !mem_stall &&
-                      (ex_fpu_pipe_haz || ex_fp_st_haz || ex_fp_ld_haz || ex_fpu_drain_haz || ex_stwcx_haz || ex_dc_port_haz);
+    wire ex_haz_any = ex_fpu_pipe_haz || ex_fp_st_haz || ex_fp_ld_haz ||
+                      ex_fpu_drain_haz || ex_stwcx_haz || ex_dc_port_haz;
+    assign ex_stall_nomem = ex_v && ex_haz_any;
+    assign ex_stall       = ex_stall_nomem && !mem_stall;
 
-    wire ex_fire = ex_v && !mem_stall && !ex_stall && !dbg_halted;
+    wire ex_fire_nomem = ex_v && !ex_haz_any && !dbg_halted;
+    (* MAX_FANOUT = 32 *) wire ex_fire = ex_fire_nomem && !mem_stall;
 
     // -------------------------------------------------------------------------
     // Shared Effective Address & Single DBAT Translation (Saves ~4K LUTs!)
@@ -2226,7 +2233,8 @@ module gekko_cpu
     wire ex_serial_redirect = ex_is_sc || ex_is_rfi || ex_is_isync || ex_is_mtmsr ||
                               ex_is_slow_mtspr || ex_is_icbi || ex_is_halt_op || ex_is_sync_op || ex_is_eieio_op;
 
-    assign ex_flush_fe = ex_fire && (ex_fp_trap || ex_br_mispred || ex_smc_mispred || ex_serial_redirect);
+    wire ex_flush_fe_nomem = ex_fire_nomem && (ex_fp_trap || ex_br_mispred || ex_smc_mispred || ex_serial_redirect);
+    assign ex_flush_fe     = ex_flush_fe_nomem && !mem_stall;
 
     always_comb begin
         if (ex_fp_trap)
@@ -2313,18 +2321,13 @@ module gekko_cpu
     wire mem_fast_fp64_st = mem_is_fp && mem_is_fp64 && (mem_sz == 3'd4) && (!mem_is_psq || mem_psq_type == 3'd0) &&
                             (mem_pa[2:0] == 3'd0) && mem_dc_hit && !mem_spans_dw;
 
-    // Fast 1-cycle load/store hit checks in MM_IDLE (quantized psq_l uses 1-cycle MM_PSQ_DEQ -> cuts 30-lvl path!)
-    wire mem_fast_dc_ld = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_LOAD) && mem_dc_hit &&
-                          !mem_spans_dw && !(mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) &&
-                          !(mem_is_fp && mem_is_fp64 && !mem_fast_fp64_ld) &&
-                          !(mem_gpr_we && mem_upd_we); // int lwzu needs 1 extra cycle for 2nd GPR write
+    // Fast 1-cycle load/store hit checks in MM_IDLE (precomputed in EX -> 1 LUT after mem_dc_hit!)
+    wire mem_fast_dc_ld = (mm_st == MM_IDLE) && mem_v && mem_fast_dc_ld_elig_q && mem_dc_hit;
     wire mem_fast_lc_ld = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_LOAD) && mem_is_lcache &&
                           !(mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) &&
                           !(mem_is_fp && mem_is_fp64) && !(mem_gpr_we && mem_upd_we);
 
-    wire mem_fast_dc_st = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_STORE) && mem_dc_hit &&
-                          !mem_spans_dw && !(mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) &&
-                          !(mem_is_fp && mem_is_fp64 && !mem_fast_fp64_st);
+    wire mem_fast_dc_st = (mm_st == MM_IDLE) && mem_v && mem_fast_dc_st_elig_q && mem_dc_hit;
     wire mem_split_dc_st0 = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_STORE) && mem_dc_hit &&
                             !mem_spans_dw && !(mem_is_fp && mem_is_psq && mem_psq_type != 3'd0) &&
                             (mem_is_fp && mem_is_fp64 && !mem_fast_fp64_st);
@@ -2352,13 +2355,7 @@ module gekko_cpu
     wire mem_fast_cache_noop = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_CACHE) && (mem_cache_op == 3'd4);
 
     wire mem_idle_needs_stall = (mm_st == MM_IDLE) && mem_v && (
-        (mem_cls == CLS_LOAD  && !mem_fast_dc_ld && !mem_fast_lc_ld) ||
-        (mem_cls == CLS_STORE && !mem_fast_dc_st && !mem_fast_lc_st) ||
-        (mem_cls == CLS_DIV) ||
-        (mem_cls == CLS_FPU_SLOW) ||
-        (mem_cls == CLS_CACHE && !mem_fast_cache_noop) ||
-        (mem_cls == CLS_MULTI) ||
-        (mem_cls == CLS_SERIAL && (mem_is_sync || mem_is_eieio || mem_is_halt || (mem_insn[31:26] == 6'd31 && mem_insn[10:1] == 10'd467 && {mem_insn[15:11], mem_insn[20:16]} == 10'd923 && mem_wval[1])))
+        mem_idle_always_stall_q || (mem_idle_stall_on_miss_q && !mem_dc_hit)
     );
 
     assign mem_stall = (mm_st != MM_IDLE) || mem_idle_needs_stall;
@@ -2469,9 +2466,10 @@ module gekko_cpu
     // -------------------------------------------------------------------------
     // Speculative L1 D$ probe directly from ex_ea_raw (BAT pages >= 128 KB -> ex_pa[16:0] == ex_ea[16:0]!).
     // Cuts DBAT / is_mem1_pa / is_wgp_addr / is_lcache_addr / ex_stwcx_ok completely out of BRAM RE/ADDR path!
-    wire ex_dc_probe = ex_fire && !ex_fp_trap && (
+    wire ex_dc_probe_nomem = ex_fire_nomem && !ex_fp_trap && (
         (ex_cls == CLS_LOAD) || (ex_cls == CLS_STORE) || (ex_cls == CLS_CACHE && ex_xo10 != 10'd982)
     );
+    wire ex_dc_probe = ex_dc_probe_nomem && !mem_stall;
 
     always_comb begin
         // --- D$ Data BRAM Write Port (Port A) ---
@@ -2882,6 +2880,8 @@ module gekko_cpu
             mem_is_fp <= 1'b0; mem_is_fp64 <= 1'b0; mem_is_psq <= 1'b0; mem_is_lwarx <= 1'b0;
             mem_sign_ext <= 1'b0; mem_bswap <= 1'b0; mem_sz <= 3'd4;
             mem_psq_type <= 3'd0; mem_psq_scale <= 6'd0; mem_spans_dw <= 1'b0;
+            mem_fast_dc_ld_elig_q <= 1'b0; mem_fast_dc_st_elig_q <= 1'b0;
+            mem_idle_always_stall_q <= 1'b0; mem_idle_stall_on_miss_q <= 1'b0;
             mem_mul_hi <= 1'b0; mem_mul_rc <= 1'b0; mem_mul_oe <= 1'b0;
             mem_fpu_opcd <= 6'd0; mem_fpu_xo <= 10'd0;
             mem_fpu_fra <= 5'd0; mem_fpu_frb <= 5'd0; mem_fpu_frc <= 5'd0;
@@ -4928,6 +4928,47 @@ module gekko_cpu
                         mem_is_halt        <= ex_is_halt_op;
                         mem_is_sync        <= ex_is_sync_op;
                         mem_is_eieio       <= ex_is_eieio_op;
+
+                        // Precompute 1-cycle fast D$ hit & MM_IDLE stall eligibility in EX (bit-exact with MEM stage!)
+                        begin : b_ex_mem_stall_precomp
+                            insn_cls_t  n_cls;
+                            logic       n_spans_dw, n_psq_nz, n_fp64_ok;
+                            logic       n_fast_dc_ld, n_fast_dc_st, n_fast_lc_ld, n_fast_lc_st;
+                            logic       n_cache_noop, n_serial_stall;
+                            logic [2:0] n_gqi;
+                            n_cls      = (ex_is_stwcx && !ex_stwcx_ok) ? CLS_NOP :
+                                         ex_f32_needs_fp64             ? CLS_FPU_SLOW : ex_cls;
+                            n_spans_dw = (({1'b0, ex_pa[2:0]} + {1'b0, ex_mem_sz}) > 4'd8) ||
+                                         (ex_is_fp_mem && ex_is_fp64 &&
+                                          (({1'b0, (ex_pa[2:0] + ex_mem_sz)} + {1'b0, ex_mem_sz}) > 4'd8));
+                            n_gqi      = (ex_opcd == 6'd4) ? ex_insn[9:7] : ex_insn[14:12];
+                            n_psq_nz   = ex_is_fp_mem && ex_is_psq &&
+                                         (((ex_cls == CLS_LOAD) ? gqr[n_gqi][18:16] : gqr[n_gqi][2:0]) != 3'd0);
+                            n_fp64_ok  = ex_is_fp_mem && ex_is_fp64 && (ex_mem_sz == 3'd4) && !n_psq_nz &&
+                                         (ex_pa[2:0] == 3'd0) && !n_spans_dw;
+                            n_fast_dc_ld   = (n_cls == CLS_LOAD)  && ex_is_mem1_cached && !n_spans_dw && !n_psq_nz &&
+                                             !(ex_is_fp_mem && ex_is_fp64 && !n_fp64_ok) && !(ex_gpr_we && ex_upd_we);
+                            n_fast_dc_st   = (n_cls == CLS_STORE) && ex_is_mem1_cached && !n_spans_dw && !n_psq_nz &&
+                                             !(ex_is_fp_mem && ex_is_fp64 && !n_fp64_ok);
+                            n_fast_lc_ld   = (n_cls == CLS_LOAD)  && ex_is_lcache && !n_psq_nz &&
+                                             !(ex_is_fp_mem && ex_is_fp64) && !(ex_gpr_we && ex_upd_we);
+                            n_fast_lc_st   = (n_cls == CLS_STORE) && ex_is_lcache && !n_psq_nz &&
+                                             !(ex_is_fp_mem && ex_is_fp64);
+                            n_cache_noop   = (n_cls == CLS_CACHE) && (ex_xo10 != 10'd54) && (ex_xo10 != 10'd86) &&
+                                             (ex_xo10 != 10'd470) && (ex_xo10 != 10'd1014);
+                            n_serial_stall = (n_cls == CLS_SERIAL) && (ex_is_sync_op || ex_is_eieio_op || ex_is_halt_op ||
+                                             (ex_insn[31:26] == 6'd31 && ex_insn[10:1] == 10'd467 &&
+                                              {ex_insn[15:11], ex_insn[20:16]} == 10'd923 && ex_val_rs[1]));
+                            mem_fast_dc_ld_elig_q    <= n_fast_dc_ld;
+                            mem_fast_dc_st_elig_q    <= n_fast_dc_st;
+                            mem_idle_always_stall_q  <= (n_cls == CLS_LOAD  && !n_fast_dc_ld && !n_fast_lc_ld) ||
+                                                        (n_cls == CLS_STORE && !n_fast_dc_st && !n_fast_lc_st) ||
+                                                        (n_cls == CLS_DIV) || (n_cls == CLS_FPU_SLOW) ||
+                                                        (n_cls == CLS_CACHE && !n_cache_noop) ||
+                                                        (n_cls == CLS_MULTI) || n_serial_stall;
+                            mem_idle_stall_on_miss_q <= (n_fast_dc_ld && !n_fast_lc_ld) ||
+                                                        (n_fast_dc_st && !n_fast_lc_st);
+                        end
 
                         // Store data & PSQ GQR fields
                         if (ex_is_fp_mem && ex_is_psq) begin

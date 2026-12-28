@@ -804,7 +804,7 @@ module flipper_gx_xf
     // -------------------------------------------------------------------------
     // Pipelined Transform, Lighting, Multi-TexGen & 5-Plane Clipper FSM
     // -------------------------------------------------------------------------
-    typedef enum logic [5:0] {
+    typedef enum logic [6:0] {
         X_IDLE,
         // ModelView 3x4 (3 consecutive dot4 issues -> ~10 cycles total!)
         X_MV0, X_MV1, X_MV2, X_MV_WAIT,
@@ -816,7 +816,7 @@ module flipper_gx_xf
         X_VP0, X_VP1, X_VP2, X_VP_WAIT,
         // Multi-TexGen 0..7
         X_TC_START, X_TC_P_PRE, X_TC_CHK, X_TC_ROW1, X_TC_ROW2, X_TC_WAIT,
-        X_TC_DIV_RCP, X_TC_DIV_MUL, X_TC_STORE,
+        X_TC_DIV_RCP, X_TC_DIV_MUL, X_TC_STORE, X_TC_STORE2,
         // Normal 3x3 (3 consecutive dot4 issues!)
         X_NRM0, X_NRM1, X_NRM2, X_NRM_WAIT,
         // 4-Channel Priority-Encoded Lighting (split X_LGT_F2I -> X_LGT_ACCUM -> X_LGT_ACCUM2 for 135 MHz!)
@@ -835,6 +835,8 @@ module flipper_gx_xf
     } xf_st_t;
 
     (* MAX_FANOUT = 128 *) xf_st_t xst;
+    (* MAX_FANOUT = 32 *)  logic   f2i_is_tc_store_q;
+    logic signed [25:0]            tc_f2i_u_q, tc_f2i_v_q;
     gx_vtx_in_t  vin;
     gx_vtx_out_t vout_reg; // XF-4: Shared between vtx_out and clip_v_res (disjoint in time -> saves 665 FFs!)
     logic        vout_valid_reg;
@@ -893,7 +895,7 @@ module flipper_gx_xf
     assign vtx_out          = vout_reg;
     assign clip_v_res       = vout_reg;
     assign xf_busy          = (xst != X_IDLE) || vout_valid_reg;
-    assign dbg_xf_st        = {2'd0, xst};
+    assign dbg_xf_st        = {1'd0, xst};
     assign xf_vp_loaded_out = xf_vp_loaded;
 
     // XF-1: Shared 2-Lane u16_to_fp32 (shared across BP 0x59/0xFF59 precompute & X_TC_START)
@@ -913,14 +915,19 @@ module flipper_gx_xf
     logic [3:0]  f2i_frac0, f2i_frac1;
     always_comb begin
         f2i_in0   = sx_f; f2i_frac0 = 4'd0;
-        f2i_in1   = sy_f; f2i_frac1 = 4'd0;
-        case (xst)
-            X_TC_STORE:          begin f2i_in0 = m_res0;    f2i_frac0 = 4'd4; f2i_in1 = m_res1; f2i_frac1 = 4'd4; end
-            X_LGT_F2I:           begin f2i_in0 = l_dot_tmp; f2i_frac0 = 4'd8; end
-            X_CL_T:              begin f2i_in0 = m_res0;    f2i_frac0 = 4'd8; end
-            X_EMIT2, X_CL_EMIT2: begin f2i_in0 = sz_f;      f2i_frac0 = 4'd0; end
-            default:             begin f2i_in0 = sx_f;      f2i_frac0 = 4'd0; f2i_in1 = sy_f;   f2i_frac1 = 4'd0; end
-        endcase
+        f2i_in1   = f2i_is_tc_store_q ? m_res1 : sy_f;
+        f2i_frac1 = f2i_is_tc_store_q ? 4'd4   : 4'd0;
+        if (f2i_is_tc_store_q) begin
+            f2i_in0   = m_res0;
+            f2i_frac0 = 4'd4;
+        end else begin
+            case (xst)
+                X_LGT_F2I:           begin f2i_in0 = l_dot_tmp; f2i_frac0 = 4'd8; end
+                X_CL_T:              begin f2i_in0 = m_res0;    f2i_frac0 = 4'd8; end
+                X_EMIT2, X_CL_EMIT2: begin f2i_in0 = sz_f;      f2i_frac0 = 4'd0; end
+                default:             begin f2i_in0 = sx_f;      f2i_frac0 = 4'd0; end
+            endcase
+        end
     end
     wire signed [25:0] f2i_out0 = fp32_to_fixed(f2i_in0, f2i_frac0);
     wire signed [25:0] f2i_out1 = fp32_to_fixed(f2i_in1, f2i_frac1);
@@ -1014,7 +1021,8 @@ module flipper_gx_xf
             X_TC_P_PRE:     xf_ram_raddr = {2'b10, ptm_base};
             X_TC_CHK:       xf_ram_raddr = {tc_bank, tc_base + 8'd4};
             X_TC_ROW1:      xf_ram_raddr = {tc_bank, tc_base + 8'd8};
-            X_TC_STORE:     xf_ram_raddr = {3'b010, nm_base};
+            X_TC_STORE,
+            X_TC_STORE2:    xf_ram_raddr = {3'b010, nm_base};
             X_NRM0:         xf_ram_raddr = {3'b010, nm_base + 7'd3};
             X_NRM1:         xf_ram_raddr = {3'b010, nm_base + 7'd6};
             X_LGT_NEXT:     xf_ram_raddr = (cur_col_ctrl[10:9] == 2'b01) ? {3'b011, next_l_idx, 4'd13}
@@ -1030,8 +1038,11 @@ module flipper_gx_xf
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            xst             <= X_IDLE;
-            vout_valid_reg  <= 1'b0;
+            xst               <= X_IDLE;
+            f2i_is_tc_store_q <= 1'b0;
+            tc_f2i_u_q        <= 26'sd0;
+            tc_f2i_v_q        <= 26'sd0;
+            vout_valid_reg    <= 1'b0;
             vout_reg        <= '0;
             clip_resp_valid <= 1'b0;
             is_clip_mode    <= 1'b0;
@@ -1335,6 +1346,7 @@ module flipper_gx_xf
                             v_mul_en <= 1'b1; v_mul_to_dot <= 1'b0; v_mul_tag <= PT_NONE;
                             v_ma0 <= tc_src_u;  v_ma1 <= tc_src_v;  v_ma2 <= 32'd0; v_ma3 <= 32'd0;
                             v_mb0 <= u_scale_f; v_mb1 <= v_scale_f; v_mb2 <= 32'd0; v_mb3 <= 32'd0;
+                            f2i_is_tc_store_q <= 1'b1;
                             xst <= X_TC_STORE;
                         end
                     end else begin
@@ -1378,6 +1390,7 @@ module flipper_gx_xf
                             v_ma2 <= 32'd0;     v_ma3 <= 32'd0;
                             v_mb0 <= u_scale_f; v_mb1 <= v_scale_f;
                             v_mb2 <= 32'd0;     v_mb3 <= 32'd0;
+                            f2i_is_tc_store_q <= 1'b1;
                             xst <= X_TC_STORE;
                         end
                     end
@@ -1397,29 +1410,37 @@ module flipper_gx_xf
                         v_mul_en <= 1'b1; v_mul_to_dot <= 1'b0; v_mul_tag <= PT_NONE;
                         v_ma0 <= m_res0;    v_ma1 <= m_res1;    v_ma2 <= 32'd0; v_ma3 <= 32'd0;
                         v_mb0 <= u_scale_f; v_mb1 <= v_scale_f; v_mb2 <= 32'd0; v_mb3 <= 32'd0;
+                        f2i_is_tc_store_q <= 1'b1;
                         xst <= X_TC_STORE;
                     end
                 end
 
                 X_TC_STORE: begin
                     if (mul4_done) begin
-                        if (f2i_out0 < -26'sd8388608)     vout_reg.u[tc_idx] <= 24'h80_0000;
-                        else if (f2i_out0 > 26'sd8388607) vout_reg.u[tc_idx] <= 24'h7F_FFFF;
-                        else                              vout_reg.u[tc_idx] <= f2i_out0[23:0];
-                        if (f2i_out1 < -26'sd8388608)     vout_reg.v[tc_idx] <= 24'h80_0000;
-                        else if (f2i_out1 > 26'sd8388607) vout_reg.v[tc_idx] <= 24'h7F_FFFF;
-                        else                              vout_reg.v[tc_idx] <= f2i_out1[23:0];
-                        if ({1'b0, tc_idx} + 4'd1 < active_texgens) begin
-                            tc_idx <= tc_idx + 3'd1;
-                            xst    <= X_TC_START;
-                        end else begin
-                            lit0_r <= 11'd255; lit0_g <= 11'd255; lit0_b <= 11'd255; lit0_a <= 11'd255;
-                            lit1_r <= 11'd255; lit1_g <= 11'd255; lit1_b <= 11'd255; lit1_a <= 11'd255;
-                            if (!xf_col0_ctrl[1] && !xf_col1_ctrl[1] && !xf_alp0_ctrl[1] && !xf_alp1_ctrl[1])
-                                xst <= X_EMIT;
-                            else
-                                xst <= X_NRM0;
-                        end
+                        tc_f2i_u_q        <= f2i_out0;
+                        tc_f2i_v_q        <= f2i_out1;
+                        f2i_is_tc_store_q <= 1'b0;
+                        xst               <= X_TC_STORE2;
+                    end
+                end
+
+                X_TC_STORE2: begin
+                    if (tc_f2i_u_q < -26'sd8388608)     vout_reg.u[tc_idx] <= 24'h80_0000;
+                    else if (tc_f2i_u_q > 26'sd8388607) vout_reg.u[tc_idx] <= 24'h7F_FFFF;
+                    else                                vout_reg.u[tc_idx] <= tc_f2i_u_q[23:0];
+                    if (tc_f2i_v_q < -26'sd8388608)     vout_reg.v[tc_idx] <= 24'h80_0000;
+                    else if (tc_f2i_v_q > 26'sd8388607) vout_reg.v[tc_idx] <= 24'h7F_FFFF;
+                    else                                vout_reg.v[tc_idx] <= tc_f2i_v_q[23:0];
+                    if ({1'b0, tc_idx} + 4'd1 < active_texgens) begin
+                        tc_idx <= tc_idx + 3'd1;
+                        xst    <= X_TC_START;
+                    end else begin
+                        lit0_r <= 11'd255; lit0_g <= 11'd255; lit0_b <= 11'd255; lit0_a <= 11'd255;
+                        lit1_r <= 11'd255; lit1_g <= 11'd255; lit1_b <= 11'd255; lit1_a <= 11'd255;
+                        if (!xf_col0_ctrl[1] && !xf_col1_ctrl[1] && !xf_alp0_ctrl[1] && !xf_alp1_ctrl[1])
+                            xst <= X_EMIT;
+                        else
+                            xst <= X_NRM0;
                     end
                 end
 

@@ -5,7 +5,8 @@ set build_dir  [expr {[info exists ::env(GC_BUILD_DIR)] ? $::env(GC_BUILD_DIR) :
 set proj_name "gamecube_kv260"
 set part_name "xck26-sfvc784-2LV-c"
 set jobs      [expr {[info exists ::env(GC_JOBS)] ? $::env(GC_JOBS) : 4}]
-set impl_strat     [expr {[info exists ::env(GC_IMPL_STRATEGY)] ? $::env(GC_IMPL_STRATEGY) : "Performance_ExplorePostRoutePhysOpt"}]
+set impl_strat     [expr {[info exists ::env(GC_IMPL_STRATEGY)] ? $::env(GC_IMPL_STRATEGY) : "Performance_Explore"}]
+set post_route_po  [expr {[info exists ::env(GC_POST_ROUTE_PHYS_OPT)] ? $::env(GC_POST_ROUTE_PHYS_OPT) : 0}]
 set opt_directive  [expr {[info exists ::env(GC_OPT_DIRECTIVE)] ? $::env(GC_OPT_DIRECTIVE) : "ExploreWithRemap"}]
 set synth_retiming [expr {[info exists ::env(GC_SYNTH_RETIMING)] ? $::env(GC_SYNTH_RETIMING) : 0}]
 # Wave 3 full-chip 135 MHz build: kv260_gamecube_bd_wrapper.v instantiates GC_CLK_DIV=6 (810/6 = 135.000 MHz,
@@ -134,10 +135,10 @@ set dcp_src "$build_dir/$proj_name.runs/${proj_name}_bd_gc_0_0_synth_1/${proj_na
 set dcp_dst "$build_dir/$proj_name.gen/sources_1/bd/${proj_name}_bd/ip/${proj_name}_bd_gc_0_0/${proj_name}_bd_gc_0_0.dcp"
 if { [file exists $dcp_src] && ![file exists $dcp_dst] } { file copy -force $dcp_src $dcp_dst; add_files -norecurse $dcp_src }
 
-# Wave 3 B.4: Performance_ExplorePostRoutePhysOpt + opt_design ExploreWithRemap + post-route phys_opt
+# Wave 3: Performance_Explore + opt_design ExploreWithRemap (post_route_phys_opt off by default to avoid Vivado 2024.1 librdi_route.so sniffXiPhyToFabric segfault; set GC_POST_ROUTE_PHYS_OPT=1 to enable)
 set_property strategy $impl_strat [get_runs impl_1]
 set_property STEPS.OPT_DESIGN.ARGS.DIRECTIVE $opt_directive [get_runs impl_1]
-set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED [expr {$post_route_po ? true : false}] [get_runs impl_1]
 set_property STEPS.WRITE_BITSTREAM.ARGS.BIN_FILE true [get_runs impl_1]
 launch_runs impl_1 -to_step write_bitstream -jobs $jobs
 wait_on_run impl_1
