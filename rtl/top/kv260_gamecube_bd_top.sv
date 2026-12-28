@@ -17,15 +17,14 @@ module kv260_gamecube_bd_top #(
     //   GC_CLK_DIV = 10 ->  81.000 MHz (safe timing-proven default; VI=/3 exact, AI=1687.5/2531.25 exact, TB=/2=40.5 MHz exact)
     //   GC_CLK_DIV =  7 -> 108.000 MHz (810 / 7.5; VI=/4 exact 27 MHz, AI=2250/3375 exact, AI_FRAC_EN=0,
     //                                   TB_CLK_DIV=108 selects the 8/3 fractional pattern = exact 40.5 MHz, RTC=108000000)
-    //   GC_CLK_DIV =  6 -> 135.000 MHz (conservative -2LV target; VI=/5 exact, AI=2812.5 exact 48k / 4218.25 32k,
-    //                                   TB=/3=45 MHz integer or override via GC_TB_DIV_OVERRIDE; exact 40.5 MHz needs 10/3 frac in gekko_cpu)
+    //   GC_CLK_DIV =  6 -> 135.000 MHz (Wave 3 full-chip target; VI=/5 exact 27 MHz, AI=2812.5 exact 48k / 4218+frac 32k,
+    //                                   TB_CLK_DIV=3 selects 3,3,4 (10/3) pattern = exact 40.5 MHz in gekko_cpu, RTC=135000000)
     //   GC_CLK_DIV =  5 -> 162.000 MHz (full native Flipper target; VI=/6 exact, AI=3375 exact 48k / 5063 32k, TB=/4=40.5 MHz exact!)
     // Architectural note on CLKOUT2 CPU+GX vs 81 MHz I/O split:
     //   gamecube_top exposes a single clock input (clk) and all MMIO/IRQ/DMA/snoop signals cross synchronously.
     //   A true CLKOUT2 split requires a dual-clock gamecube_top plus 2:1 phase-enable bridges (162:81) or full async CDC
     //   (135:81 is 5:3 non-integer with 2.469 ns closest edge). Keeping one synchronous clk_gc on CLKOUT0 guarantees zero
-    //   broken CDCs and preserves kv260_gamecube.xdc clock-group constraints.
-    //   Note: >=135 MHz full-chip builds also require widening rtc_div in flipper_exi_dma.sv from 27b to 28b.
+    //   broken CDCs and preserves kv260_gamecube.xdc timing constraints.
     parameter int GC_CLK_DIV         = 10,
     parameter int GC_TB_DIV_OVERRIDE = 0
 ) (
@@ -308,9 +307,9 @@ module kv260_gamecube_bd_top #(
 `endif
 
     // Clean synchronous reset release per clock domain
-    (* ASYNC_REG = "TRUE" *) reg [2:0] gc_lock_s;
-    (* ASYNC_REG = "TRUE" *) reg [2:0] dp_lock_s;
-    (* ASYNC_REG = "TRUE" *) reg [2:0] aud_lock_s;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) reg [2:0] gc_lock_s;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) reg [2:0] dp_lock_s;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) reg [2:0] aud_lock_s;
     reg [3:0] gc_rel, dp_rel, aud_rel;
     reg       rst_gc_n, rst_dp, rst_aud;
 
@@ -370,6 +369,17 @@ module kv260_gamecube_bd_top #(
     reg        axi_err_sticky;
     reg [31:0] gc_insns_cnt;
 
+    // Forward-declared signals read by AXI4-Lite status/FIFO blocks below
+    wire        uart_valid;
+    wire [7:0]  uart_char;
+    logic       gc_core_rst_n;
+    logic       gc_core_rst_d1_n;
+    logic       gc_axi_idle;
+    logic       dp_axi_idle;
+    (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) logic [2:0] dp_axi_idle_gc_sync;
+    logic [31:0] dbg_gx_stat, dbg_cp_rptr, dbg_cp_wptr, dbg_pe_stat;
+    logic [31:0] dbg_gx_tri_cnt, dbg_gx_bp_cnt, dbg_mi_stat;
+
     // 64-byte EXI UART Ring FIFO (reset-free Distributed LUTRAM -> reclaims 512 FFs!)
     (* ram_style = "distributed" *) reg [7:0] uart_fifo [0:63];
     reg [5:0]  uart_wr_ptr, uart_rd_ptr;
@@ -413,8 +423,6 @@ module kv260_gamecube_bd_top #(
     wire [9:0]  vid_x, vid_y;
     wire        di_host_read_req;
     wire [31:0] di_host_disc_off_words, di_host_mem_addr, di_host_length;
-    wire        uart_valid;
-    wire [7:0]  uart_char;
     wire        audio_valid, audio_rate_32k;
     wire signed [15:0] audio_l, audio_r;
     wire [15:0] dbg_dsp_pc;
@@ -626,7 +634,7 @@ module kv260_gamecube_bd_top #(
                 case (s_axi_araddr[7:2])
                     6'h00: s_axi_rdata <= GC_MAGIC;
                     6'h01: s_axi_rdata <= {31'd0, gc_run_en};
-                    6'h02: s_axi_rdata <= {stat_vi_frames, 10'd0, gc_core_rst_n, (gc_axi_idle & dp_axi_idle_gc_sync[2]), gc_run_en, locked_dp, axi_err_sticky, di_host_read_req};
+                    6'h02: s_axi_rdata <= {stat_vi_frames, 10'd0, gc_core_rst_d1_n, (gc_axi_idle & dp_axi_idle_gc_sync[2]), gc_run_en, locked_dp, axi_err_sticky, di_host_read_req};
                     6'h03: s_axi_rdata <= dbg_pc;
                     6'h04: s_axi_rdata <= gc_insns_cnt;
                     6'h05: s_axi_rdata <= dbg_r3;
@@ -682,17 +690,30 @@ module kv260_gamecube_bd_top #(
     } gc_rst_st_t;
 
     gc_rst_st_t  gc_rst_st;
-    logic        gc_core_rst_n;
-    logic        dp_axi_idle;
-    (* ASYNC_REG = "TRUE" *) logic [2:0] dp_axi_idle_gc_sync;
     always_ff @(posedge clk_gc or negedge rst_gc_n) begin
         if (!rst_gc_n) dp_axi_idle_gc_sync <= 3'b111;
         else           dp_axi_idle_gc_sync <= {dp_axi_idle_gc_sync[1:0], dp_axi_idle};
     end
     logic        gc_axi_quiesce;
-    logic        gc_axi_idle;
-    logic [31:0] dbg_gx_stat, dbg_cp_rptr, dbg_cp_wptr, dbg_pe_stat;
-    logic [31:0] dbg_gx_tri_cnt, dbg_gx_bp_cnt, dbg_mi_stat;
+
+    // Dedicated registered reset outputs per top-level subsystem distributed from bd_top:
+    //   - gc_core_rst_sync_n -> u_gamecube.rst_n (eliminates combinational LUT2 on rst_gc_n & gc_core_rst_n!)
+    //   - dp_gc_rst_sync_n   -> u_dp_scaler.rst_gc_n (isolates clk_gc telemetry/CDC reset from AXI-Lite regs)
+    //   - gc_core_rst_d1_n   -> bd_top status & quiesce guard (keeps gc_core_rst_sync_n free of non-reset loads)
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no" *) logic gc_core_rst_sync_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no" *) logic dp_gc_rst_sync_n;
+
+    always_ff @(posedge clk_gc or negedge rst_gc_n) begin
+        if (!rst_gc_n) begin
+            gc_core_rst_d1_n   <= 1'b0;
+            gc_core_rst_sync_n <= 1'b0;
+            dp_gc_rst_sync_n   <= 1'b0;
+        end else begin
+            gc_core_rst_d1_n   <= gc_core_rst_n;
+            gc_core_rst_sync_n <= gc_core_rst_n;
+            dp_gc_rst_sync_n   <= 1'b1;
+        end
+    end
 
     always_ff @(posedge clk_gc or negedge rst_gc_n) begin
         if (!rst_gc_n) begin
@@ -704,7 +725,8 @@ module kv260_gamecube_bd_top #(
                 GC_RST_HELD: begin
                     gc_core_rst_n  <= 1'b0;
                     gc_axi_quiesce <= 1'b0;
-                    if (gc_run_en) begin
+                    // Wait until registered reset pipeline has asserted low before allowing restart
+                    if (gc_run_en && !gc_core_rst_d1_n) begin
                         gc_core_rst_n <= 1'b1;
                         gc_rst_st     <= GC_RUNNING;
                     end
@@ -722,7 +744,8 @@ module kv260_gamecube_bd_top #(
                     gc_axi_quiesce <= 1'b1;
                     if (gc_axi_idle) begin
                         gc_core_rst_n  <= 1'b0;
-                        gc_axi_quiesce <= 1'b0;
+                        // Keep gc_axi_quiesce asserted for the 1-cycle reset pipeline drain
+                        gc_axi_quiesce <= 1'b1;
                         gc_rst_st      <= GC_RST_HELD;
                     end
                 end
@@ -739,17 +762,17 @@ module kv260_gamecube_bd_top #(
         .RESET_PC       (32'h8000_3100),
         .DDR_BASE_ADDR  (32'h4000_0000),
         .ARAM_BASE_ADDR (32'h4200_0000),
-        .VI_PIX_DIV     (GC_VI_PIX_DIV),    // Exact 27.000 MHz 480p pixel clock (81/3, 135/5, 162/6)
-        .AI_DIV_48KHZ   (GC_AI_DIV_48KHZ),  // Exact 48.000 kHz audio tick (81/1687.5, 135/2812.5, 162/3375)
-        .AI_DIV_32KHZ   (GC_AI_DIV_32KHZ),  // 32.000 kHz audio tick (exact @ 81, +118ppm @ 135, -99ppm @ 162)
+        .VI_PIX_DIV     (GC_VI_PIX_DIV),    // Exact 27.000 MHz 480p pixel clock (81/3, 108/4, 135/5, 162/6)
+        .AI_DIV_48KHZ   (GC_AI_DIV_48KHZ),  // Exact 48.000 kHz audio tick (81/1687.5, 108/2250, 135/2812.5, 162/3375)
+        .AI_DIV_32KHZ   (GC_AI_DIV_32KHZ),  // 32.000 kHz audio tick (exact @ 81/108, +118ppm @ 135, -99ppm @ 162)
         .AI_FRAC_EN     (GC_AI_FRAC_EN),
-        .TB_CLK_DIV     (GC_TB_CLK_DIV),    // Preserves 40.5 MHz Timebase (81/2, 162/4; overrideable via GC_TB_DIV_OVERRIDE)
-        .RTC_CLK_DIV    (GC_RTC_CLK_DIV),   // Exact 1.000000 Hz RTC (note: >=135 MHz needs 28b rtc_div in flipper_exi_dma)
+        .TB_CLK_DIV     (GC_TB_CLK_DIV),    // Exact 40.5 MHz Timebase (81/2, 108:8/3, 135:10/3, 162/4)
+        .RTC_CLK_DIV    (GC_RTC_CLK_DIV),   // Exact 1.000000 Hz RTC (28b rtc_div in flipper_exi_dma)
         .ENABLE_VI_DMA  (1'b0)              // HP1 DP scaler reads XFB directly; eliminates 91.4% HP2 lock!
     ) u_gamecube (
         .clk                    (clk_gc),
-        .rst_n                  (rst_gc_n & gc_core_rst_n),
-        .cpu_enable             (gc_run_en && !gc_axi_quiesce),
+        .rst_n                  (gc_core_rst_sync_n),
+        .cpu_enable             (gc_run_en && !gc_axi_quiesce && gc_core_rst_d1_n),
         .boot_pc                (boot_pc_r),
 
         .m_axi_awid             (m_axi_mem_awid),
@@ -925,7 +948,7 @@ module kv260_gamecube_bd_top #(
     // =========================================================================
     kv260_gc_dp_scaler u_dp_scaler (
         .clk_gc         (clk_gc),
-        .rst_gc_n       (rst_gc_n),
+        .rst_gc_n       (dp_gc_rst_sync_n),
         .vi_pix_ce      (vid_pix_ce),
         .vi_hsync       (vid_hsync),
         .vi_vsync       (vid_vsync),
