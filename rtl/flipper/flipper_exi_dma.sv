@@ -37,7 +37,7 @@ module gc_exi_sram_bram (
     input  logic [7:0] wdata,
     output logic [7:0] rdata
 );
-    (* ram_style = "block" *) logic [7:0] mem [0:63];
+    (* ram_style = "distributed" *) logic [7:0] mem [0:63]; // RAM-R2: -0.5 BRAM36 (Col X1)
 
     // Authentic DOL-001 64-byte NTSC Progressive Stereo English SRAM with exact checksums
     initial begin
