@@ -504,31 +504,31 @@ module flipper_gx_tev (
     logic [15:0] ctx_ind_mul_mask;
     logic [15:0] retire_mask_hi;
 
-    // Bulk per-context state in SDP Distributed LUTRAM (strictly 1 write port each -> RAM32M!)
-    (* ram_style = "distributed" *) logic [31:0]        ctx_ras0        [0:15];
-    (* ram_style = "distributed" *) logic [31:0]        ctx_ras1        [0:15];
-    (* ram_style = "distributed" *) logic [31:0]        ctx_tex         [0:15];
+    // GX-V2: Even (bank 0, cid[0]==0) / Odd (bank 1, cid[0]==1) 1R1W Distributed LUTRAMs for Dual-Issue TEV ALU!
+    (* ram_style = "distributed" *) logic [31:0]        ctx_ras0_b      [0:1][0:7];
+    (* ram_style = "distributed" *) logic [31:0]        ctx_ras1_b      [0:1][0:7];
+    (* ram_style = "distributed" *) logic [31:0]        ctx_tex_b       [0:1][0:7];
     (* ram_style = "distributed" *) logic [7:0][23:0]   ctx_u           [0:15];
     (* ram_style = "distributed" *) logic [7:0][23:0]   ctx_v           [0:15];
     (* ram_style = "distributed" *) logic [7:0][3:0]    ctx_lod         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cr0         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cr1         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cr2         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cr3         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cg0         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cg1         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cg2         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cg3         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cb0         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cb1         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cb2         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_cb3         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_ca0         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_ca1         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_ca2         [0:15];
-    (* ram_style = "distributed" *) logic signed [11:0] ctx_ca3         [0:15];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cr0_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cr1_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cr2_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cr3_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cg0_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cg1_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cg2_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cg3_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cb0_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cb1_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cb2_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_cb3_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_ca0_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_ca1_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_ca2_b       [0:1][0:7];
+    (* ram_style = "distributed" *) logic signed [11:0] ctx_ca3_b       [0:1][0:7];
     (* ram_style = "distributed" *) logic [7:0]         ctx_fog_q8      [0:15];
-    (* ram_style = "distributed" *) logic [31:0]        ctx_out_rgba    [0:15];
+    (* ram_style = "distributed" *) logic [31:0]        ctx_out_rgba_b  [0:1][0:7];
 
     // Per-context INDTEX state in SDP Distributed LUTRAM (zero cross-context sharing!)
     (* ram_style = "distributed" *) logic signed [8:0]  ctx_ind_s       [0:15];
@@ -536,7 +536,7 @@ module flipper_gx_tev (
     (* ram_style = "distributed" *) logic signed [8:0]  ctx_ind_u       [0:15];
     (* ram_style = "distributed" *) logic signed [23:0] ctx_ind_du_prev [0:15];
     (* ram_style = "distributed" *) logic signed [23:0] ctx_ind_dv_prev [0:15];
-    (* ram_style = "distributed" *) logic [7:0]         ctx_ind_bump_a  [0:15];
+    (* ram_style = "distributed" *) logic [7:0]         ctx_ind_bump_a_b[0:1][0:7];
 
     // In-order TEX request ID FIFO (32-deep, tracks which context owns each in-flight TEX lookup)
     logic [3:0]  tex_id_fifo   [0:31];
@@ -551,14 +551,16 @@ module flipper_gx_tev (
     logic        tp1_is_ind, tp1_use_off_r, tp1_ind_prev_v;
     logic [3:0]  tp1_stg;
 
-    logic        alu0b_v, alu1_v, alu2_v;
-    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 32 *) logic [3:0] alu0b_id;
-    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 32 *) logic [3:0] alu0b_id_c;
-    logic [3:0]  alu0b_stg;
-    logic [3:0]  alu0b_cwr, alu0b_awr;
-    logic        alu0b_tex_v, alu0b_bump_v;
-    logic [3:0]  alu1_id, alu2_id;
-    logic [3:0]  alu1_stg, alu2_stg;
+    // GX-V2: 2-Lane Even (0) / Odd (1) Dual-Issue ALU Pipeline Control
+    logic [1:0]  alu0b_v, alu1_v, alu2_v;
+    logic [3:0]  alu0_pick_id_l [0:1];
+    logic [1:0]  alu0_pick_v_l;
+    logic [3:0]  alu2_id_l      [0:1];
+    logic [3:0]  alu2_stg_l     [0:1];
+    logic [1:0]  alu2_cdst_l    [0:1];
+    logic [1:0]  alu2_adst_l    [0:1];
+    logic [3:0]  a2_nxt_stg_l   [0:1];
+    logic [1:0]  a2_nxt_tex_en_l, a2_nxt_ind_act_l, a2_nxt_need_tx_l;
 
     logic        ind1_v, ind2_v;
     logic [3:0]  ind1_id, ind2_id;
@@ -771,70 +773,17 @@ module flipper_gx_tev (
     wire        tp0_fire         = tex_pick_v && tp1_can_accept;
     wire        tp1_fire         = tp1_v && tex_req_ready;
 
-    wire [4:0]  alu0_pick_res    = pick_oldest16_fast(ctx_ready_alu_mask, retire_mask_hi);
-    wire        alu0_pick_v      = alu0_pick_res[4];
-    wire [3:0]  alu0_pick_id     = alu0_pick_res[3:0];
+    // GX-V2: Even (Lane 0, mask 16'h5555) & Odd (Lane 1, mask 16'hAAAA) Dual-Issue ALU Arbiters
+    wire [4:0]  alu0_pick_res_e  = pick_oldest16_fast(ctx_ready_alu_mask & 16'h5555, retire_mask_hi);
+    wire [4:0]  alu0_pick_res_o  = pick_oldest16_fast(ctx_ready_alu_mask & 16'hAAAA, retire_mask_hi);
+    assign alu0_pick_v_l[0]      = alu0_pick_res_e[4];
+    assign alu0_pick_id_l[0]     = alu0_pick_res_e[3:0];
+    assign alu0_pick_v_l[1]      = alu0_pick_res_o[4];
+    assign alu0_pick_id_l[1]     = alu0_pick_res_o[3:0];
 
     wire [4:0]  ind_pick_res     = pick_oldest16_fast(ctx_ind_mul_mask,   retire_mask_hi);
     wire        ind_mul_pick_v   = ind_pick_res[4];
     wire [3:0]  ind_mul_pick_id  = ind_pick_res[3:0];
-
-    // -------------------------------------------------------------------------
-    // ALU Stage 0B: Input / Konst / Swap-Table Mux from Registered alu0b_* FFs
-    //   (Cuts Path #5 from 16 levels -> <= 8 levels!)
-    // -------------------------------------------------------------------------
-    wire [3:0]  a0_stg      = alu0b_stg;
-    wire [23:0] cenv        = tev_color_env[a0_stg];
-    wire [23:0] aenv        = tev_alpha_env[a0_stg];
-    wire [23:0] ord         = tev_order[a0_stg[3:1]];
-    wire [2:0]  stg_ras_ch  = stg_get_ras(a0_stg, ord);
-    wire [23:0] kreg        = tev_ksel[a0_stg[3:1]];
-    wire [4:0]  kc_sel      = a0_stg[0] ? kreg[18:14] : kreg[8:4];
-    wire [4:0]  ka_sel      = a0_stg[0] ? kreg[23:19] : kreg[13:9];
-
-    wire [31:0] a0_ras0     = ctx_ras0[alu0b_id];
-    wire [31:0] a0_ras1     = ctx_ras1[alu0b_id];
-    wire [31:0] a0_tex      = alu0b_tex_v  ? ctx_tex[alu0b_id]        : 32'hFFFF_FFFF;
-    wire [7:0]  a0_bump_a   = alu0b_bump_v ? ctx_ind_bump_a[alu0b_id] : 8'd0;
-
-    logic [7:0] cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a;
-    always_comb begin
-        case (stg_ras_ch)
-            3'd1:       begin cur_ras_r = a0_ras1[31:24]; cur_ras_g = a0_ras1[23:16]; cur_ras_b = a0_ras1[15:8]; cur_ras_a = a0_ras1[7:0]; end
-            3'd5, 3'd6: begin cur_ras_r = a0_bump_a;      cur_ras_g = a0_bump_a;      cur_ras_b = a0_bump_a;     cur_ras_a = a0_bump_a;    end
-            3'd7:       begin cur_ras_r = 8'd0;           cur_ras_g = 8'd0;           cur_ras_b = 8'd0;          cur_ras_a = 8'd0;         end
-            default:    begin cur_ras_r = a0_ras0[31:24]; cur_ras_g = a0_ras0[23:16]; cur_ras_b = a0_ras0[15:8]; cur_ras_a = a0_ras0[7:0]; end
-        endcase
-    end
-
-    logic [7:0] konst_r, konst_g, konst_b, konst_a;
-    always_comb begin
-        case (kc_sel)
-            5'd0: begin konst_r=8'hFF; konst_g=8'hFF; konst_b=8'hFF; end
-            5'd1: begin konst_r=8'hDF; konst_g=8'hDF; konst_b=8'hDF; end
-            5'd2: begin konst_r=8'hBF; konst_g=8'hBF; konst_b=8'hBF; end
-            5'd3: begin konst_r=8'h9F; konst_g=8'h9F; konst_b=8'h9F; end
-            5'd4: begin konst_r=8'h80; konst_g=8'h80; konst_b=8'h80; end
-            5'd5: begin konst_r=8'h60; konst_g=8'h60; konst_b=8'h60; end
-            5'd6: begin konst_r=8'h40; konst_g=8'h40; konst_b=8'h40; end
-            5'd7: begin konst_r=8'h20; konst_g=8'h20; konst_b=8'h20; end
-            5'd12,5'd13,5'd14,5'd15: begin konst_r=kreg_r[kc_sel[1:0]]; konst_g=kreg_g[kc_sel[1:0]]; konst_b=kreg_b[kc_sel[1:0]]; end
-            5'd16,5'd17,5'd18,5'd19: begin konst_r=kreg_r[kc_sel[1:0]]; konst_g=kreg_r[kc_sel[1:0]]; konst_b=kreg_r[kc_sel[1:0]]; end
-            5'd20,5'd21,5'd22,5'd23: begin konst_r=kreg_g[kc_sel[1:0]]; konst_g=kreg_g[kc_sel[1:0]]; konst_b=kreg_g[kc_sel[1:0]]; end
-            5'd24,5'd25,5'd26,5'd27: begin konst_r=kreg_b[kc_sel[1:0]]; konst_g=kreg_b[kc_sel[1:0]]; konst_b=kreg_b[kc_sel[1:0]]; end
-            5'd28,5'd29,5'd30,5'd31: begin konst_r=kreg_a[kc_sel[1:0]]; konst_g=kreg_a[kc_sel[1:0]]; konst_b=kreg_a[kc_sel[1:0]]; end
-            default: begin konst_r=8'hFF; konst_g=8'hFF; konst_b=8'hFF; end
-        endcase
-        case (ka_sel)
-            5'd0: konst_a=8'hFF; 5'd1: konst_a=8'hDF; 5'd2: konst_a=8'hBF; 5'd3: konst_a=8'h9F;
-            5'd4: konst_a=8'h80; 5'd5: konst_a=8'h60; 5'd6: konst_a=8'h40; 5'd7: konst_a=8'h20;
-            5'd16,5'd17,5'd18,5'd19: konst_a=kreg_r[ka_sel[1:0]];
-            5'd20,5'd21,5'd22,5'd23: konst_a=kreg_g[ka_sel[1:0]];
-            5'd24,5'd25,5'd26,5'd27: konst_a=kreg_b[ka_sel[1:0]];
-            5'd28,5'd29,5'd30,5'd31: konst_a=kreg_a[ka_sel[1:0]];
-            default: konst_a=8'hFF;
-        endcase
-    end
 
     function automatic logic [7:0] swap_ch(input logic [1:0] sel, input logic [7:0] r, g, b, a);
         case (sel)
@@ -844,186 +793,6 @@ module flipper_gx_tev (
             2'd3: swap_ch = a;
         endcase
     endfunction
-
-    wire [1:0] rswap_id = aenv[1:0];
-    wire [1:0] tswap_id = aenv[3:2];
-    wire [7:0] sw_ras_r = swap_ch(tev_ksel[{rswap_id, 1'b0}][1:0], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
-    wire [7:0] sw_ras_g = swap_ch(tev_ksel[{rswap_id, 1'b0}][3:2], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
-    wire [7:0] sw_ras_b = swap_ch(tev_ksel[{rswap_id, 1'b1}][1:0], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
-    wire [7:0] sw_ras_a = swap_ch(tev_ksel[{rswap_id, 1'b1}][3:2], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
-    wire [7:0] sw_tex_r = swap_ch(tev_ksel[{tswap_id, 1'b0}][1:0], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
-    wire [7:0] sw_tex_g = swap_ch(tev_ksel[{tswap_id, 1'b0}][3:2], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
-    wire [7:0] sw_tex_b = swap_ch(tev_ksel[{tswap_id, 1'b1}][1:0], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
-    wire [7:0] sw_tex_a = swap_ch(tev_ksel[{tswap_id, 1'b1}][3:2], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
-
-    wire [3:0] a0_cwr = alu0b_cwr;
-    wire [3:0] a0_awr = alu0b_awr;
-    wire signed [11:0] a0_cr0 = a0_cwr[0] ? ctx_cr0[alu0b_id_c] : creg_init_r[0];
-    wire signed [11:0] a0_cr1 = a0_cwr[1] ? ctx_cr1[alu0b_id_c] : creg_init_r[1];
-    wire signed [11:0] a0_cr2 = a0_cwr[2] ? ctx_cr2[alu0b_id_c] : creg_init_r[2];
-    wire signed [11:0] a0_cr3 = a0_cwr[3] ? ctx_cr3[alu0b_id_c] : creg_init_r[3];
-    wire signed [11:0] a0_cg0 = a0_cwr[0] ? ctx_cg0[alu0b_id_c] : creg_init_g[0];
-    wire signed [11:0] a0_cg1 = a0_cwr[1] ? ctx_cg1[alu0b_id_c] : creg_init_g[1];
-    wire signed [11:0] a0_cg2 = a0_cwr[2] ? ctx_cg2[alu0b_id_c] : creg_init_g[2];
-    wire signed [11:0] a0_cg3 = a0_cwr[3] ? ctx_cg3[alu0b_id_c] : creg_init_g[3];
-    wire signed [11:0] a0_cb0 = a0_cwr[0] ? ctx_cb0[alu0b_id_c] : creg_init_b[0];
-    wire signed [11:0] a0_cb1 = a0_cwr[1] ? ctx_cb1[alu0b_id_c] : creg_init_b[1];
-    wire signed [11:0] a0_cb2 = a0_cwr[2] ? ctx_cb2[alu0b_id_c] : creg_init_b[2];
-    wire signed [11:0] a0_cb3 = a0_cwr[3] ? ctx_cb3[alu0b_id_c] : creg_init_b[3];
-    wire signed [11:0] a0_ca0 = a0_awr[0] ? ctx_ca0[alu0b_id]   : creg_init_a[0];
-    wire signed [11:0] a0_ca1 = a0_awr[1] ? ctx_ca1[alu0b_id]   : creg_init_a[1];
-    wire signed [11:0] a0_ca2 = a0_awr[2] ? ctx_ca2[alu0b_id]   : creg_init_a[2];
-    wire signed [11:0] a0_ca3 = a0_awr[3] ? ctx_ca3[alu0b_id]   : creg_init_a[3];
-
-    function automatic logic [23:0] sel_c_in(input logic [3:0] s);
-        case (s)
-            4'd0:  sel_c_in = {clamp8_s12(a0_cr0), clamp8_s12(a0_cg0), clamp8_s12(a0_cb0)};
-            4'd1:  sel_c_in = {3{clamp8_s12(a0_ca0)}};
-            4'd2:  sel_c_in = {clamp8_s12(a0_cr1), clamp8_s12(a0_cg1), clamp8_s12(a0_cb1)};
-            4'd3:  sel_c_in = {3{clamp8_s12(a0_ca1)}};
-            4'd4:  sel_c_in = {clamp8_s12(a0_cr2), clamp8_s12(a0_cg2), clamp8_s12(a0_cb2)};
-            4'd5:  sel_c_in = {3{clamp8_s12(a0_ca2)}};
-            4'd6:  sel_c_in = {clamp8_s12(a0_cr3), clamp8_s12(a0_cg3), clamp8_s12(a0_cb3)};
-            4'd7:  sel_c_in = {3{clamp8_s12(a0_ca3)}};
-            4'd8:  sel_c_in = {sw_tex_r, sw_tex_g, sw_tex_b};
-            4'd9:  sel_c_in = {3{sw_tex_a}};
-            4'd10: sel_c_in = {sw_ras_r, sw_ras_g, sw_ras_b};
-            4'd11: sel_c_in = {3{sw_ras_a}};
-            4'd12: sel_c_in = 24'hFF_FF_FF;
-            4'd13: sel_c_in = 24'h80_80_80;
-            4'd14: sel_c_in = {konst_r, konst_g, konst_b};
-            4'd15: sel_c_in = 24'h00_00_00;
-        endcase
-    endfunction
-
-    function automatic logic [7:0] sel_a_in(input logic [2:0] s);
-        case (s)
-            3'd0: sel_a_in = clamp8_s12(a0_ca0);
-            3'd1: sel_a_in = clamp8_s12(a0_ca1);
-            3'd2: sel_a_in = clamp8_s12(a0_ca2);
-            3'd3: sel_a_in = clamp8_s12(a0_ca3);
-            3'd4: sel_a_in = sw_tex_a;
-            3'd5: sel_a_in = sw_ras_a;
-            3'd6: sel_a_in = konst_a;
-            3'd7: sel_a_in = 8'd0;
-        endcase
-    endfunction
-
-    wire [23:0] ca_rgb = sel_c_in(cenv[15:12]);
-    wire [23:0] cb_rgb = sel_c_in(cenv[11:8]);
-    wire [23:0] cc_rgb = sel_c_in(cenv[7:4]);
-    wire [23:0] cd_rgb = sel_c_in(cenv[3:0]);
-    wire [7:0]  aa_v   = sel_a_in(aenv[15:13]);
-    wire [7:0]  ab_v   = sel_a_in(aenv[12:10]);
-    wire [7:0]  ac_v   = sel_a_in(aenv[9:7]);
-    wire [7:0]  ad_v   = sel_a_in(aenv[6:4]);
-
-    logic signed [11:0] cd_r, cd_g, cd_b, ad_s;
-    always_comb begin
-        case (cenv[3:0])
-            4'd0: begin cd_r = a0_cr0; cd_g = a0_cg0; cd_b = a0_cb0; end
-            4'd1: begin cd_r = a0_ca0; cd_g = a0_ca0; cd_b = a0_ca0; end
-            4'd2: begin cd_r = a0_cr1; cd_g = a0_cg1; cd_b = a0_cb1; end
-            4'd3: begin cd_r = a0_ca1; cd_g = a0_ca1; cd_b = a0_ca1; end
-            4'd4: begin cd_r = a0_cr2; cd_g = a0_cg2; cd_b = a0_cb2; end
-            4'd5: begin cd_r = a0_ca2; cd_g = a0_ca2; cd_b = a0_ca2; end
-            4'd6: begin cd_r = a0_cr3; cd_g = a0_cg3; cd_b = a0_cb3; end
-            4'd7: begin cd_r = a0_ca3; cd_g = a0_ca3; cd_b = a0_ca3; end
-            default: begin cd_r = {4'd0, cd_rgb[23:16]}; cd_g = {4'd0, cd_rgb[15:8]}; cd_b = {4'd0, cd_rgb[7:0]}; end
-        endcase
-        case (aenv[6:4])
-            3'd0: ad_s = a0_ca0;
-            3'd1: ad_s = a0_ca1;
-            3'd2: ad_s = a0_ca2;
-            3'd3: ad_s = a0_ca3;
-            default: ad_s = {4'd0, ad_v};
-        endcase
-    end
-
-    wire stg_c_no_mul = (cenv[17:16] == 2'd3) ||
-                        ((cenv[15:12] == 4'd15) && ((cenv[11:8] == 4'd15) || (cenv[7:4] == 4'd15)));
-    wire stg_a_no_mul = (aenv[17:16] == 2'd3) ||
-                        ((aenv[15:13] == 3'd7)  && ((aenv[12:10] == 3'd7) || (aenv[9:7] == 3'd7)));
-    wire stg_skip_mul = stg_c_no_mul && stg_a_no_mul;
-
-    // -------------------------------------------------------------------------
-    // ALU Stage 1 (Reset-Free DSP48E2 Blend Multiply + Compare Mode Pre-Compute!)
-    // & ALU Stage 2 (Finish/WB — #1 Critical Path Slashed from 20 -> ~9 Levels!)
-    // -------------------------------------------------------------------------
-    logic [23:0]        ca_rgb_r1, cb_rgb_r1, cc_rgb_r1;
-    logic signed [11:0] cd_r_r1, cd_g_r1, cd_b_r1, ad_s_r1;
-    logic [7:0]         aa_r1, ab_r1, ac_r1;
-    logic [23:0]        cenv_r1, aenv_r1;
-    logic               bterm_zero_r1;
-
-    logic [23:0]        cc_rgb_r2;
-    logic signed [11:0] cd_r_r2, cd_g_r2, cd_b_r2, ad_s_r2;
-    logic [7:0]         ac_r2;
-    logic [23:0]        cenv_r2, aenv_r2;
-    logic               bterm_zero_r2;
-    logic               cmp_res_r_r2, cmp_res_g_r2, cmp_res_b_r2, cmp_a_res_r2;
-
-    (* use_dsp = "yes" *) logic signed [18:0] bterm_r_raw, bterm_g_raw, bterm_b_raw, bterm_a_raw;
-
-    // GX-V1 Critical Path Fix: Compare Mode evaluated in ALU1 in parallel with DSP48E2 multiply!
-    wire cmp_r8_1    = cenv_r1[18] ? (ca_rgb_r1[23:16] == cb_rgb_r1[23:16]) : (ca_rgb_r1[23:16] > cb_rgb_r1[23:16]);
-    wire cmp_gr16_1  = cenv_r1[18] ? ({ca_rgb_r1[15:8], ca_rgb_r1[23:16]} == {cb_rgb_r1[15:8], cb_rgb_r1[23:16]})
-                                   : ({ca_rgb_r1[15:8], ca_rgb_r1[23:16]} >  {cb_rgb_r1[15:8], cb_rgb_r1[23:16]});
-    wire cmp_bgr24_1 = cenv_r1[18] ? ({ca_rgb_r1[7:0], ca_rgb_r1[15:8], ca_rgb_r1[23:16]} == {cb_rgb_r1[7:0], cb_rgb_r1[15:8], cb_rgb_r1[23:16]})
-                                   : ({ca_rgb_r1[7:0], ca_rgb_r1[15:8], ca_rgb_r1[23:16]} >  {cb_rgb_r1[7:0], cb_rgb_r1[15:8], cb_rgb_r1[23:16]});
-    wire cmp_g8_1    = cenv_r1[18] ? (ca_rgb_r1[15:8] == cb_rgb_r1[15:8]) : (ca_rgb_r1[15:8] > cb_rgb_r1[15:8]);
-    wire cmp_b8_1    = cenv_r1[18] ? (ca_rgb_r1[7:0]  == cb_rgb_r1[7:0])  : (ca_rgb_r1[7:0]  > cb_rgb_r1[7:0]);
-    wire cmp_res_r_1 = (cenv_r1[21:20] == 2'd0) ? cmp_r8_1 : (cenv_r1[21:20] == 2'd1) ? cmp_gr16_1 : (cenv_r1[21:20] == 2'd2) ? cmp_bgr24_1 : cmp_r8_1;
-    wire cmp_res_g_1 = (cenv_r1[21:20] == 2'd0) ? cmp_r8_1 : (cenv_r1[21:20] == 2'd1) ? cmp_gr16_1 : (cenv_r1[21:20] == 2'd2) ? cmp_bgr24_1 : cmp_g8_1;
-    wire cmp_res_b_1 = (cenv_r1[21:20] == 2'd0) ? cmp_r8_1 : (cenv_r1[21:20] == 2'd1) ? cmp_gr16_1 : (cenv_r1[21:20] == 2'd2) ? cmp_bgr24_1 : cmp_b8_1;
-    wire cmp_a_res_1 = (aenv_r1[21:20] == 2'd0) ? (aenv_r1[18] ? (ca_rgb_r1[23:16] == cb_rgb_r1[23:16]) : (ca_rgb_r1[23:16] > cb_rgb_r1[23:16])) :
-                       (aenv_r1[21:20] == 2'd1) ? (aenv_r1[18] ? ({ca_rgb_r1[15:8], ca_rgb_r1[23:16]} == {cb_rgb_r1[15:8], cb_rgb_r1[23:16]})
-                                                              : ({ca_rgb_r1[15:8], ca_rgb_r1[23:16]} >  {cb_rgb_r1[15:8], cb_rgb_r1[23:16]})) :
-                       (aenv_r1[21:20] == 2'd2) ? (aenv_r1[18] ? ({ca_rgb_r1[7:0], ca_rgb_r1[15:8], ca_rgb_r1[23:16]} == {cb_rgb_r1[7:0], cb_rgb_r1[15:8], cb_rgb_r1[23:16]})
-                                                              : ({ca_rgb_r1[7:0], ca_rgb_r1[15:8], ca_rgb_r1[23:16]} >  {cb_rgb_r1[7:0], cb_rgb_r1[15:8], cb_rgb_r1[23:16]})) :
-                                                  (aenv_r1[18] ? (aa_r1 == ab_r1) : (aa_r1 > ab_r1));
-
-    always_ff @(posedge clk) begin
-        // ALU0A -> ALU0B: register picked context ID, stage & dirty masks (breaks Path #5!)
-        if (alu0_pick_v) begin
-            alu0b_id     <= alu0_pick_id;
-            alu0b_id_c   <= alu0_pick_id;
-            alu0b_stg    <= ctx_stg[alu0_pick_id];
-            alu0b_cwr    <= ctx_c_wr[alu0_pick_id];
-            alu0b_awr    <= ctx_a_wr[alu0_pick_id];
-            alu0b_tex_v  <= ctx_tex_valid[alu0_pick_id];
-            alu0b_bump_v <= ctx_ind_bump_v[alu0_pick_id];
-        end
-        // ALU0B -> ALU1: operand select, swap & clamp from registered alu0b_* FFs
-        if (alu0b_v) begin
-            ca_rgb_r1     <= ca_rgb; cb_rgb_r1 <= cb_rgb; cc_rgb_r1 <= cc_rgb;
-            cd_r_r1       <= cd_r;   cd_g_r1   <= cd_g;   cd_b_r1   <= cd_b;
-            aa_r1         <= aa_v;   ab_r1     <= ab_v;   ac_r1     <= ac_v;
-            ad_s_r1       <= ad_s;
-            cenv_r1       <= cenv;   aenv_r1   <= aenv;
-            bterm_zero_r1 <= stg_skip_mul;
-            alu1_id       <= alu0b_id;
-            alu1_stg      <= alu0b_stg;
-        end
-        if (alu1_v) begin
-            bterm_r_raw   <= tev_blend_raw(ca_rgb_r1[23:16], cb_rgb_r1[23:16], cc_rgb_r1[23:16]);
-            bterm_g_raw   <= tev_blend_raw(ca_rgb_r1[15:8],  cb_rgb_r1[15:8],  cc_rgb_r1[15:8]);
-            bterm_b_raw   <= tev_blend_raw(ca_rgb_r1[7:0],   cb_rgb_r1[7:0],   cc_rgb_r1[7:0]);
-            bterm_a_raw   <= tev_blend_raw(aa_r1, ab_r1, ac_r1);
-            cc_rgb_r2     <= cc_rgb_r1;
-            cd_r_r2       <= cd_r_r1;   cd_g_r2   <= cd_g_r1;   cd_b_r2   <= cd_b_r1;
-            ac_r2         <= ac_r1;
-            ad_s_r2       <= ad_s_r1;
-            cenv_r2       <= cenv_r1;   aenv_r2   <= aenv_r1;
-            bterm_zero_r2 <= bterm_zero_r1;
-            cmp_res_r_r2  <= cmp_res_r_1;
-            cmp_res_g_r2  <= cmp_res_g_1;
-            cmp_res_b_r2  <= cmp_res_b_1;
-            cmp_a_res_r2  <= cmp_a_res_1;
-            alu2_id       <= alu1_id;
-            alu2_stg      <= alu1_stg;
-        end
-    end
 
     function automatic logic signed [11:0] tev_cmp_clamp(input logic signed [11:0] d, input logic [7:0] c, input logic pass, input logic do_clamp);
         logic signed [13:0] sum_v;
@@ -1041,53 +810,340 @@ module flipper_gx_tev (
         end
     endfunction
 
-    wire [7:0] bt_r = bterm_zero_r2 ? 8'd0 : bterm_r_raw[15:8];
-    wire [7:0] bt_g = bterm_zero_r2 ? 8'd0 : bterm_g_raw[15:8];
-    wire [7:0] bt_b = bterm_zero_r2 ? 8'd0 : bterm_b_raw[15:8];
-    wire [7:0] bt_a = bterm_zero_r2 ? 8'd0 : bterm_a_raw[15:8];
+    genvar L;
+    generate
+        for (L = 0; L < 2; L = L + 1) begin : gen_alu_lane
+            (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 32 *) logic [3:0] alu0b_id;
+            (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 32 *) logic [3:0] alu0b_id_c;
+            logic [3:0]  alu0b_stg;
+            logic [3:0]  alu0b_cwr, alu0b_awr;
+            logic        alu0b_tex_v, alu0b_bump_v;
+            logic [3:0]  alu1_id, alu2_id;
+            logic [3:0]  alu1_stg, alu2_stg;
 
-    wire signed [11:0] next_r = (cenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(cd_r_r2, cc_rgb_r2[23:16], cmp_res_r_r2, cenv_r2[19])
-                                                         : tev_stage_finish(bt_r, cd_r_r2, cenv_r2[18], cenv_r2[17:16], cenv_r2[21:20], cenv_r2[19]);
-    wire signed [11:0] next_g = (cenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(cd_g_r2, cc_rgb_r2[15:8],  cmp_res_g_r2, cenv_r2[19])
-                                                         : tev_stage_finish(bt_g, cd_g_r2, cenv_r2[18], cenv_r2[17:16], cenv_r2[21:20], cenv_r2[19]);
-    wire signed [11:0] next_b = (cenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(cd_b_r2, cc_rgb_r2[7:0],   cmp_res_b_r2, cenv_r2[19])
-                                                         : tev_stage_finish(bt_b, cd_b_r2, cenv_r2[18], cenv_r2[17:16], cenv_r2[21:20], cenv_r2[19]);
-    wire signed [11:0] next_a = (aenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(ad_s_r2, ac_r2,            cmp_a_res_r2, aenv_r2[19])
-                                                         : tev_stage_finish(bt_a, ad_s_r2, aenv_r2[18], aenv_r2[17:16], aenv_r2[21:20], aenv_r2[19]);
+            wire [3:0]  a0_stg      = alu0b_stg;
+            wire [23:0] cenv        = tev_color_env[a0_stg];
+            wire [23:0] aenv        = tev_alpha_env[a0_stg];
+            wire [23:0] ord         = tev_order[a0_stg[3:1]];
+            wire [2:0]  stg_ras_ch  = stg_get_ras(a0_stg, ord);
+            wire [23:0] kreg        = tev_ksel[a0_stg[3:1]];
+            wire [4:0]  kc_sel      = a0_stg[0] ? kreg[18:14] : kreg[8:4];
+            wire [4:0]  ka_sel      = a0_stg[0] ? kreg[23:19] : kreg[13:9];
 
-    wire signed [11:0] a2_prev_r = ctx_c_wr[alu2_id][0] ? ctx_cr0[alu2_id] : creg_init_r[0];
-    wire signed [11:0] a2_prev_g = ctx_c_wr[alu2_id][0] ? ctx_cg0[alu2_id] : creg_init_g[0];
-    wire signed [11:0] a2_prev_b = ctx_c_wr[alu2_id][0] ? ctx_cb0[alu2_id] : creg_init_b[0];
-    wire signed [11:0] a2_prev_a = ctx_a_wr[alu2_id][0] ? ctx_ca0[alu2_id] : creg_init_a[0];
+            wire [31:0] a0_ras0     = ctx_ras0_b[L][alu0b_id[3:1]];
+            wire [31:0] a0_ras1     = ctx_ras1_b[L][alu0b_id[3:1]];
+            wire [31:0] a0_tex      = alu0b_tex_v  ? ctx_tex_b[L][alu0b_id[3:1]]        : 32'hFFFF_FFFF;
+            wire [7:0]  a0_bump_a   = alu0b_bump_v ? ctx_ind_bump_a_b[L][alu0b_id[3:1]] : 8'd0;
 
-    wire [7:0]  a2_fin_r = clamp8_s12((cenv_r2[23:22] == 2'd0) ? next_r : a2_prev_r);
-    wire [7:0]  a2_fin_g = clamp8_s12((cenv_r2[23:22] == 2'd0) ? next_g : a2_prev_g);
-    wire [7:0]  a2_fin_b = clamp8_s12((cenv_r2[23:22] == 2'd0) ? next_b : a2_prev_b);
-    wire [7:0]  a2_fin_a = clamp8_s12((aenv_r2[23:22] == 2'd0) ? next_a : a2_prev_a);
+            logic [7:0] cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a;
+            always_comb begin
+                case (stg_ras_ch)
+                    3'd1:       begin cur_ras_r = a0_ras1[31:24]; cur_ras_g = a0_ras1[23:16]; cur_ras_b = a0_ras1[15:8]; cur_ras_a = a0_ras1[7:0]; end
+                    3'd5, 3'd6: begin cur_ras_r = a0_bump_a;      cur_ras_g = a0_bump_a;      cur_ras_b = a0_bump_a;     cur_ras_a = a0_bump_a;    end
+                    3'd7:       begin cur_ras_r = 8'd0;           cur_ras_g = 8'd0;           cur_ras_b = 8'd0;          cur_ras_a = 8'd0;         end
+                    default:    begin cur_ras_r = a0_ras0[31:24]; cur_ras_g = a0_ras0[23:16]; cur_ras_b = a0_ras0[15:8]; cur_ras_a = a0_ras0[7:0]; end
+                endcase
+            end
 
-    // Next-stage TEX check after ALU2
-    wire [3:0]  a2_nxt_stg     = alu2_stg + 4'd1;
-    wire [23:0] a2_nxt_ord     = tev_order[a2_nxt_stg[3:1]];
-    wire        a2_nxt_tex_en  = stg_is_tex_en(a2_nxt_stg, a2_nxt_ord);
-    wire [2:0]  a2_nxt_map     = stg_get_map(a2_nxt_stg, a2_nxt_ord);
-    wire [2:0]  a2_nxt_tc      = stg_get_tc(a2_nxt_stg, a2_nxt_ord);
-    wire [23:0] a2_nxt_icmd    = ind_cmd[a2_nxt_stg];
-    wire        a2_nxt_ind_act = ind_mode_c && ({1'b0, a2_nxt_icmd[1:0]} < num_ind_stages) &&
-                                 (a2_nxt_icmd[12:9] != 4'd0 || a2_nxt_icmd[8:7] != 2'd0);
-    wire        a2_nxt_need_tx = a2_nxt_tex_en && (
-        (ind_mode_c && a2_nxt_icmd[20]) ||
-        !ctx_tex_valid[alu2_id] ||
-        (ctx_tex_map[alu2_id] != a2_nxt_map) ||
-        (ctx_tex_tc[alu2_id]  != a2_nxt_tc)  ||
-        ctx_tex_ind[alu2_id]
-    );
+            logic [7:0] konst_r, konst_g, konst_b, konst_a;
+            always_comb begin
+                case (kc_sel)
+                    5'd0: begin konst_r=8'hFF; konst_g=8'hFF; konst_b=8'hFF; end
+                    5'd1: begin konst_r=8'hDF; konst_g=8'hDF; konst_b=8'hDF; end
+                    5'd2: begin konst_r=8'hBF; konst_g=8'hBF; konst_b=8'hBF; end
+                    5'd3: begin konst_r=8'h9F; konst_g=8'h9F; konst_b=8'h9F; end
+                    5'd4: begin konst_r=8'h80; konst_g=8'h80; konst_b=8'h80; end
+                    5'd5: begin konst_r=8'h60; konst_g=8'h60; konst_b=8'h60; end
+                    5'd6: begin konst_r=8'h40; konst_g=8'h40; konst_b=8'h40; end
+                    5'd7: begin konst_r=8'h20; konst_g=8'h20; konst_b=8'h20; end
+                    5'd12: begin konst_r=kreg_r[0]; konst_g=kreg_g[0]; konst_b=kreg_b[0]; end
+                    5'd13: begin konst_r=kreg_r[1]; konst_g=kreg_g[1]; konst_b=kreg_b[1]; end
+                    5'd14: begin konst_r=kreg_r[2]; konst_g=kreg_g[2]; konst_b=kreg_b[2]; end
+                    5'd15: begin konst_r=kreg_r[3]; konst_g=kreg_g[3]; konst_b=kreg_b[3]; end
+                    5'd16: begin konst_r=kreg_r[0]; konst_g=kreg_r[0]; konst_b=kreg_r[0]; end
+                    5'd17: begin konst_r=kreg_r[1]; konst_g=kreg_r[1]; konst_b=kreg_r[1]; end
+                    5'd18: begin konst_r=kreg_r[2]; konst_g=kreg_r[2]; konst_b=kreg_r[2]; end
+                    5'd19: begin konst_r=kreg_r[3]; konst_g=kreg_r[3]; konst_b=kreg_r[3]; end
+                    5'd20: begin konst_r=kreg_g[0]; konst_g=kreg_g[0]; konst_b=kreg_g[0]; end
+                    5'd21: begin konst_r=kreg_g[1]; konst_g=kreg_g[1]; konst_b=kreg_g[1]; end
+                    5'd22: begin konst_r=kreg_g[2]; konst_g=kreg_g[2]; konst_b=kreg_g[2]; end
+                    5'd23: begin konst_r=kreg_g[3]; konst_g=kreg_g[3]; konst_b=kreg_g[3]; end
+                    5'd24: begin konst_r=kreg_b[0]; konst_g=kreg_b[0]; konst_b=kreg_b[0]; end
+                    5'd25: begin konst_r=kreg_b[1]; konst_g=kreg_b[1]; konst_b=kreg_b[1]; end
+                    5'd26: begin konst_r=kreg_b[2]; konst_g=kreg_b[2]; konst_b=kreg_b[2]; end
+                    5'd27: begin konst_r=kreg_b[3]; konst_g=kreg_b[3]; konst_b=kreg_b[3]; end
+                    5'd28: begin konst_r=kreg_a[0]; konst_g=kreg_a[0]; konst_b=kreg_a[0]; end
+                    5'd29: begin konst_r=kreg_a[1]; konst_g=kreg_a[1]; konst_b=kreg_a[1]; end
+                    5'd30: begin konst_r=kreg_a[2]; konst_g=kreg_a[2]; konst_b=kreg_a[2]; end
+                    5'd31: begin konst_r=kreg_a[3]; konst_g=kreg_a[3]; konst_b=kreg_a[3]; end
+                    default: begin konst_r=8'hFF; konst_g=8'hFF; konst_b=8'hFF; end
+                endcase
+                case (ka_sel)
+                    5'd0: konst_a=8'hFF; 5'd1: konst_a=8'hDF; 5'd2: konst_a=8'hBF; 5'd3: konst_a=8'h9F;
+                    5'd4: konst_a=8'h80; 5'd5: konst_a=8'h60; 5'd6: konst_a=8'h40; 5'd7: konst_a=8'h20;
+                    5'd16: konst_a=kreg_r[0]; 5'd17: konst_a=kreg_r[1]; 5'd18: konst_a=kreg_r[2]; 5'd19: konst_a=kreg_r[3];
+                    5'd20: konst_a=kreg_g[0]; 5'd21: konst_a=kreg_g[1]; 5'd22: konst_a=kreg_g[2]; 5'd23: konst_a=kreg_g[3];
+                    5'd24: konst_a=kreg_b[0]; 5'd25: konst_a=kreg_b[1]; 5'd26: konst_a=kreg_b[2]; 5'd27: konst_a=kreg_b[3];
+                    5'd28: konst_a=kreg_a[0]; 5'd29: konst_a=kreg_a[1]; 5'd30: konst_a=kreg_a[2]; 5'd31: konst_a=kreg_a[3];
+                    default: konst_a=8'hFF;
+                endcase
+            end
+
+            wire [1:0]  rswap_id = aenv[1:0];
+            wire [1:0]  tswap_id = aenv[3:2];
+            wire [7:0]  sw_ras_r = swap_ch(tev_ksel[{rswap_id, 1'b0}][1:0], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
+            wire [7:0]  sw_ras_g = swap_ch(tev_ksel[{rswap_id, 1'b0}][3:2], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
+            wire [7:0]  sw_ras_b = swap_ch(tev_ksel[{rswap_id, 1'b1}][1:0], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
+            wire [7:0]  sw_ras_a = swap_ch(tev_ksel[{rswap_id, 1'b1}][3:2], cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a);
+            wire [7:0]  sw_tex_r = swap_ch(tev_ksel[{tswap_id, 1'b0}][1:0], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
+            wire [7:0]  sw_tex_g = swap_ch(tev_ksel[{tswap_id, 1'b0}][3:2], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
+            wire [7:0]  sw_tex_b = swap_ch(tev_ksel[{tswap_id, 1'b1}][1:0], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
+            wire [7:0]  sw_tex_a = swap_ch(tev_ksel[{tswap_id, 1'b1}][3:2], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
+
+            wire signed [11:0] a0_cr0 = alu0b_cwr[0] ? ctx_cr0_b[L][alu0b_id_c[3:1]] : creg_init_r[0];
+            wire signed [11:0] a0_cr1 = alu0b_cwr[1] ? ctx_cr1_b[L][alu0b_id_c[3:1]] : creg_init_r[1];
+            wire signed [11:0] a0_cr2 = alu0b_cwr[2] ? ctx_cr2_b[L][alu0b_id_c[3:1]] : creg_init_r[2];
+            wire signed [11:0] a0_cr3 = alu0b_cwr[3] ? ctx_cr3_b[L][alu0b_id_c[3:1]] : creg_init_r[3];
+            wire signed [11:0] a0_cg0 = alu0b_cwr[0] ? ctx_cg0_b[L][alu0b_id_c[3:1]] : creg_init_g[0];
+            wire signed [11:0] a0_cg1 = alu0b_cwr[1] ? ctx_cg1_b[L][alu0b_id_c[3:1]] : creg_init_g[1];
+            wire signed [11:0] a0_cg2 = alu0b_cwr[2] ? ctx_cg2_b[L][alu0b_id_c[3:1]] : creg_init_g[2];
+            wire signed [11:0] a0_cg3 = alu0b_cwr[3] ? ctx_cg3_b[L][alu0b_id_c[3:1]] : creg_init_g[3];
+            wire signed [11:0] a0_cb0 = alu0b_cwr[0] ? ctx_cb0_b[L][alu0b_id_c[3:1]] : creg_init_b[0];
+            wire signed [11:0] a0_cb1 = alu0b_cwr[1] ? ctx_cb1_b[L][alu0b_id_c[3:1]] : creg_init_b[1];
+            wire signed [11:0] a0_cb2 = alu0b_cwr[2] ? ctx_cb2_b[L][alu0b_id_c[3:1]] : creg_init_b[2];
+            wire signed [11:0] a0_cb3 = alu0b_cwr[3] ? ctx_cb3_b[L][alu0b_id_c[3:1]] : creg_init_b[3];
+            wire signed [11:0] a0_ca0 = alu0b_awr[0] ? ctx_ca0_b[L][alu0b_id_c[3:1]] : creg_init_a[0];
+            wire signed [11:0] a0_ca1 = alu0b_awr[1] ? ctx_ca1_b[L][alu0b_id_c[3:1]] : creg_init_a[1];
+            wire signed [11:0] a0_ca2 = alu0b_awr[2] ? ctx_ca2_b[L][alu0b_id_c[3:1]] : creg_init_a[2];
+            wire signed [11:0] a0_ca3 = alu0b_awr[3] ? ctx_ca3_b[L][alu0b_id_c[3:1]] : creg_init_a[3];
+
+            wire [23:0] r0_u8 = {clamp8_s12(a0_cr0), clamp8_s12(a0_cg0), clamp8_s12(a0_cb0)};
+            wire [23:0] r1_u8 = {clamp8_s12(a0_cr1), clamp8_s12(a0_cg1), clamp8_s12(a0_cb1)};
+            wire [23:0] r2_u8 = {clamp8_s12(a0_cr2), clamp8_s12(a0_cg2), clamp8_s12(a0_cb2)};
+            wire [23:0] r3_u8 = {clamp8_s12(a0_cr3), clamp8_s12(a0_cg3), clamp8_s12(a0_cb3)};
+            wire [7:0]  a0_u8 = clamp8_s12(a0_ca0);
+            wire [7:0]  a1_u8 = clamp8_s12(a0_ca1);
+            wire [7:0]  a2_u8 = clamp8_s12(a0_ca2);
+            wire [7:0]  a3_u8 = clamp8_s12(a0_ca3);
+
+            function automatic logic [23:0] sel_col_l(input logic [3:0] s);
+                case (s)
+                    4'd0:  sel_col_l = r0_u8;
+                    4'd1:  sel_col_l = {a0_u8, a0_u8, a0_u8};
+                    4'd2:  sel_col_l = r1_u8;
+                    4'd3:  sel_col_l = {a1_u8, a1_u8, a1_u8};
+                    4'd4:  sel_col_l = r2_u8;
+                    4'd5:  sel_col_l = {a2_u8, a2_u8, a2_u8};
+                    4'd6:  sel_col_l = r3_u8;
+                    4'd7:  sel_col_l = {a3_u8, a3_u8, a3_u8};
+                    4'd8:  sel_col_l = {sw_tex_r, sw_tex_g, sw_tex_b};
+                    4'd9:  sel_col_l = {sw_tex_a, sw_tex_a, sw_tex_a};
+                    4'd10: sel_col_l = {sw_ras_r, sw_ras_g, sw_ras_b};
+                    4'd11: sel_col_l = {sw_ras_a, sw_ras_a, sw_ras_a};
+                    4'd12: sel_col_l = 24'hFFFFFF;
+                    4'd13: sel_col_l = 24'h808080;
+                    4'd14: sel_col_l = {konst_r, konst_g, konst_b};
+                    default: sel_col_l = 24'h000000;
+                endcase
+            endfunction
+
+            function automatic logic [7:0] sel_alp_l(input logic [2:0] s);
+                case (s)
+                    3'd0: sel_alp_l = a0_u8;
+                    3'd1: sel_alp_l = a1_u8;
+                    3'd2: sel_alp_l = a2_u8;
+                    3'd3: sel_alp_l = a3_u8;
+                    3'd4: sel_alp_l = sw_tex_a;
+                    3'd5: sel_alp_l = sw_ras_a;
+                    3'd6: sel_alp_l = konst_a;
+                    default: sel_alp_l = 8'h00;
+                endcase
+            endfunction
+
+            wire [23:0] ca_rgb = sel_col_l(cenv[15:12]);
+            wire [23:0] cb_rgb = sel_col_l(cenv[11:8]);
+            wire [23:0] cc_rgb = sel_col_l(cenv[7:4]);
+            wire [23:0] cd_rgb = sel_col_l(cenv[3:0]);
+            wire [7:0]  aa_v   = sel_alp_l(aenv[15:13]);
+            wire [7:0]  ab_v   = sel_alp_l(aenv[12:10]);
+            wire [7:0]  ac_v   = sel_alp_l(aenv[9:7]);
+            wire [7:0]  ad_v   = sel_alp_l(aenv[6:4]);
+
+            logic signed [11:0] cd_r, cd_g, cd_b, ad_s;
+            always_comb begin
+                case (cenv[3:0])
+                    4'd0: begin cd_r = a0_cr0; cd_g = a0_cg0; cd_b = a0_cb0; end
+                    4'd1: begin cd_r = a0_ca0; cd_g = a0_ca0; cd_b = a0_ca0; end
+                    4'd2: begin cd_r = a0_cr1; cd_g = a0_cg1; cd_b = a0_cb1; end
+                    4'd3: begin cd_r = a0_ca1; cd_g = a0_ca1; cd_b = a0_ca1; end
+                    4'd4: begin cd_r = a0_cr2; cd_g = a0_cg2; cd_b = a0_cb2; end
+                    4'd5: begin cd_r = a0_ca2; cd_g = a0_ca2; cd_b = a0_ca2; end
+                    4'd6: begin cd_r = a0_cr3; cd_g = a0_cg3; cd_b = a0_cb3; end
+                    4'd7: begin cd_r = a0_ca3; cd_g = a0_ca3; cd_b = a0_ca3; end
+                    default: begin cd_r = {4'd0, cd_rgb[23:16]}; cd_g = {4'd0, cd_rgb[15:8]}; cd_b = {4'd0, cd_rgb[7:0]}; end
+                endcase
+                case (aenv[6:4])
+                    3'd0: ad_s = a0_ca0;
+                    3'd1: ad_s = a0_ca1;
+                    3'd2: ad_s = a0_ca2;
+                    3'd3: ad_s = a0_ca3;
+                    default: ad_s = {4'd0, ad_v};
+                endcase
+            end
+
+            wire stg_c_no_mul = (cenv[17:16] == 2'd3) ||
+                                ((cenv[15:12] == 4'd15) && ((cenv[11:8] == 4'd15) || (cenv[7:4] == 4'd15)));
+            wire stg_a_no_mul = (aenv[17:16] == 2'd3) ||
+                                ((aenv[15:13] == 3'd7)  && ((aenv[12:10] == 3'd7) || (aenv[9:7] == 3'd7)));
+            wire stg_skip_mul = stg_c_no_mul && stg_a_no_mul;
+
+            logic [23:0]        ca_rgb_r1, cb_rgb_r1, cc_rgb_r1;
+            logic signed [11:0] cd_r_r1, cd_g_r1, cd_b_r1, ad_s_r1;
+            logic [7:0]         aa_r1, ab_r1, ac_r1;
+            logic [23:0]        cenv_r1, aenv_r1;
+            logic               bterm_zero_r1;
+
+            logic [23:0]        cc_rgb_r2;
+            logic signed [11:0] cd_r_r2, cd_g_r2, cd_b_r2, ad_s_r2;
+            logic [7:0]         ac_r2;
+            logic [23:0]        cenv_r2, aenv_r2;
+            logic               bterm_zero_r2;
+            logic               cmp_res_r_r2, cmp_res_g_r2, cmp_res_b_r2, cmp_a_res_r2;
+
+            (* use_dsp = "yes" *) logic signed [18:0] bterm_r_raw, bterm_g_raw, bterm_b_raw, bterm_a_raw;
+
+            wire cmp_r8_1    = cenv_r1[18] ? (ca_rgb_r1[23:16] == cb_rgb_r1[23:16]) : (ca_rgb_r1[23:16] > cb_rgb_r1[23:16]);
+            wire cmp_gr16_1  = cenv_r1[18] ? ({ca_rgb_r1[15:8], ca_rgb_r1[23:16]} == {cb_rgb_r1[15:8], cb_rgb_r1[23:16]})
+                                           : ({ca_rgb_r1[15:8], ca_rgb_r1[23:16]} >  {cb_rgb_r1[15:8], cb_rgb_r1[23:16]});
+            wire cmp_bgr24_1 = cenv_r1[18] ? ({ca_rgb_r1[7:0], ca_rgb_r1[15:8], ca_rgb_r1[23:16]} == {cb_rgb_r1[7:0], cb_rgb_r1[15:8], cb_rgb_r1[23:16]})
+                                           : ({ca_rgb_r1[7:0], ca_rgb_r1[15:8], ca_rgb_r1[23:16]} >  {cb_rgb_r1[7:0], cb_rgb_r1[15:8], cb_rgb_r1[23:16]});
+            wire cmp_g8_1    = cenv_r1[18] ? (ca_rgb_r1[15:8] == cb_rgb_r1[15:8]) : (ca_rgb_r1[15:8] > cb_rgb_r1[15:8]);
+            wire cmp_b8_1    = cenv_r1[18] ? (ca_rgb_r1[7:0]  == cb_rgb_r1[7:0])  : (ca_rgb_r1[7:0]  > cb_rgb_r1[7:0]);
+            wire cmp_res_r_1 = (cenv_r1[21:20] == 2'd0) ? cmp_r8_1 : (cenv_r1[21:20] == 2'd1) ? cmp_gr16_1 : (cenv_r1[21:20] == 2'd2) ? cmp_bgr24_1 : cmp_r8_1;
+            wire cmp_res_g_1 = (cenv_r1[21:20] == 2'd0) ? cmp_r8_1 : (cenv_r1[21:20] == 2'd1) ? cmp_gr16_1 : (cenv_r1[21:20] == 2'd2) ? cmp_bgr24_1 : cmp_g8_1;
+            wire cmp_res_b_1 = (cenv_r1[21:20] == 2'd0) ? cmp_r8_1 : (cenv_r1[21:20] == 2'd1) ? cmp_gr16_1 : (cenv_r1[21:20] == 2'd2) ? cmp_bgr24_1 : cmp_b8_1;
+            wire cmp_a_res_1 = (aenv_r1[21:20] == 2'd0) ? (aenv_r1[18] ? (ca_rgb_r1[23:16] == cb_rgb_r1[23:16]) : (ca_rgb_r1[23:16] > cb_rgb_r1[23:16])) :
+                               (aenv_r1[21:20] == 2'd1) ? (aenv_r1[18] ? ({ca_rgb_r1[15:8], ca_rgb_r1[23:16]} == {cb_rgb_r1[15:8], cb_rgb_r1[23:16]})
+                                                                      : ({ca_rgb_r1[15:8], ca_rgb_r1[23:16]} >  {cb_rgb_r1[15:8], cb_rgb_r1[23:16]})) :
+                               (aenv_r1[21:20] == 2'd2) ? (aenv_r1[18] ? ({ca_rgb_r1[7:0], ca_rgb_r1[15:8], ca_rgb_r1[23:16]} == {cb_rgb_r1[7:0], cb_rgb_r1[15:8], cb_rgb_r1[23:16]})
+                                                                      : ({ca_rgb_r1[7:0], ca_rgb_r1[15:8], ca_rgb_r1[23:16]} >  {cb_rgb_r1[7:0], cb_rgb_r1[15:8], cb_rgb_r1[23:16]})) :
+                                                          (aenv_r1[18] ? (aa_r1 == ab_r1) : (aa_r1 > ab_r1));
+
+            wire [7:0] bt_r = bterm_zero_r2 ? 8'd0 : bterm_r_raw[15:8];
+            wire [7:0] bt_g = bterm_zero_r2 ? 8'd0 : bterm_g_raw[15:8];
+            wire [7:0] bt_b = bterm_zero_r2 ? 8'd0 : bterm_b_raw[15:8];
+            wire [7:0] bt_a = bterm_zero_r2 ? 8'd0 : bterm_a_raw[15:8];
+
+            wire signed [11:0] next_r = (cenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(cd_r_r2, cc_rgb_r2[23:16], cmp_res_r_r2, cenv_r2[19])
+                                                                 : tev_stage_finish(bt_r, cd_r_r2, cenv_r2[18], cenv_r2[17:16], cenv_r2[21:20], cenv_r2[19]);
+            wire signed [11:0] next_g = (cenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(cd_g_r2, cc_rgb_r2[15:8],  cmp_res_g_r2, cenv_r2[19])
+                                                                 : tev_stage_finish(bt_g, cd_g_r2, cenv_r2[18], cenv_r2[17:16], cenv_r2[21:20], cenv_r2[19]);
+            wire signed [11:0] next_b = (cenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(cd_b_r2, cc_rgb_r2[7:0],   cmp_res_b_r2, cenv_r2[19])
+                                                                 : tev_stage_finish(bt_b, cd_b_r2, cenv_r2[18], cenv_r2[17:16], cenv_r2[21:20], cenv_r2[19]);
+            wire signed [11:0] next_a = (aenv_r2[17:16] == 2'd3) ? tev_cmp_clamp(ad_s_r2, ac_r2,            cmp_a_res_r2, aenv_r2[19])
+                                                                 : tev_stage_finish(bt_a, ad_s_r2, aenv_r2[18], aenv_r2[17:16], aenv_r2[21:20], aenv_r2[19]);
+
+            wire signed [11:0] a2_prev_r = ctx_c_wr[alu2_id][0] ? ctx_cr0_b[L][alu2_id[3:1]] : creg_init_r[0];
+            wire signed [11:0] a2_prev_g = ctx_c_wr[alu2_id][0] ? ctx_cg0_b[L][alu2_id[3:1]] : creg_init_g[0];
+            wire signed [11:0] a2_prev_b = ctx_c_wr[alu2_id][0] ? ctx_cb0_b[L][alu2_id[3:1]] : creg_init_b[0];
+            wire signed [11:0] a2_prev_a = ctx_a_wr[alu2_id][0] ? ctx_ca0_b[L][alu2_id[3:1]] : creg_init_a[0];
+
+            wire [7:0]  a2_fin_r = clamp8_s12((cenv_r2[23:22] == 2'd0) ? next_r : a2_prev_r);
+            wire [7:0]  a2_fin_g = clamp8_s12((cenv_r2[23:22] == 2'd0) ? next_g : a2_prev_g);
+            wire [7:0]  a2_fin_b = clamp8_s12((cenv_r2[23:22] == 2'd0) ? next_b : a2_prev_b);
+            wire [7:0]  a2_fin_a = clamp8_s12((aenv_r2[23:22] == 2'd0) ? next_a : a2_prev_a);
+
+            wire [3:0]  a2_nxt_stg     = alu2_stg + 4'd1;
+            wire [23:0] a2_nxt_ord     = tev_order[a2_nxt_stg[3:1]];
+            wire        a2_nxt_tex_en  = stg_is_tex_en(a2_nxt_stg, a2_nxt_ord);
+            wire [2:0]  a2_nxt_map     = stg_get_map(a2_nxt_stg, a2_nxt_ord);
+            wire [2:0]  a2_nxt_tc      = stg_get_tc(a2_nxt_stg, a2_nxt_ord);
+            wire [23:0] a2_nxt_icmd    = ind_cmd[a2_nxt_stg];
+            wire        a2_nxt_ind_act = ind_mode_c && ({1'b0, a2_nxt_icmd[1:0]} < num_ind_stages) &&
+                                         (a2_nxt_icmd[12:9] != 4'd0 || a2_nxt_icmd[8:7] != 2'd0);
+            wire        a2_nxt_need_tx = a2_nxt_tex_en && (
+                (ind_mode_c && a2_nxt_icmd[20]) ||
+                !ctx_tex_valid[alu2_id] ||
+                (ctx_tex_map[alu2_id] != a2_nxt_map) ||
+                (ctx_tex_tc[alu2_id]  != a2_nxt_tc)  ||
+                ctx_tex_ind[alu2_id]
+            );
+
+            assign alu2_id_l[L]        = alu2_id;
+            assign alu2_stg_l[L]       = alu2_stg;
+            assign alu2_cdst_l[L]      = cenv_r2[23:22];
+            assign alu2_adst_l[L]      = aenv_r2[23:22];
+            assign a2_nxt_stg_l[L]     = a2_nxt_stg;
+            assign a2_nxt_tex_en_l[L]  = a2_nxt_tex_en;
+            assign a2_nxt_ind_act_l[L] = a2_nxt_ind_act;
+            assign a2_nxt_need_tx_l[L] = a2_nxt_need_tx;
+
+            always_ff @(posedge clk) begin
+                if (alu0_pick_v_l[L]) begin
+                    alu0b_id     <= alu0_pick_id_l[L];
+                    alu0b_id_c   <= alu0_pick_id_l[L];
+                    alu0b_stg    <= ctx_stg[alu0_pick_id_l[L]];
+                    alu0b_cwr    <= ctx_c_wr[alu0_pick_id_l[L]];
+                    alu0b_awr    <= ctx_a_wr[alu0_pick_id_l[L]];
+                    alu0b_tex_v  <= ctx_tex_valid[alu0_pick_id_l[L]];
+                    alu0b_bump_v <= ctx_ind_bump_v[alu0_pick_id_l[L]];
+                end
+                if (alu0b_v[L]) begin
+                    ca_rgb_r1     <= ca_rgb; cb_rgb_r1 <= cb_rgb; cc_rgb_r1 <= cc_rgb;
+                    cd_r_r1       <= cd_r;   cd_g_r1   <= cd_g;   cd_b_r1   <= cd_b;
+                    aa_r1         <= aa_v;   ab_r1     <= ab_v;   ac_r1     <= ac_v;
+                    ad_s_r1       <= ad_s;
+                    cenv_r1       <= cenv;   aenv_r1   <= aenv;
+                    bterm_zero_r1 <= stg_skip_mul;
+                    alu1_id       <= alu0b_id;
+                    alu1_stg      <= alu0b_stg;
+                end
+                if (alu1_v[L]) begin
+                    bterm_r_raw   <= tev_blend_raw(ca_rgb_r1[23:16], cb_rgb_r1[23:16], cc_rgb_r1[23:16]);
+                    bterm_g_raw   <= tev_blend_raw(ca_rgb_r1[15:8],  cb_rgb_r1[15:8],  cc_rgb_r1[15:8]);
+                    bterm_b_raw   <= tev_blend_raw(ca_rgb_r1[7:0],   cb_rgb_r1[7:0],   cc_rgb_r1[7:0]);
+                    bterm_a_raw   <= tev_blend_raw(aa_r1, ab_r1, ac_r1);
+                    cc_rgb_r2     <= cc_rgb_r1;
+                    cd_r_r2       <= cd_r_r1;   cd_g_r2   <= cd_g_r1;   cd_b_r2   <= cd_b_r1;
+                    ac_r2         <= ac_r1;
+                    ad_s_r2       <= ad_s_r1;
+                    cenv_r2       <= cenv_r1;   aenv_r2   <= aenv_r1;
+                    bterm_zero_r2 <= bterm_zero_r1;
+                    cmp_res_r_r2  <= cmp_res_r_1;
+                    cmp_res_g_r2  <= cmp_res_g_1;
+                    cmp_res_b_r2  <= cmp_res_b_1;
+                    cmp_a_res_r2  <= cmp_a_res_1;
+                    alu2_id       <= alu1_id;
+                    alu2_stg      <= alu1_stg;
+                end
+                // Dedicated 1W SDP LUTRAM writeback for Bank L!
+                if (alu2_v[L]) begin
+                    case (cenv_r2[23:22])
+                        2'd0: begin ctx_cr0_b[L][alu2_id[3:1]] <= next_r; ctx_cg0_b[L][alu2_id[3:1]] <= next_g; ctx_cb0_b[L][alu2_id[3:1]] <= next_b; end
+                        2'd1: begin ctx_cr1_b[L][alu2_id[3:1]] <= next_r; ctx_cg1_b[L][alu2_id[3:1]] <= next_g; ctx_cb1_b[L][alu2_id[3:1]] <= next_b; end
+                        2'd2: begin ctx_cr2_b[L][alu2_id[3:1]] <= next_r; ctx_cg2_b[L][alu2_id[3:1]] <= next_g; ctx_cb2_b[L][alu2_id[3:1]] <= next_b; end
+                        2'd3: begin ctx_cr3_b[L][alu2_id[3:1]] <= next_r; ctx_cg3_b[L][alu2_id[3:1]] <= next_g; ctx_cb3_b[L][alu2_id[3:1]] <= next_b; end
+                    endcase
+                    case (aenv_r2[23:22])
+                        2'd0: ctx_ca0_b[L][alu2_id[3:1]] <= next_a;
+                        2'd1: ctx_ca1_b[L][alu2_id[3:1]] <= next_a;
+                        2'd2: ctx_ca2_b[L][alu2_id[3:1]] <= next_a;
+                        2'd3: ctx_ca3_b[L][alu2_id[3:1]] <= next_a;
+                    endcase
+                    if (alu2_stg == num_stages_m1) begin
+                        ctx_out_rgba_b[L][alu2_id[3:1]] <= {a2_fin_r, a2_fin_g, a2_fin_b, a2_fin_a};
+                    end
+                end
+            end
+        end
+    endgenerate
 
     // -------------------------------------------------------------------------
     // In-Order Retire: Alpha Test & ZTex (moved out of ALU2 -> #1 Critical Path Fixed!)
     // Bit-exact because GX Fog never alters alpha (out_a == ctx_out_rgba[retire_ptr][7:0]).
     // -------------------------------------------------------------------------
-    wire [31:0] ret_rgba    = ctx_out_rgba[retire_ptr];
-    wire [31:0] ret_tex     = ctx_tex_valid[retire_ptr] ? ctx_tex[retire_ptr] : 32'hFFFF_FFFF;
+    wire [31:0] ret_rgba    = ctx_out_rgba_b[retire_ptr[0]][retire_ptr[3:1]];
+    wire [31:0] ret_tex     = ctx_tex_valid[retire_ptr] ? ctx_tex_b[retire_ptr[0]][retire_ptr[3:1]] : 32'hFFFF_FFFF;
     wire [23:0] ret_ztex_c  = (bp_ztex_type == 2'd0) ? ({16'd0, ret_tex[7:0]} + bp_ztex0) :
                               (bp_ztex_type == 2'd1) ? ({8'd0,  ret_tex[7:0], ret_tex[31:24]} + bp_ztex0) :
                                                        ({ret_tex[7:0], ret_tex[31:24], ret_tex[23:16]} + bp_ztex0);
@@ -1152,10 +1208,10 @@ module flipper_gx_tev (
             ctx_ind_t[ind_resp_rid] <= ind_resp_icmd[5] ? ((ind_resp_icmd[3:2] == 2'd0) ? ($signed({1'b0, r_t}) - 9'sd128) : ($signed({1'b0, r_t}) + 9'sd1)) : $signed({1'b0, r_t});
             ctx_ind_u[ind_resp_rid] <= ind_resp_icmd[6] ? ((ind_resp_icmd[3:2] == 2'd0) ? ($signed({1'b0, r_u}) - 9'sd128) : ($signed({1'b0, r_u}) + 9'sd1)) : $signed({1'b0, r_u});
             case (ind_resp_icmd[8:7])
-                2'd1:    ctx_ind_bump_a[ind_resp_rid] <= tex_resp_a;
-                2'd2:    ctx_ind_bump_a[ind_resp_rid] <= tex_resp_b;
-                2'd3:    ctx_ind_bump_a[ind_resp_rid] <= tex_resp_g;
-                default: ctx_ind_bump_a[ind_resp_rid] <= 8'd0;
+                2'd1:    ctx_ind_bump_a_b[ind_resp_rid[0]][ind_resp_rid[3:1]] <= tex_resp_a;
+                2'd2:    ctx_ind_bump_a_b[ind_resp_rid[0]][ind_resp_rid[3:1]] <= tex_resp_b;
+                2'd3:    ctx_ind_bump_a_b[ind_resp_rid[0]][ind_resp_rid[3:1]] <= tex_resp_g;
+                default: ctx_ind_bump_a_b[ind_resp_rid[0]][ind_resp_rid[3:1]] <= 8'd0;
             endcase
         end
 
@@ -1196,8 +1252,8 @@ module flipper_gx_tev (
     always_ff @(posedge clk) begin
         // 1. Pixel Ingress -> ctx[alloc_ptr] (1 write port per LUTRAM!)
         if (in_fire) begin
-            ctx_ras0[alloc_ptr] <= {ras_r, ras_g, ras_b, ras_a};
-            ctx_ras1[alloc_ptr] <= {ras1_r, ras1_g, ras1_b, ras1_a};
+            ctx_ras0_b[alloc_ptr[0]][alloc_ptr[3:1]] <= {ras_r, ras_g, ras_b, ras_a};
+            ctx_ras1_b[alloc_ptr[0]][alloc_ptr[3:1]] <= {ras1_r, ras1_g, ras1_b, ras1_a};
             ctx_u[alloc_ptr]    <= pix_u_texel;
             ctx_v[alloc_ptr]    <= pix_v_texel;
             ctx_lod[alloc_ptr]  <= pix_lod;
@@ -1256,27 +1312,10 @@ module flipper_gx_tev (
 
         // 4. TEX Return -> ctx_tex (1 write port!)
         if (tex_resp_valid && !tex_ind_fifo[tex_rd_ptr]) begin
-            ctx_tex[tex_id_fifo[tex_rd_ptr]] <= {tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a};
+            ctx_tex_b[tex_id_fifo[tex_rd_ptr][0]][tex_id_fifo[tex_rd_ptr][3:1]] <= {tex_resp_r, tex_resp_g, tex_resp_b, tex_resp_a};
         end
 
-        // 5. ALU2 Writeback -> 1W SDP LUTRAMs ctx_cr0..3/cg0..3/cb0..3/ca0..3 & ctx_out_rgba
-        if (alu2_v) begin
-            case (cenv_r2[23:22])
-                2'd0: begin ctx_cr0[alu2_id] <= next_r; ctx_cg0[alu2_id] <= next_g; ctx_cb0[alu2_id] <= next_b; end
-                2'd1: begin ctx_cr1[alu2_id] <= next_r; ctx_cg1[alu2_id] <= next_g; ctx_cb1[alu2_id] <= next_b; end
-                2'd2: begin ctx_cr2[alu2_id] <= next_r; ctx_cg2[alu2_id] <= next_g; ctx_cb2[alu2_id] <= next_b; end
-                2'd3: begin ctx_cr3[alu2_id] <= next_r; ctx_cg3[alu2_id] <= next_g; ctx_cb3[alu2_id] <= next_b; end
-            endcase
-            case (aenv_r2[23:22])
-                2'd0: ctx_ca0[alu2_id] <= next_a;
-                2'd1: ctx_ca1[alu2_id] <= next_a;
-                2'd2: ctx_ca2[alu2_id] <= next_a;
-                2'd3: ctx_ca3[alu2_id] <= next_a;
-            endcase
-            if (alu2_stg == num_stages_m1) begin
-                ctx_out_rgba[alu2_id] <= {a2_fin_r, a2_fin_g, a2_fin_b, a2_fin_a};
-            end
-        end
+        // 5. ALU2 Writeback now lives inside gen_alu_lane[0..1] (dedicated 1W SDP banks!)
 
         // 6. In-Order Retire Output Data (including ZTex moved out of ALU2!)
         if (ctx_st[retire_ptr] == CS_DONE) begin
@@ -1324,9 +1363,9 @@ module flipper_gx_tev (
                 tex_ind_fifo[q] <= 1'b0;
             end
             tp1_v          <= 1'b0;
-            alu0b_v        <= 1'b0;
-            alu1_v         <= 1'b0;
-            alu2_v         <= 1'b0;
+            alu0b_v        <= 2'd0;
+            alu1_v         <= 2'd0;
+            alu2_v         <= 2'd0;
             ind1_v         <= 1'b0;
             ind2_v         <= 1'b0;
             f1_v <= 1'b0; f2_v <= 1'b0; f3_v <= 1'b0; f4_v <= 1'b0;
@@ -1345,7 +1384,7 @@ module flipper_gx_tev (
             if (f4_v) ctx_fog_done[f4_id] <= 1'b1;
 
             // ALU & INDTEX pipeline valid advance (ALU0A -> ALU0B -> ALU1 -> ALU2)
-            alu0b_v <= alu0_pick_v;
+            alu0b_v <= alu0_pick_v_l;
             alu1_v  <= alu0b_v;
             alu2_v  <= alu1_v;
             ind1_v  <= ind_mul_pick_v;
@@ -1433,31 +1472,37 @@ module flipper_gx_tev (
                 ctx_need_ind_mask[ind2_id] <= 1'b0;
             end
 
-            // 5. ALU0A Issue
-            if (alu0_pick_v) begin
-                ctx_st[alu0_pick_id]             <= CS_IN_ALU;
-                ctx_ready_alu_mask[alu0_pick_id] <= 1'b0;
+            // 5. GX-V2 Dual-Issue ALU0A Issue (Even Lane 0 & Odd Lane 1 — disjoint context IDs!)
+            for (int ln = 0; ln < 2; ln = ln + 1) begin
+                if (alu0_pick_v_l[ln]) begin
+                    ctx_st[alu0_pick_id_l[ln]]             <= CS_IN_ALU;
+                    ctx_ready_alu_mask[alu0_pick_id_l[ln]] <= 1'b0;
+                end
             end
 
-            // 6. ALU2 Completion -> Dirty Bitmask Update + Next Stage or Done/Wait-Fog
-            if (alu2_v) begin
-                ctx_c_wr[alu2_id][cenv_r2[23:22]] <= 1'b1;
-                ctx_a_wr[alu2_id][aenv_r2[23:22]] <= 1'b1;
-                if (alu2_stg == num_stages_m1) begin
-                    ctx_st[alu2_id] <= fog_en_c ? CS_WAIT_FOG : CS_DONE;
-                end else begin
-                    ctx_stg[alu2_id] <= a2_nxt_stg;
-                    if (a2_nxt_tex_en && a2_nxt_ind_act) begin
-                        ctx_st[alu2_id]            <= CS_NEED_IND;
-                        ctx_need_tex_mask[alu2_id] <= 1'b1;
-                        ctx_need_ind_mask[alu2_id] <= 1'b1;
-                    end else if (a2_nxt_need_tx) begin
-                        ctx_st[alu2_id]            <= CS_NEED_TEX;
-                        ctx_need_tex_mask[alu2_id] <= 1'b1;
-                        ctx_need_ind_mask[alu2_id] <= 1'b0;
+            // 6. GX-V2 Dual-Lane ALU2 Completion (Even & Odd lanes write disjoint context slots!)
+            for (int ln = 0; ln < 2; ln = ln + 1) begin
+                if (alu2_v[ln]) begin
+                    logic [3:0] cid;
+                    cid = alu2_id_l[ln];
+                    ctx_c_wr[cid][alu2_cdst_l[ln]] <= 1'b1;
+                    ctx_a_wr[cid][alu2_adst_l[ln]] <= 1'b1;
+                    if (alu2_stg_l[ln] == num_stages_m1) begin
+                        ctx_st[cid] <= fog_en_c ? CS_WAIT_FOG : CS_DONE;
                     end else begin
-                        ctx_st[alu2_id]             <= CS_READY_ALU;
-                        ctx_ready_alu_mask[alu2_id] <= 1'b1;
+                        ctx_stg[cid] <= a2_nxt_stg_l[ln];
+                        if (a2_nxt_tex_en_l[ln] && a2_nxt_ind_act_l[ln]) begin
+                            ctx_st[cid]            <= CS_NEED_IND;
+                            ctx_need_tex_mask[cid] <= 1'b1;
+                            ctx_need_ind_mask[cid] <= 1'b1;
+                        end else if (a2_nxt_need_tx_l[ln]) begin
+                            ctx_st[cid]            <= CS_NEED_TEX;
+                            ctx_need_tex_mask[cid] <= 1'b1;
+                            ctx_need_ind_mask[cid] <= 1'b0;
+                        end else begin
+                            ctx_st[cid]             <= CS_READY_ALU;
+                            ctx_ready_alu_mask[cid] <= 1'b1;
+                        end
                     end
                 end
             end

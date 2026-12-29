@@ -380,7 +380,7 @@ module flipper_mi #(
     //   - 32-Byte ARLEN=3 Cache-Line Burst Reads (4 x 64-bit beats -> 5x faster refills!)
     // =========================================================================
     // Cross-port AXI4 BVALID write-ordering signals (prevent cross-port RAW/WAW before BVALID!)
-    axi_st_t     cpu_st, gx_st, dma_st;
+    axi_st_t     cpu_st, gx_rd_st, gx_wr_st, dma_st;
     logic [3:0]  gx_b_cnt;  // Up to 8 outstanding posted writes on HP2!
     logic [3:0]  gx_snoop_pend_cnt;
     logic        dma_snoop_pulse;
@@ -390,8 +390,8 @@ module flipper_mi #(
     // MI-1: 32B-line CAM state for HP2 (GX) and HP3 (DMA) cross-port hazard checks
     logic [7:0]  gx_wr_cam_v;
     logic [21:0] gx_b_meta_addr  [0:7]; // PA[24:3] (8-byte slot base; [21:2] = PA[24:5])
-    logic [24:0] gx_lat_addr;
-    logic        gx_lat_split;
+    logic [24:0] gx_rd_lat_addr, gx_wr_lat_addr;
+    logic        gx_rd_lat_split, gx_wr_lat_split;
     logic        dma_lat_split;
     logic [24:0] dma_snoop_addr_r;
     logic [24:0] cpu_lat_addr;
@@ -428,9 +428,10 @@ module flipper_mi #(
 
     assign m_axi_bready       = 1'b1; // Always ready to retire pipelined write responses
     // MI-1: 32B-line Address-CAM cross-port hazard functions (exact RAW/WAW ordering without global stalls!)
-    wire [24:0] cpu_lat_next8 = cpu_lat_addr + 25'd8;
-    wire [24:0] gx_lat_next8  = gx_lat_addr  + 25'd8;
-    wire [25:0] dma_lat_next8 = dma_lat_addr + 26'd8;
+    wire [24:0] cpu_lat_next8   = cpu_lat_addr   + 25'd8;
+    wire [24:0] gx_wr_lat_next8 = gx_wr_lat_addr + 25'd8;
+    wire [24:0] gx_rd_lat_next8 = gx_rd_lat_addr + 25'd8;
+    wire [25:0] dma_lat_next8   = dma_lat_addr   + 26'd8;
 
     function automatic logic gx_wr_haz_line(input logic [19:0] p0, input logic is_sp, input logic [19:0] p1);
         logic h;
@@ -439,12 +440,23 @@ module flipper_mi #(
             if (gx_wr_cam_v[gi] && ((gx_b_meta_addr[gi][21:2] == p0) || (is_sp && (gx_b_meta_addr[gi][21:2] == p1))))
                 h = 1'b1;
         end
-        if (gx_st == A_AW_W) begin
-            if ((gx_lat_addr[24:5] == p0) || (is_sp && (gx_lat_addr[24:5] == p1))) h = 1'b1;
-            if (gx_lat_split && ((gx_lat_next8[24:5] == p0) || (is_sp && (gx_lat_next8[24:5] == p1)))) h = 1'b1;
+        if (gx_wr_st == A_AW_W) begin
+            if ((gx_wr_lat_addr[24:5] == p0) || (is_sp && (gx_wr_lat_addr[24:5] == p1))) h = 1'b1;
+            if (gx_wr_lat_split && ((gx_wr_lat_next8[24:5] == p0) || (is_sp && (gx_wr_lat_next8[24:5] == p1)))) h = 1'b1;
         end
         if (l2_snoop_inval && ((l2_snoop_addr[24:5] == p0) || (is_sp && (l2_snoop_addr[24:5] == p1))))
             h = 1'b1;
+        return h;
+    endfunction
+
+    // GX-M1: Reciprocal 1-line WAR check so HP2 writes never overtake an active HP2 read to the same 32B line
+    function automatic logic gx_rd_haz_line(input logic [19:0] p0, input logic is_sp, input logic [19:0] p1);
+        logic h;
+        h = 1'b0;
+        if (gx_rd_st != A_IDLE) begin
+            if ((gx_rd_lat_addr[24:5] == p0) || (is_sp && (gx_rd_lat_addr[24:5] == p1))) h = 1'b1;
+            if (gx_rd_lat_split && ((gx_rd_lat_next8[24:5] == p0) || (is_sp && (gx_rd_lat_next8[24:5] == p1)))) h = 1'b1;
+        end
         return h;
     endfunction
 
@@ -505,9 +517,18 @@ module flipper_mi #(
     wire        gx_rd_xport_haz = cpu_wr_haz_line(gx_rd_addr[24:5], gx_rd_is_split, gx_rd_next8[24:5]) ||
                                   dma_wr_haz_line(gx_rd_addr[24:5], gx_rd_is_split, gx_rd_next8[24:5]);
 
-    wire        gx_wr_launch    = (gx_st == A_IDLE) && !axi_quiesce && !(vi_req && !vi_ready && (gx_b_cnt == 4'd0) && !vi_xport_haz) &&
+    wire        vi_same_haz     = gx_wr_haz_line(vi_addr[24:5], vi_is_split, vi_next8[24:5]);
+    wire        gx_same_haz     = gx_wr_haz_line(gx_addr[24:5], gx_wr_is_split, gx_next8[24:5]);
+    wire        gx_rd_same_haz  = gx_wr_haz_line(gx_rd_addr[24:5], gx_rd_is_split, gx_rd_next8[24:5]);
+    wire        gx_wr_war_haz   = gx_rd_haz_line(gx_addr[24:5], gx_wr_is_split, gx_next8[24:5]);
+
+    wire        gx_wr_launch    = (gx_wr_st == A_IDLE) && !axi_quiesce &&
                                   gx_req && !gx_ready && gx_we &&
-                                  (gx_meta_used < (gx_wr_is_split ? 5'd7 : 5'd8)) && !gx_xport_haz;
+                                  (gx_meta_used < (gx_wr_is_split ? 5'd7 : 5'd8)) && !gx_xport_haz && !gx_wr_war_haz;
+    wire        vi_launch_haz   = gx_wr_launch && ((gx_addr[24:5] == vi_addr[24:5]) || (vi_is_split && (gx_addr[24:5] == vi_next8[24:5])) ||
+                                                   (gx_wr_is_split && ((gx_next8[24:5] == vi_addr[24:5]) || (vi_is_split && (gx_next8[24:5] == vi_next8[24:5])))));
+    wire        gx_rd_launch_haz = gx_wr_launch && ((gx_addr[24:5] == gx_rd_addr[24:5]) || (gx_rd_is_split && (gx_addr[24:5] == gx_rd_next8[24:5])) ||
+                                                    (gx_wr_is_split && ((gx_next8[24:5] == gx_rd_addr[24:5]) || (gx_rd_is_split && (gx_next8[24:5] == gx_rd_next8[24:5])))));
     assign cpu_wr_outstanding = (cpu_b_cnt != 4'd0) || (cpu_st == A_AW_W);
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -709,14 +730,14 @@ module flipper_mi #(
         end
     endfunction
 
-    logic [1:0]   gx_master; // 0=VI, 1=GX_COPY/WGP, 2=GX_RD
-    logic [2:0]   gx_lat_size;
-    logic [31:0]  gx_lat_wdata;
-    logic [255:0] gx_lat_w256;
-    logic         gx_lat_burst;
-    logic         gx_lat_snoop;
+    logic [1:0]   gx_rd_master; // 0=VI, 1=GX_COPY/WGP, 2=GX_RD
+    logic [2:0]   gx_rd_lat_size, gx_wr_lat_size;
+    logic [31:0]  gx_wr_lat_wdata;
+    logic [255:0] gx_wr_lat_w256;
+    logic         gx_rd_lat_burst, gx_wr_lat_burst;
+    logic         gx_wr_lat_snoop;
     logic [1:0]   gx_w_beat, gx_r_beat;
-    logic         gx_beat2;
+    logic         gx_rd_beat2, gx_wr_beat2;
     logic [63:0]  gx_beat1_rdata;
     logic         gx_aw_done, gx_w_done;
     logic [127:0] gx_w128;
@@ -730,25 +751,32 @@ module flipper_mi #(
     logic [1:0]  gx_snoop_sub;          // 0..3 sub-slot index for 32B burst snoop
 
     assign m_axi_gx_bready   = 1'b1; // Always ready to retire posted HP2 BVALID asynchronously!
-    assign gx_wr_outstanding = (gx_b_cnt != 4'd0) || (gx_snoop_pend_cnt != 4'd0) || (gx_st == A_AW_W) || l2_snoop_inval;
+    assign gx_wr_outstanding = (gx_b_cnt != 4'd0) || (gx_snoop_pend_cnt != 4'd0) || (gx_wr_st == A_AW_W) || l2_snoop_inval;
     wire   gx_entry_done_w   = !dma_snoop_pulse && (gx_snoop_pend_cnt != 4'd0) && (!gx_b_meta_snoop[gx_b_sptr] || !gx_b_meta_burst[gx_b_sptr] || (gx_snoop_sub == 2'd3));
 
 
 
+    // GX-M1: Independent HP2 Read (gx_rd_st) and Write (gx_wr_st) AXI4 Engines with Per-Line CAM!
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            gx_st             <= A_IDLE;
-            gx_master         <= 2'd0;
-            gx_lat_addr       <= 25'd0;
-            gx_lat_size       <= 3'd4;
-            gx_lat_wdata      <= 32'd0;
-            gx_lat_w256       <= 256'd0;
-            gx_lat_burst      <= 1'b0;
-            gx_lat_snoop      <= 1'b0;
+            gx_rd_st          <= A_IDLE;
+            gx_wr_st          <= A_IDLE;
+            gx_rd_master      <= 2'd0;
+            gx_rd_lat_addr    <= 25'd0;
+            gx_wr_lat_addr    <= 25'd0;
+            gx_rd_lat_size    <= 3'd4;
+            gx_wr_lat_size    <= 3'd4;
+            gx_wr_lat_wdata   <= 32'd0;
+            gx_wr_lat_w256    <= 256'd0;
+            gx_rd_lat_burst   <= 1'b0;
+            gx_wr_lat_burst   <= 1'b0;
+            gx_wr_lat_snoop   <= 1'b0;
             gx_w_beat         <= 2'd0;
             gx_r_beat         <= 2'd0;
-            gx_lat_split      <= 1'b0;
-            gx_beat2          <= 1'b0;
+            gx_rd_lat_split   <= 1'b0;
+            gx_wr_lat_split   <= 1'b0;
+            gx_rd_beat2       <= 1'b0;
+            gx_wr_beat2       <= 1'b0;
             gx_beat1_rdata    <= 64'd0;
             gx_aw_done        <= 1'b0;
             gx_w_done         <= 1'b0;
@@ -787,127 +815,126 @@ module flipper_mi #(
             gx_aw_fin_now      = 1'b0;
             gx_b_fin_now       = m_axi_gx_bvalid && m_axi_gx_bready && (gx_b_cnt != 4'd0);
 
-            case (gx_st)
+            // --- HP2 Read Engine (VI, GX read, TEX/CP read) ---
+            case (gx_rd_st)
                 A_IDLE: begin
-                    gx_beat2 <= 1'b0;
-                    if (!axi_quiesce && vi_req && !vi_ready && (gx_b_cnt == 4'd0) && !vi_xport_haz) begin
-                        gx_master        <= 2'd0;
-                        gx_lat_addr      <= vi_addr;
-                        gx_lat_size      <= 3'd4;
-                        gx_lat_burst     <= 1'b0;
-                        gx_lat_split     <= ({1'b0, vi_addr[2:0]} + 4'd4) > 4'd8;
+                    gx_rd_beat2 <= 1'b0;
+                    if (!axi_quiesce && vi_req && !vi_ready && !vi_same_haz && !vi_xport_haz && !vi_launch_haz) begin
+                        gx_rd_master     <= 2'd0;
+                        gx_rd_lat_addr   <= vi_addr;
+                        gx_rd_lat_size   <= 3'd4;
+                        gx_rd_lat_burst  <= 1'b0;
+                        gx_rd_lat_split  <= vi_is_split;
                         m_axi_gx_araddr  <= to_axi_addr(vi_addr);
                         m_axi_gx_arlen   <= 8'd0;
                         m_axi_gx_arvalid <= 1'b1;
-                        gx_st            <= A_AR;
-                    end else if (!axi_quiesce && gx_req && !gx_ready) begin
-                        logic is_burst_w, is_split_w;
-                        is_burst_w = gx_we && gx_burst && (gx_addr[4:0] == 5'd0);
-                        is_split_w = !is_burst_w && (({1'b0, gx_addr[2:0]} + 4'd4) > 4'd8);
-                        if (gx_we) begin
-                            if ((gx_meta_used < (is_split_w ? 5'd7 : 5'd8)) && !gx_xport_haz) begin
-                                gx_master       <= 2'd1;
-                                gx_lat_addr     <= gx_addr;
-                                gx_lat_size     <= 3'd4;
-                                gx_lat_wdata    <= gx_wdata;
-                                gx_lat_w256     <= gx_wdata256;
-                                gx_lat_burst    <= is_burst_w;
-                                gx_lat_snoop    <= !gx_snoop_skip;
-                                gx_lat_split    <= is_split_w;
-                                gx_w_beat       <= 2'd0;
-                                gx_aw_done      <= 1'b0;
-                                gx_w_done       <= 1'b0;
-                                if (is_burst_w) begin
-                                    m_axi_gx_awaddr  <= to_axi_addr(gx_addr);
-                                    m_axi_gx_awlen   <= 8'd3; // 4-beat 32-byte burst!
-                                    m_axi_gx_awvalid <= 1'b1;
-                                    m_axi_gx_wdata   <= pack_be64_beat(gx_wdata256, 2'd0);
-                                    m_axi_gx_wstrb   <= 8'hFF;
-                                    m_axi_gx_wlast   <= 1'b0;
-                                    m_axi_gx_wvalid  <= 1'b1;
-                                end else begin
-                                    gx_w128           = pack_be128(gx_addr[2:0], 3'd4, gx_wdata);
-                                    gx_s16            = pack_strb16(gx_addr[2:0], 3'd4);
-                                    m_axi_gx_awaddr  <= to_axi_addr(gx_addr);
-                                    m_axi_gx_awlen   <= 8'd0;
-                                    m_axi_gx_awvalid <= 1'b1;
-                                    m_axi_gx_wdata   <= gx_w128[63:0];
-                                    m_axi_gx_wstrb   <= gx_s16[7:0];
-                                    m_axi_gx_wlast   <= 1'b1;
-                                    m_axi_gx_wvalid  <= 1'b1;
-                                end
-                                gx_st <= A_AW_W;
-                            end
-                        end else if ((gx_b_cnt == 4'd0) && !gx_xport_haz) begin
-                            gx_master        <= 2'd1;
-                            gx_lat_addr      <= gx_addr;
-                            gx_lat_size      <= 3'd4;
-                            gx_lat_burst     <= 1'b0;
-                            gx_lat_split     <= is_split_w;
-                            m_axi_gx_araddr  <= to_axi_addr(gx_addr);
-                            m_axi_gx_arlen   <= 8'd0;
-                            m_axi_gx_arvalid <= 1'b1;
-                            gx_st            <= A_AR;
-                        end
-                    end else if (!axi_quiesce && gx_rd_req && !gx_rd_ready && (gx_b_cnt == 4'd0) && !gx_rd_xport_haz) begin
-                        logic is_burst_r, is_split_r;
-                        is_burst_r       = gx_rd_burst && (gx_rd_addr[4:0] == 5'd0);
-                        is_split_r       = !is_burst_r && (({1'b0, gx_rd_addr[2:0]} + {1'b0, gx_rd_size}) > 4'd8);
-                        gx_master        <= 2'd2;
-                        gx_lat_addr      <= gx_rd_addr;
-                        gx_lat_size      <= gx_rd_size;
-                        gx_lat_burst     <= is_burst_r;
-                        gx_lat_split     <= is_split_r;
-                        gx_r_beat        <= 2'd0;
-                        m_axi_gx_araddr  <= is_burst_r ? to_axi_addr({gx_rd_addr[24:5], 5'b00000}) : to_axi_addr(gx_rd_addr);
-                        m_axi_gx_arlen   <= is_burst_r ? 8'd3 : 8'd0;
+                        gx_rd_st         <= A_AR;
+                    end else if (!axi_quiesce && gx_req && !gx_ready && !gx_we && !gx_same_haz && !gx_xport_haz) begin
+                        gx_rd_master     <= 2'd1;
+                        gx_rd_lat_addr   <= gx_addr;
+                        gx_rd_lat_size   <= 3'd4;
+                        gx_rd_lat_burst  <= 1'b0;
+                        gx_rd_lat_split  <= gx_wr_is_split;
+                        m_axi_gx_araddr  <= to_axi_addr(gx_addr);
+                        m_axi_gx_arlen   <= 8'd0;
                         m_axi_gx_arvalid <= 1'b1;
-                        gx_st            <= A_AR;
+                        gx_rd_st         <= A_AR;
+                    end else if (!axi_quiesce && gx_rd_req && !gx_rd_ready && !gx_rd_same_haz && !gx_rd_xport_haz && !gx_rd_launch_haz) begin
+                        gx_rd_master     <= 2'd2;
+                        gx_rd_lat_addr   <= gx_rd_addr;
+                        gx_rd_lat_size   <= gx_rd_size;
+                        gx_rd_lat_burst  <= gx_rd_is_burst;
+                        gx_rd_lat_split  <= gx_rd_is_split;
+                        gx_r_beat        <= 2'd0;
+                        m_axi_gx_araddr  <= gx_rd_is_burst ? to_axi_addr({gx_rd_addr[24:5], 5'b00000}) : to_axi_addr(gx_rd_addr);
+                        m_axi_gx_arlen   <= gx_rd_is_burst ? 8'd3 : 8'd0;
+                        m_axi_gx_arvalid <= 1'b1;
+                        gx_rd_st         <= A_AR;
                     end
                 end
                 A_AR: begin
                     if (m_axi_gx_arready) begin
                         m_axi_gx_arvalid <= 1'b0;
                         m_axi_gx_rready  <= 1'b1;
-                        gx_st            <= A_R;
+                        gx_rd_st         <= A_R;
                     end
                 end
                 A_R: begin
                     if (m_axi_gx_rvalid) begin
-                        if (gx_lat_burst) begin
+                        if (gx_rd_lat_burst) begin
                             gx_rd_burst_valid <= 1'b1;
                             gx_rd_burst_idx   <= gx_r_beat;
                             gx_rd_rdata64     <= m_axi_gx_rdata;
                             if (m_axi_gx_rlast || (gx_r_beat == 2'd3)) begin
                                 m_axi_gx_rready <= 1'b0;
                                 gx_rd_ready     <= 1'b1;
-                                gx_st           <= A_IDLE;
+                                gx_rd_st        <= A_IDLE;
                             end else begin
                                 gx_r_beat <= gx_r_beat + 2'd1;
                             end
                         end else begin
                             m_axi_gx_rready <= 1'b0;
-                            if (gx_lat_split && !gx_beat2) begin
+                            if (gx_rd_lat_split && !gx_rd_beat2) begin
                                 gx_beat1_rdata   <= m_axi_gx_rdata;
-                                gx_beat2         <= 1'b1;
-                                m_axi_gx_araddr  <= to_axi_addr(gx_lat_addr + 25'd8);
+                                gx_rd_beat2      <= 1'b1;
+                                m_axi_gx_araddr  <= to_axi_addr(gx_rd_lat_addr + 25'd8);
                                 m_axi_gx_arlen   <= 8'd0;
                                 m_axi_gx_arvalid <= 1'b1;
-                                gx_st            <= A_AR;
+                                gx_rd_st         <= A_AR;
                             end else begin
                                 gx_rd_final = unpack_be128(
-                                    gx_lat_addr[2:0], gx_lat_size,
-                                    gx_beat2 ? {m_axi_gx_rdata, gx_beat1_rdata} : {64'd0, m_axi_gx_rdata}
+                                    gx_rd_lat_addr[2:0], gx_rd_lat_size,
+                                    gx_rd_beat2 ? {m_axi_gx_rdata, gx_beat1_rdata} : {64'd0, m_axi_gx_rdata}
                                 );
-                                case (gx_master)
+                                case (gx_rd_master)
                                     2'd0: begin vi_ready    <= 1'b1; vi_rdata    <= gx_rd_final; end
                                     2'd1: begin gx_ready    <= 1'b1; gx_rdata    <= gx_rd_final; end
                                     2'd2: begin gx_rd_ready <= 1'b1; gx_rd_rdata <= gx_rd_final; gx_rd_rdata64 <= m_axi_gx_rdata; end
                                     default: ;
                                 endcase
-                                gx_st <= A_IDLE;
+                                gx_rd_st <= A_IDLE;
                             end
                         end
+                    end
+                end
+                default: gx_rd_st <= A_IDLE;
+            endcase
+
+            // --- HP2 Write Engine (WGP / EFB copy bursts, runs concurrently with HP2 Read!) ---
+            case (gx_wr_st)
+                A_IDLE: begin
+                    gx_wr_beat2 <= 1'b0;
+                    if (gx_wr_launch) begin
+                        gx_wr_lat_addr  <= gx_addr;
+                        gx_wr_lat_size  <= 3'd4;
+                        gx_wr_lat_wdata <= gx_wdata;
+                        gx_wr_lat_w256  <= gx_wdata256;
+                        gx_wr_lat_burst <= gx_wr_is_burst;
+                        gx_wr_lat_snoop <= !gx_snoop_skip;
+                        gx_wr_lat_split <= gx_wr_is_split;
+                        gx_w_beat       <= 2'd0;
+                        gx_aw_done      <= 1'b0;
+                        gx_w_done       <= 1'b0;
+                        if (gx_wr_is_burst) begin
+                            m_axi_gx_awaddr  <= to_axi_addr(gx_addr);
+                            m_axi_gx_awlen   <= 8'd3; // 4-beat 32-byte burst!
+                            m_axi_gx_awvalid <= 1'b1;
+                            m_axi_gx_wdata   <= pack_be64_beat(gx_wdata256, 2'd0);
+                            m_axi_gx_wstrb   <= 8'hFF;
+                            m_axi_gx_wlast   <= 1'b0;
+                            m_axi_gx_wvalid  <= 1'b1;
+                        end else begin
+                            gx_w128           = pack_be128(gx_addr[2:0], 3'd4, gx_wdata);
+                            gx_s16            = pack_strb16(gx_addr[2:0], 3'd4);
+                            m_axi_gx_awaddr  <= to_axi_addr(gx_addr);
+                            m_axi_gx_awlen   <= 8'd0;
+                            m_axi_gx_awvalid <= 1'b1;
+                            m_axi_gx_wdata   <= gx_w128[63:0];
+                            m_axi_gx_wstrb   <= gx_s16[7:0];
+                            m_axi_gx_wlast   <= 1'b1;
+                            m_axi_gx_wvalid  <= 1'b1;
+                        end
+                        gx_wr_st <= A_AW_W;
                     end
                 end
                 A_AW_W: begin
@@ -917,11 +944,11 @@ module flipper_mi #(
                         gx_aw_done       <= 1'b1;
                     end
                     if (m_axi_gx_wvalid && m_axi_gx_wready) begin
-                        if (gx_lat_burst && (gx_w_beat != 2'd3)) begin
+                        if (gx_wr_lat_burst && (gx_w_beat != 2'd3)) begin
                             logic [1:0] nxt_b;
                             nxt_b = gx_w_beat + 2'd1;
                             gx_w_beat       <= nxt_b;
-                            m_axi_gx_wdata  <= pack_be64_beat(gx_lat_w256, nxt_b);
+                            m_axi_gx_wdata  <= pack_be64_beat(gx_wr_lat_w256, nxt_b);
                             m_axi_gx_wstrb  <= 8'hFF;
                             m_axi_gx_wlast  <= (nxt_b == 2'd3);
                             m_axi_gx_wvalid <= 1'b1;
@@ -931,20 +958,20 @@ module flipper_mi #(
                         end
                     end
                     aw_done_now     = gx_aw_done || (m_axi_gx_awvalid && m_axi_gx_awready);
-                    w_last_done_now = gx_w_done  || (m_axi_gx_wvalid  && m_axi_gx_wready && (!gx_lat_burst || (gx_w_beat == 2'd3)));
+                    w_last_done_now = gx_w_done  || (m_axi_gx_wvalid  && m_axi_gx_wready && (!gx_wr_lat_burst || (gx_w_beat == 2'd3)));
                     if (aw_done_now && w_last_done_now) begin
                         logic [24:0] snoop_pa;
-                        snoop_pa = gx_beat2 ? (gx_lat_addr + 25'd8) : gx_lat_addr;
+                        snoop_pa = gx_wr_beat2 ? (gx_wr_lat_addr + 25'd8) : gx_wr_lat_addr;
                         gx_aw_fin_now = 1'b1;
-                        gx_b_meta_snoop[gx_b_wptr] <= gx_lat_snoop;
-                        gx_b_meta_burst[gx_b_wptr] <= gx_lat_burst;
+                        gx_b_meta_snoop[gx_b_wptr] <= gx_wr_lat_snoop;
+                        gx_b_meta_burst[gx_b_wptr] <= gx_wr_lat_burst;
                         gx_b_meta_addr[gx_b_wptr]  <= snoop_pa[24:3];
                         gx_b_wptr                  <= gx_b_wptr + 3'd1;
-                        if (!gx_lat_burst && gx_lat_split && !gx_beat2) begin
-                            gx_beat2         <= 1'b1;
-                            gx_w128           = pack_be128(gx_lat_addr[2:0], gx_lat_size, gx_lat_wdata);
-                            gx_s16            = pack_strb16(gx_lat_addr[2:0], gx_lat_size);
-                            m_axi_gx_awaddr  <= to_axi_addr(gx_lat_addr + 25'd8);
+                        if (!gx_wr_lat_burst && gx_wr_lat_split && !gx_wr_beat2) begin
+                            gx_wr_beat2      <= 1'b1;
+                            gx_w128           = pack_be128(gx_wr_lat_addr[2:0], gx_wr_lat_size, gx_wr_lat_wdata);
+                            gx_s16            = pack_strb16(gx_wr_lat_addr[2:0], gx_wr_lat_size);
+                            m_axi_gx_awaddr  <= to_axi_addr(gx_wr_lat_addr + 25'd8);
                             m_axi_gx_awlen   <= 8'd0;
                             m_axi_gx_awvalid <= 1'b1;
                             m_axi_gx_wdata   <= gx_w128[127:64];
@@ -953,15 +980,15 @@ module flipper_mi #(
                             m_axi_gx_wvalid  <= 1'b1;
                             gx_aw_done       <= 1'b0;
                             gx_w_done        <= 1'b0;
-                            gx_st            <= A_AW_W;
+                            gx_wr_st         <= A_AW_W;
                         end else begin
                             // Retire write immediately! BVALID + L2 snoop tracked asynchronously!
                             gx_ready <= 1'b1;
-                            gx_st    <= A_IDLE;
+                            gx_wr_st <= A_IDLE;
                         end
                     end
                 end
-                default: gx_st <= A_IDLE;
+                default: gx_wr_st <= A_IDLE;
             endcase
 
             if (gx_aw_fin_now)   gx_wr_cam_v[gx_b_wptr] <= 1'b1;
@@ -1162,13 +1189,13 @@ module flipper_mi #(
     end
 
     assign axi_idle = (cpu_st == A_IDLE) && (cpu_b_cnt == 4'd0) &&
-                      (gx_st  == A_IDLE) && (gx_b_cnt  == 4'd0) && (gx_snoop_pend_cnt == 4'd0) &&
+                      (gx_rd_st == A_IDLE) && (gx_wr_st == A_IDLE) && (gx_b_cnt == 4'd0) && (gx_snoop_pend_cnt == 4'd0) &&
                       (dma_st == A_IDLE) && (dma_snoop_hold == 2'd0) && !dma_snoop_pulse && !l2_snoop_inval &&
                       !m_axi_arvalid     && !m_axi_awvalid     && !m_axi_wvalid     &&
                       !m_axi_gx_arvalid  && !m_axi_gx_awvalid  && !m_axi_gx_wvalid  &&
                       !m_axi_dma_arvalid && !m_axi_dma_awvalid && !m_axi_dma_wvalid;
     assign dbg_cpu_st    = cpu_st;
-    assign dbg_gx_st     = gx_st;
+    assign dbg_gx_st     = (gx_rd_st != A_IDLE) ? gx_rd_st : gx_wr_st;
     assign dbg_cpu_b_cnt = cpu_b_cnt;
 
 endmodule
