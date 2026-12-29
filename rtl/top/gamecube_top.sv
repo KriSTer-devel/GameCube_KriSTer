@@ -22,7 +22,8 @@ module gamecube_top
     parameter int          AI_FRAC_32K_NUM = 1,          // +N/4 cycles for 32 kHz
     parameter int          TB_CLK_DIV      = 2,          // 81 MHz / 2 = 40.5 MHz (108 MHz / 3 = 36.0 MHz)
     parameter int          RTC_CLK_DIV     = 81_000_000, // 1.000000 Hz RTC tick divider
-    parameter bit          ENABLE_VI_DMA   = 1'b1        // 0 on KV260 (HP1 DP scaler reads XFB; eliminates 91.4% HP2 lock)
+    parameter bit          ENABLE_VI_DMA   = 1'b1,       // 0 on KV260 (HP1 DP scaler reads XFB; eliminates 91.4% HP2 lock)
+    parameter bit          ENABLE_PL_GEKKO = 1'b1        // 1 = 100% PL Gekko+L2 (default); 0 = Hybrid PS Cortex-A53 bridge
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -214,7 +215,27 @@ module gamecube_top
     output logic [31:0] dbg_pe_stat,
     output logic [31:0] dbg_gx_tri_cnt,
     output logic [31:0] dbg_gx_bp_cnt,
-    output logic [31:0] dbg_mi_stat
+    output logic [31:0] dbg_mi_stat,
+
+    // Hybrid PS-Gekko AXI4-Lite Bridge Slave (active only when ENABLE_PL_GEKKO == 1'b0)
+    input  logic [19:0] ps_axi_awaddr  = 20'd0,
+    input  logic        ps_axi_awvalid = 1'b0,
+    output logic        ps_axi_awready,
+    input  logic [31:0] ps_axi_wdata   = 32'd0,
+    input  logic [3:0]  ps_axi_wstrb   = 4'd0,
+    input  logic        ps_axi_wvalid  = 1'b0,
+    output logic        ps_axi_wready,
+    output logic [1:0]  ps_axi_bresp,
+    output logic        ps_axi_bvalid,
+    input  logic        ps_axi_bready  = 1'b0,
+    input  logic [19:0] ps_axi_araddr  = 20'd0,
+    input  logic        ps_axi_arvalid = 1'b0,
+    output logic        ps_axi_arready,
+    output logic [31:0] ps_axi_rdata,
+    output logic [1:0]  ps_axi_rresp,
+    output logic        ps_axi_rvalid,
+    input  logic        ps_axi_rready  = 1'b0,
+    output logic        ps_irq_out
 );
 
     // -------------------------------------------------------------------------
@@ -260,49 +281,116 @@ module gamecube_top
     logic        di_cache_inval_req, di_cache_inval_done;
     logic [24:0] di_cache_inval_addr, di_cache_inval_len;
 
-    gekko_cpu #(
-        .RESET_PC   (RESET_PC),
-        .TB_CLK_DIV (TB_CLK_DIV)
-    ) u_gekko (
-        .clk          (clk),
-        .rst_n        (rst_n),
-        .cpu_enable   (cpu_enable),
-        .boot_pc      (boot_pc),
-        .ext_irq      (cpu_ext_irq),
-        .bus_req      (cpu_bus_req),
-        .bus_we       (cpu_bus_we),
-        .bus_size     (cpu_bus_size),
-        .bus_addr         (cpu_bus_addr),
-        .bus_cached       (cpu_bus_cached),
-        .bus_is_inst      (cpu_bus_is_inst),
-        .cache_inval_en   (cpu_inval_en),
-        .cache_inval_addr (cpu_inval_addr),
-        .dma_snoop_en     (l2_snoop_inval),
-        .dma_snoop_addr   (l2_snoop_addr),
-        .cache_inval_all  (l2_di_ic_inval_all),
-        .di_ic_inval_en   (l2_di_ic_inval_en),
-        .di_ic_inval_addr (l2_di_ic_inval_addr),
-        .ic_burst_valid   (l2_ic_burst_valid),
-        .ic_burst_idx     (l2_ic_burst_idx),
-        .ic_burst_data64  (l2_ic_burst_data64),
-        .l2_wr_posted     (l2_wr_posted),
-        .bus_wdata        (cpu_bus_wdata),
-        .bus_ready    (cpu_bus_ready),
-        .bus_rdata    (cpu_bus_rdata),
-        .wgp_wr_en    (wgp_wr_en),
-        .wgp_wr_size  (wgp_wr_size),
-        .wgp_wr_data  (wgp_wr_data),
-        .wgp_wr_ready (wgp_wr_ready),
-        .wgp_not_empty(wgp_not_empty),
-        .wgp_flush    (wgp_flush),
-        .dbg_pc       (dbg_pc),
-        .dbg_insn     (dbg_insn),
-        .dbg_retired  (dbg_retired),
-        .dbg_r3       (dbg_r3),
-        .dbg_r4       (dbg_r4),
-        .dbg_r5       (dbg_r5),
-        .dbg_halted   (dbg_halted)
-    );
+    logic gx_idle_bridge;
+
+    generate
+        if (ENABLE_PL_GEKKO) begin : gen_pl_gekko
+            gekko_cpu #(
+                .RESET_PC   (RESET_PC),
+                .TB_CLK_DIV (TB_CLK_DIV)
+            ) u_gekko (
+                .clk          (clk),
+                .rst_n        (rst_n),
+                .cpu_enable   (cpu_enable),
+                .boot_pc      (boot_pc),
+                .ext_irq      (cpu_ext_irq),
+                .bus_req      (cpu_bus_req),
+                .bus_we       (cpu_bus_we),
+                .bus_size     (cpu_bus_size),
+                .bus_addr         (cpu_bus_addr),
+                .bus_cached       (cpu_bus_cached),
+                .bus_is_inst      (cpu_bus_is_inst),
+                .cache_inval_en   (cpu_inval_en),
+                .cache_inval_addr (cpu_inval_addr),
+                .dma_snoop_en     (l2_snoop_inval),
+                .dma_snoop_addr   (l2_snoop_addr),
+                .cache_inval_all  (l2_di_ic_inval_all),
+                .di_ic_inval_en   (l2_di_ic_inval_en),
+                .di_ic_inval_addr (l2_di_ic_inval_addr),
+                .ic_burst_valid   (l2_ic_burst_valid),
+                .ic_burst_idx     (l2_ic_burst_idx),
+                .ic_burst_data64  (l2_ic_burst_data64),
+                .l2_wr_posted     (l2_wr_posted),
+                .bus_wdata        (cpu_bus_wdata),
+                .bus_ready    (cpu_bus_ready),
+                .bus_rdata    (cpu_bus_rdata),
+                .wgp_wr_en    (wgp_wr_en),
+                .wgp_wr_size  (wgp_wr_size),
+                .wgp_wr_data  (wgp_wr_data),
+                .wgp_wr_ready (wgp_wr_ready),
+                .wgp_not_empty(wgp_not_empty),
+                .wgp_flush    (wgp_flush),
+                .dbg_pc       (dbg_pc),
+                .dbg_insn     (dbg_insn),
+                .dbg_retired  (dbg_retired),
+                .dbg_r3       (dbg_r3),
+                .dbg_r4       (dbg_r4),
+                .dbg_r5       (dbg_r5),
+                .dbg_halted   (dbg_halted)
+            );
+            assign ps_axi_awready = 1'b0;
+            assign ps_axi_wready  = 1'b0;
+            assign ps_axi_bresp   = 2'b00;
+            assign ps_axi_bvalid  = 1'b0;
+            assign ps_axi_arready = 1'b0;
+            assign ps_axi_rdata   = 32'd0;
+            assign ps_axi_rresp   = 2'b00;
+            assign ps_axi_rvalid  = 1'b0;
+            assign ps_irq_out     = 1'b0;
+        end else begin : gen_ps_bridge
+            ps_gekko_bridge #(
+                .TB_CLK_DIV (TB_CLK_DIV)
+            ) u_ps_bridge (
+                .clk           (clk),
+                .rst_n         (rst_n),
+                .s_axi_awaddr  (ps_axi_awaddr),
+                .s_axi_awvalid (ps_axi_awvalid),
+                .s_axi_awready (ps_axi_awready),
+                .s_axi_wdata   (ps_axi_wdata),
+                .s_axi_wstrb   (ps_axi_wstrb),
+                .s_axi_wvalid  (ps_axi_wvalid),
+                .s_axi_wready  (ps_axi_wready),
+                .s_axi_bresp   (ps_axi_bresp),
+                .s_axi_bvalid  (ps_axi_bvalid),
+                .s_axi_bready  (ps_axi_bready),
+                .s_axi_araddr  (ps_axi_araddr),
+                .s_axi_arvalid (ps_axi_arvalid),
+                .s_axi_arready (ps_axi_arready),
+                .s_axi_rdata   (ps_axi_rdata),
+                .s_axi_rresp   (ps_axi_rresp),
+                .s_axi_rvalid  (ps_axi_rvalid),
+                .s_axi_rready  (ps_axi_rready),
+                .cpu_bus_req   (cpu_bus_req),
+                .cpu_bus_we    (cpu_bus_we),
+                .cpu_bus_size  (cpu_bus_size),
+                .cpu_bus_addr  (cpu_bus_addr),
+                .cpu_bus_wdata (cpu_bus_wdata),
+                .cpu_bus_ready (cpu_bus_ready),
+                .cpu_bus_rdata (cpu_bus_rdata),
+                .wgp_wr_en     (wgp_wr_en),
+                .wgp_wr_size   (wgp_wr_size),
+                .wgp_wr_data   (wgp_wr_data),
+                .wgp_wr_ready  (wgp_wr_ready),
+                .wgp_not_empty (wgp_not_empty),
+                .wgp_level     (wgp_level),
+                .wgp_flush     (wgp_flush),
+                .cpu_ext_irq   (cpu_ext_irq),
+                .gx_idle       (gx_idle_bridge),
+                .ps_irq_out    (ps_irq_out)
+            );
+            assign cpu_bus_cached  = 1'b0;
+            assign cpu_bus_is_inst = 1'b0;
+            assign cpu_inval_en    = 1'b0;
+            assign cpu_inval_addr  = 25'd0;
+            assign dbg_pc          = 32'd0;
+            assign dbg_insn        = 32'd0;
+            assign dbg_retired     = 1'b0;
+            assign dbg_r3          = 32'd0;
+            assign dbg_r4          = 32'd0;
+            assign dbg_r5          = 32'd0;
+            assign dbg_halted      = 1'b0;
+        end
+    endgenerate
 
     // -------------------------------------------------------------------------
     // Gekko 128-Byte Write-Gather Pipe -> GX Command Processor
@@ -662,46 +750,67 @@ module gamecube_top
                            is_err_space  ? 32'd0         : l2_cpu_rdata;
 
     // 8-URAM288 (256 KB) Write-Through Gekko L2 Cache (56 EFB + 8 L2 = 64/64 KV260 URAM288!)
-    gekko_l2_cache u_l2_cache (
-        .clk        (clk),
-        .rst_n      (rst_n),
-        .cpu_req     (l2_cpu_req),
-        .cpu_we      (cpu_bus_we),
-        .cpu_cached  (cpu_bus_cached),
-        .cpu_is_inst (cpu_bus_is_inst),
-        .cpu_size    (cpu_bus_size),
-        .cpu_addr    (cpu_bus_addr[24:0]),
-        .cpu_wdata   (cpu_bus_wdata),
-        .cpu_ready   (l2_cpu_ready),
-        .cpu_rdata       (l2_cpu_rdata),
-        .wr_posted_busy  (l2_wr_posted),
-        .ic_burst_valid  (l2_ic_burst_valid),
-        .ic_burst_idx    (l2_ic_burst_idx),
-        .ic_burst_data64 (l2_ic_burst_data64),
-        .cpu_inval_en     (cpu_inval_en),
-        .cpu_inval_addr   (cpu_inval_addr),
-        .snoop_inval_en   (l2_snoop_inval),
-        .snoop_inval_addr (l2_snoop_addr),
-        .di_inval_req     (di_cache_inval_req),
-        .di_inval_addr    (di_cache_inval_addr),
-        .di_inval_len     (di_cache_inval_len),
-        .di_inval_done    (di_cache_inval_done),
-        .di_ic_inval_en   (l2_di_ic_inval_en),
-        .di_ic_inval_addr (l2_di_ic_inval_addr),
-        .di_ic_inval_all  (l2_di_ic_inval_all),
-        .mi_req            (mi_cpu_req),
-        .mi_we             (mi_cpu_we),
-        .mi_burst          (mi_cpu_burst),
-        .mi_size           (mi_cpu_size),
-        .mi_addr           (mi_cpu_addr),
-        .mi_wdata          (mi_cpu_wdata),
-        .mi_ready          (mi_cpu_ready),
-        .mi_rdata          (mi_cpu_rdata),
-        .mi_rdata64        (mi_cpu_rdata64),
-        .mi_burst_valid    (mi_cpu_burst_valid),
-        .mi_burst_idx      (mi_cpu_burst_idx),
-        .mi_wr_outstanding (mi_cpu_wr_outstanding)
-    );
+    generate
+        if (ENABLE_PL_GEKKO) begin : gen_pl_l2
+            gekko_l2_cache u_l2_cache (
+                .clk        (clk),
+                .rst_n      (rst_n),
+                .cpu_req     (l2_cpu_req),
+                .cpu_we      (cpu_bus_we),
+                .cpu_cached  (cpu_bus_cached),
+                .cpu_is_inst (cpu_bus_is_inst),
+                .cpu_size    (cpu_bus_size),
+                .cpu_addr    (cpu_bus_addr[24:0]),
+                .cpu_wdata   (cpu_bus_wdata),
+                .cpu_ready   (l2_cpu_ready),
+                .cpu_rdata       (l2_cpu_rdata),
+                .wr_posted_busy  (l2_wr_posted),
+                .ic_burst_valid  (l2_ic_burst_valid),
+                .ic_burst_idx    (l2_ic_burst_idx),
+                .ic_burst_data64 (l2_ic_burst_data64),
+                .cpu_inval_en     (cpu_inval_en),
+                .cpu_inval_addr   (cpu_inval_addr),
+                .snoop_inval_en   (l2_snoop_inval),
+                .snoop_inval_addr (l2_snoop_addr),
+                .di_inval_req     (di_cache_inval_req),
+                .di_inval_addr    (di_cache_inval_addr),
+                .di_inval_len     (di_cache_inval_len),
+                .di_inval_done    (di_cache_inval_done),
+                .di_ic_inval_en   (l2_di_ic_inval_en),
+                .di_ic_inval_addr (l2_di_ic_inval_addr),
+                .di_ic_inval_all  (l2_di_ic_inval_all),
+                .mi_req            (mi_cpu_req),
+                .mi_we             (mi_cpu_we),
+                .mi_burst          (mi_cpu_burst),
+                .mi_size           (mi_cpu_size),
+                .mi_addr           (mi_cpu_addr),
+                .mi_wdata          (mi_cpu_wdata),
+                .mi_ready          (mi_cpu_ready),
+                .mi_rdata          (mi_cpu_rdata),
+                .mi_rdata64        (mi_cpu_rdata64),
+                .mi_burst_valid    (mi_cpu_burst_valid),
+                .mi_burst_idx      (mi_cpu_burst_idx),
+                .mi_wr_outstanding (mi_cpu_wr_outstanding)
+            );
+        end else begin : gen_no_l2
+            assign l2_cpu_ready        = 1'b1;
+            assign l2_cpu_rdata        = 32'd0;
+            assign l2_wr_posted        = 1'b0;
+            assign l2_ic_burst_valid   = 1'b0;
+            assign l2_ic_burst_idx     = 2'd0;
+            assign l2_ic_burst_data64  = 64'd0;
+            assign di_cache_inval_done = di_cache_inval_req;
+            assign l2_di_ic_inval_en   = 1'b0;
+            assign l2_di_ic_inval_addr = 20'd0;
+            assign l2_di_ic_inval_all  = 1'b0;
+            assign mi_cpu_req          = 1'b0;
+            assign mi_cpu_we           = 1'b0;
+            assign mi_cpu_burst        = 1'b0;
+            assign mi_cpu_size         = 3'd4;
+            assign mi_cpu_addr         = 25'd0;
+            assign mi_cpu_wdata        = 32'd0;
+        end
+    endgenerate
 
     flipper_mi #(
         .DDR_BASE_ADDR   (DDR_BASE_ADDR),
@@ -1382,6 +1491,8 @@ module gamecube_top
         .dma_ready          (gx_dma_ready)
     );
 
+    assign gx_idle_bridge = (dbg_cp_pst == 5'd0) && !efb_busy && !xf_busy && !tex_busy &&
+                            (dbg_tev_st == 4'd0) && !dbg_dl_active && !dbg_tri_vreg && !wgp_not_empty;
     assign dbg_gx_stat = {dbg_cp_pst, dbg_efb_st, dbg_xf_st, dbg_tex_st, dbg_tev_st,
                           dbg_dl_active, efb_busy, xf_busy, tex_busy, dbg_tri_vreg};
     assign dbg_cp_rptr = {7'd0, dbg_cp_rptr_w};

@@ -25,6 +25,7 @@ set rtl_files [list \
   "$repo_dir/rtl/gekko/gekko_l1_brams.sv" \
   "$repo_dir/rtl/gekko/gekko_l2_cache.sv" \
   "$repo_dir/rtl/gekko/gekko_cpu.sv" \
+  "$repo_dir/rtl/flipper/ps_gekko_bridge.sv" \
   "$repo_dir/rtl/flipper/flipper_pi.sv" \
   "$repo_dir/rtl/flipper/flipper_mi.sv" \
   "$repo_dir/rtl/flipper/flipper_vi.sv" \

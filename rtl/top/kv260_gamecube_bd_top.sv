@@ -946,7 +946,16 @@ module kv260_gamecube_bd_top #(
         .dbg_pe_stat            (dbg_pe_stat),
         .dbg_gx_tri_cnt         (dbg_gx_tri_cnt),
         .dbg_gx_bp_cnt          (dbg_gx_bp_cnt),
-        .dbg_mi_stat            (dbg_mi_stat)
+        .dbg_mi_stat            (dbg_mi_stat),
+        .ps_axi_awready         (),
+        .ps_axi_wready          (),
+        .ps_axi_bresp           (),
+        .ps_axi_bvalid          (),
+        .ps_axi_arready         (),
+        .ps_axi_rdata           (),
+        .ps_axi_rresp           (),
+        .ps_axi_rvalid          (),
+        .ps_irq_out             ()
     );
 
     // =========================================================================
