@@ -218,6 +218,54 @@ module gamecube_top
 );
 
     // -------------------------------------------------------------------------
+    // Local 1-Stage Reset Pipeline FFs per Top-Level Subsystem (Timing Stage 0)
+    // Async-assert / sync-release: all subsystems exit reset on the exact same
+    // cycle while eliminating global rst_gc_n high-fanout recovery routing.
+    // -------------------------------------------------------------------------
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_top_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_gekko_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_wgp_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_l2_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_mi_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_periph_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_dsp_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_gx_cp_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_gx_xf_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_gx_tex_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_gx_tev_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_gx_efb_n;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rst_top_n    <= 1'b0;
+            rst_gekko_n  <= 1'b0;
+            rst_wgp_n    <= 1'b0;
+            rst_l2_n     <= 1'b0;
+            rst_mi_n     <= 1'b0;
+            rst_periph_n <= 1'b0;
+            rst_dsp_n    <= 1'b0;
+            rst_gx_cp_n  <= 1'b0;
+            rst_gx_xf_n  <= 1'b0;
+            rst_gx_tex_n <= 1'b0;
+            rst_gx_tev_n <= 1'b0;
+            rst_gx_efb_n <= 1'b0;
+        end else begin
+            rst_top_n    <= 1'b1;
+            rst_gekko_n  <= 1'b1;
+            rst_wgp_n    <= 1'b1;
+            rst_l2_n     <= 1'b1;
+            rst_mi_n     <= 1'b1;
+            rst_periph_n <= 1'b1;
+            rst_dsp_n    <= 1'b1;
+            rst_gx_cp_n  <= 1'b1;
+            rst_gx_xf_n  <= 1'b1;
+            rst_gx_tex_n <= 1'b1;
+            rst_gx_tev_n <= 1'b1;
+            rst_gx_efb_n <= 1'b1;
+        end
+    end
+
+    // -------------------------------------------------------------------------
     // Internal Interconnect Wires & Phase 16 Debug Telemetry Taps
     // -------------------------------------------------------------------------
     logic [4:0]  dbg_cp_pst, dbg_efb_st, dbg_tex_st;
@@ -265,7 +313,7 @@ module gamecube_top
         .TB_CLK_DIV (TB_CLK_DIV)
     ) u_gekko (
         .clk          (clk),
-        .rst_n        (rst_n),
+        .rst_n        (rst_gekko_n),
         .cpu_enable   (cpu_enable),
         .boot_pc      (boot_pc),
         .ext_irq      (cpu_ext_irq),
@@ -315,7 +363,7 @@ module gamecube_top
 
     gekko_wgp u_wgp (
         .clk           (clk),
-        .rst_n         (rst_n),
+        .rst_n         (rst_wgp_n),
         .cpu_wr_en     (wgp_wr_en),
         .cpu_wr_size   (wgp_wr_size),
         .cpu_wr_data   (wgp_wr_data),
@@ -347,9 +395,9 @@ module gamecube_top
     wire is_err_space  = (cpu_bus_addr[31:28] == 4'hD);
     logic err_done_r;
     wire  pi_err_pulse = cpu_bus_req && is_err_space && !err_done_r;
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) err_done_r <= 1'b0;
-        else        err_done_r <= pi_err_pulse;
+    always_ff @(posedge clk or negedge rst_top_n) begin
+        if (!rst_top_n) err_done_r <= 1'b0;
+        else            err_done_r <= pi_err_pulse;
     end
     wire [15:0] mmio_addr16 = cpu_bus_addr[15:0];
 
@@ -454,8 +502,8 @@ module gamecube_top
         end
     end
 
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always_ff @(posedge clk or negedge rst_top_n) begin
+        if (!rst_top_n) begin
             mb_st        <= MB_IDLE;
             mmio_done_r  <= 1'b0;
             mmio_rdata_r <= 32'd0;
@@ -525,8 +573,8 @@ module gamecube_top
     logic [255:0] mi_gx_wdata256;
     logic [1:0]   gx_dma_owner; // 0=idle, 1=WGP, 2=EFB
 
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always_ff @(posedge clk or negedge rst_top_n) begin
+        if (!rst_top_n) begin
             gx_dma_owner <= 2'd0;
         end else if (gx_dma_owner == 2'd0) begin
             if (wgp_dma_req)     gx_dma_owner <= 2'd1;
@@ -575,8 +623,8 @@ module gamecube_top
     logic [31:0] cp_rd_rdata;
     logic [1:0]  gx_rd_owner; // 0=idle, 1=tex, 2=cp
 
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always_ff @(posedge clk or negedge rst_top_n) begin
+        if (!rst_top_n) begin
             gx_rd_owner <= 2'd0;
         end else begin
             if (gx_rd_owner == 2'd0) begin
@@ -623,8 +671,8 @@ module gamecube_top
     logic [31:0] sys_dma_wdata, sys_dma_rdata;
     logic [2:0]  sys_dma_owner; // 0=idle, 1=DSP, 3=EXI, 4=DI
 
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always_ff @(posedge clk or negedge rst_top_n) begin
+        if (!rst_top_n) begin
             sys_dma_owner <= 3'd0;
         end else if (sys_dma_owner == 3'd0) begin
             if (dsp_dma_req)      sys_dma_owner <= 3'd1;
@@ -664,7 +712,7 @@ module gamecube_top
     // 8-URAM288 (256 KB) Write-Through Gekko L2 Cache (56 EFB + 8 L2 = 64/64 KV260 URAM288!)
     gekko_l2_cache u_l2_cache (
         .clk        (clk),
-        .rst_n      (rst_n),
+        .rst_n      (rst_l2_n),
         .cpu_req     (l2_cpu_req),
         .cpu_we      (cpu_bus_we),
         .cpu_cached  (cpu_bus_cached),
@@ -709,7 +757,7 @@ module gamecube_top
         .MCARD_BASE_ADDR (MCARD_BASE_ADDR)
     ) u_mi (
         .clk            (clk),
-        .rst_n          (rst_n),
+        .rst_n          (rst_mi_n),
         .mmio_req       (sel_mi),
         .mmio_we        (sub_we),
         .mmio_off       (sub_off),
@@ -870,7 +918,7 @@ module gamecube_top
     // -------------------------------------------------------------------------
     flipper_pi u_pi (
         .clk                 (clk),
-        .rst_n               (rst_n),
+        .rst_n               (rst_periph_n),
         .mmio_req            (sel_pi),
         .mmio_we             (sub_we),
         .mmio_off            (sub_off),
@@ -905,7 +953,7 @@ module gamecube_top
         .ENABLE_VI_DMA (ENABLE_VI_DMA)
     ) u_vi (
         .clk            (clk),
-        .rst_n          (rst_n),
+        .rst_n          (rst_periph_n),
         .mmio_req       (sel_vi),
         .mmio_we        (sub_we),
         .mmio_off       (sub_off),
@@ -942,7 +990,7 @@ module gamecube_top
         .RTC_CLK_DIV (RTC_CLK_DIV)
     ) u_exi (
         .clk            (clk),
-        .rst_n          (rst_n),
+        .rst_n          (rst_periph_n),
         .mmio_req       (sel_exi),
         .mmio_we        (sub_we),
         .mmio_off       (sub_off),
@@ -967,7 +1015,7 @@ module gamecube_top
     // -------------------------------------------------------------------------
     flipper_si u_si (
         .clk            (clk),
-        .rst_n          (rst_n),
+        .rst_n          (rst_periph_n),
         .mmio_req       (sel_si),
         .mmio_we        (sub_we),
         .mmio_off       (sub_off),
@@ -990,7 +1038,7 @@ module gamecube_top
     // -------------------------------------------------------------------------
     flipper_di_dma u_di (
         .clk                 (clk),
-        .rst_n               (rst_n),
+        .rst_n               (rst_periph_n),
         .mmio_req            (sel_di),
         .mmio_we             (sub_we),
         .mmio_off            (sub_off),
@@ -1028,7 +1076,7 @@ module gamecube_top
         .FRAC_32K_NUM (AI_FRAC_32K_NUM)
     ) u_ai (
         .clk             (clk),
-        .rst_n           (rst_n),
+        .rst_n           (rst_periph_n),
         .mmio_req        (sel_ai),
         .mmio_we         (sub_we),
         .mmio_off        (sub_off),
@@ -1043,7 +1091,7 @@ module gamecube_top
 
     flipper_dsp u_dsp (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (rst_dsp_n),
         .mmio_req         (sel_dsp),
         .mmio_we          (sub_we),
         .mmio_off         (sub_off),
@@ -1121,7 +1169,7 @@ module gamecube_top
 
     flipper_gx_cp u_gx_cp (
         .clk             (clk),
-        .rst_n           (rst_n),
+        .rst_n           (rst_gx_cp_n),
         .cp_mmio_req     (sel_cp),
         .cp_mmio_we      (sub_we),
         .cp_mmio_off     (sub_off),
@@ -1213,7 +1261,7 @@ module gamecube_top
 
     flipper_gx_xf u_gx_xf (
         .clk           (clk),
-        .rst_n         (rst_n),
+        .rst_n         (rst_gx_xf_n),
         .xf_we         (xf_we),
         .xf_addr       (xf_addr),
         .xf_wdata      (xf_wdata),
@@ -1241,7 +1289,7 @@ module gamecube_top
 
     flipper_gx_tex u_gx_tex (
         .clk             (clk),
-        .rst_n           (rst_n),
+        .rst_n           (rst_gx_tex_n),
         .bp_we           (bp_we),
         .bp_reg          (bp_reg),
         .bp_val          (bp_val),
@@ -1273,7 +1321,7 @@ module gamecube_top
 
     flipper_gx_tev u_gx_tev (
         .clk            (clk),
-        .rst_n          (rst_n),
+        .rst_n          (rst_gx_tev_n),
         .bp_we          (bp_we),
         .bp_reg         (bp_reg),
         .bp_val         (bp_val),
@@ -1314,7 +1362,7 @@ module gamecube_top
 
     flipper_gx_efb u_gx_efb (
         .clk                (clk),
-        .rst_n              (rst_n),
+        .rst_n              (rst_gx_efb_n),
         .bp_we              (bp_we),
         .bp_reg             (bp_reg),
         .bp_val             (bp_val),

@@ -378,6 +378,7 @@ module kv260_gamecube_bd_top #(
     wire [7:0]  uart_char;
     logic       gc_core_rst_n;
     logic       gc_core_rst_d1_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic rst_axi_gc_n;
     logic       gc_axi_idle;
     logic       dp_axi_idle;
     (* ASYNC_REG = "TRUE", SHREG_EXTRACT = "no" *) logic [2:0] dp_axi_idle_gc_sync;
@@ -484,8 +485,8 @@ module kv260_gamecube_bd_top #(
     reg [31:0] w_data_lat;
     wire       axi_wr_fire = aw_hold && w_hold && !s_axi_bvalid;
 
-    always @(posedge clk_gc or negedge rst_gc_n) begin
-        if (!rst_gc_n) begin
+    always @(posedge clk_gc or negedge rst_axi_gc_n) begin
+        if (!rst_axi_gc_n) begin
             s_axi_awready      <= 1'b1;
             s_axi_wready       <= 1'b1;
             s_axi_bvalid       <= 1'b0;
@@ -694,33 +695,36 @@ module kv260_gamecube_bd_top #(
     } gc_rst_st_t;
 
     gc_rst_st_t  gc_rst_st;
-    always_ff @(posedge clk_gc or negedge rst_gc_n) begin
-        if (!rst_gc_n) dp_axi_idle_gc_sync <= 3'b111;
-        else           dp_axi_idle_gc_sync <= {dp_axi_idle_gc_sync[1:0], dp_axi_idle};
+    always_ff @(posedge clk_gc or negedge rst_axi_gc_n) begin
+        if (!rst_axi_gc_n) dp_axi_idle_gc_sync <= 3'b111;
+        else               dp_axi_idle_gc_sync <= {dp_axi_idle_gc_sync[1:0], dp_axi_idle};
     end
     logic        gc_axi_quiesce;
 
     // Dedicated registered reset outputs per top-level subsystem distributed from bd_top:
     //   - gc_core_rst_sync_n -> u_gamecube.rst_n (eliminates combinational LUT2 on rst_gc_n & gc_core_rst_n!)
     //   - dp_gc_rst_sync_n   -> u_dp_scaler.rst_gc_n (isolates clk_gc telemetry/CDC reset from AXI-Lite regs)
+    //   - rst_axi_gc_n       -> local bd_top AXI-Lite & reset-FSM regs (eliminates global rst_gc_n recovery route!)
     //   - gc_core_rst_d1_n   -> bd_top status & quiesce guard (keeps gc_core_rst_sync_n free of non-reset loads)
-    (* KEEP = "TRUE", SHREG_EXTRACT = "no" *) logic gc_core_rst_sync_n;
-    (* KEEP = "TRUE", SHREG_EXTRACT = "no" *) logic dp_gc_rst_sync_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic gc_core_rst_sync_n;
+    (* KEEP = "TRUE", SHREG_EXTRACT = "no", MAX_FANOUT = 64 *) logic dp_gc_rst_sync_n;
 
     always_ff @(posedge clk_gc or negedge rst_gc_n) begin
         if (!rst_gc_n) begin
             gc_core_rst_d1_n   <= 1'b0;
             gc_core_rst_sync_n <= 1'b0;
             dp_gc_rst_sync_n   <= 1'b0;
+            rst_axi_gc_n       <= 1'b0;
         end else begin
             gc_core_rst_d1_n   <= gc_core_rst_n;
             gc_core_rst_sync_n <= gc_core_rst_n;
             dp_gc_rst_sync_n   <= 1'b1;
+            rst_axi_gc_n       <= 1'b1;
         end
     end
 
-    always_ff @(posedge clk_gc or negedge rst_gc_n) begin
-        if (!rst_gc_n) begin
+    always_ff @(posedge clk_gc or negedge rst_axi_gc_n) begin
+        if (!rst_axi_gc_n) begin
             gc_rst_st      <= GC_RST_HELD;
             gc_core_rst_n  <= 1'b0;
             gc_axi_quiesce <= 1'b0;

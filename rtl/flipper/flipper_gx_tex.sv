@@ -215,12 +215,15 @@ module flipper_gx_tex (
         .ren(lru_ren), .raddr(lru_raddr), .rdata(lru_rdata)
     );
 
-    // Pending TLUT load command & Pending Texel Request
-    logic        tlut_load_pend;
-    logic        req_pend;
-    logic [2:0]  req_pend_map;
-    logic signed [23:0] req_pend_u, req_pend_v;
-    logic [3:0]  req_pend_lod;
+    // Pending TLUT load command & 4-entry Registered Ingress Skid FIFO (Batch 11a: Pure-FF req_ready!)
+    logic               tlut_load_pend;
+    logic [2:0]         sk_map [0:3];
+    logic signed [23:0] sk_u   [0:3];
+    logic signed [23:0] sk_v   [0:3];
+    logic [3:0]         sk_lod [0:3];
+    logic [1:0]         sk_wr_ptr, sk_rd_ptr;
+    logic [2:0]         sk_cnt;
+    (* MAX_FANOUT = 32 *) logic req_ready_r;
     logic [12:0] tlut_dst_idx;
     logic [12:0] tlut_words_rem;
     logic [24:0] tlut_src_addr;
@@ -660,9 +663,16 @@ module flipper_gx_tex (
     (* MAX_FANOUT = 128 *) miss_st_t miss_st;
 
     // Pipeline stage valid bits (async reset)
-    logic t0_v, t1_v, t2_v, t2b_v, t3_v, t4_v, t4b_v, t5_v;
+    logic t0a_v, t0_v, t1_v, t2_v, t2b_v, t3_v, t4_v, t4b_v, t5_v;
     logic fold_active;
     logic t1_rgba8_beat; // 0 = beat 0 (top row), 1 = beat 1 (bottom row) for 4-tile RGBA8 corners
+
+    // T0A registers (Batch 11a: precomputed/registered LOD & MIP lookup inputs -> 0-lvl BRAM addr!)
+    logic [2:0]         t0a_map;
+    logic [3:0]         t0a_fmt, t0a_sel_lod;
+    logic [10:0]        t0a_w0, t0a_h0;
+    logic signed [23:0] t0a_u, t0a_v_coord;
+    logic               t0a_bilin;
 
     // T0 registers (LOD, dims, bilinear coords)
     logic [2:0]         t0_map;
@@ -758,20 +768,20 @@ module flipper_gx_tex (
     logic [31:0]        tlut_word_lat;
 
     // -------------------------------------------------------------------------
-    // Combinational Logic: Ingress LOD, T0 Wrap, T1 Tile PAs & Port Assignment
+    // Combinational Logic: Skid-Head LOD Precompute, T0A Shift/MIP, T0 Wrap, T1 Tile PAs
     // -------------------------------------------------------------------------
     logic [2:0]         in_map_c;
-    logic signed [23:0] in_u_c, in_v_c, in_umip_c, in_vmip_c, in_uadj_c, in_vadj_c;
     logic [3:0]         in_lod_c, in_sel_lod_c;
-    logic               in_mip_en_c, in_bilin_c, in_mip_block_c;
+    logic               in_mip_en_c;
     logic signed [9:0]  in_bias_q4_c, in_sum_q4_c, in_clamp_q4_c;
-    logic [10:0]        in_w0_c, in_h0_c, in_wl_c, in_hl_c;
+
+    logic [10:0]        t0a_wl_c, t0a_hl_c;
+    logic signed [23:0] t0a_umip_c, t0a_vmip_c, t0a_uadj_c, t0a_vadj_c;
+    logic               t0a_mip_block_c;
 
     always_comb begin
-        in_map_c = req_pend ? req_pend_map : req_map;
-        in_u_c   = req_pend ? req_pend_u   : req_u;
-        in_v_c   = req_pend ? req_pend_v   : req_v;
-        in_lod_c = req_pend ? req_pend_lod : req_lod;
+        in_map_c = sk_map[sk_rd_ptr];
+        in_lod_c = sk_lod[sk_rd_ptr];
 
         in_mip_en_c = (tx_mode0[in_map_c][6:5] != 2'b00) && (tx_mode1[in_map_c][15:0] != 16'd0);
         if (in_mip_en_c) begin
@@ -793,18 +803,14 @@ module flipper_gx_tex (
             in_sel_lod_c  = 4'd0;
         end
 
-        in_mip_block_c = (in_sel_lod_c != 4'd0) && mip_dirty[in_map_c];
-
-        in_w0_c = {1'b0, tx_image0[in_map_c][9:0]}   + 11'd1;
-        in_h0_c = {1'b0, tx_image0[in_map_c][19:10]} + 11'd1;
-        in_wl_c = in_w0_c >> in_sel_lod_c; if (in_wl_c == 11'd0) in_wl_c = 11'd1;
-        in_hl_c = in_h0_c >> in_sel_lod_c; if (in_hl_c == 11'd0) in_hl_c = 11'd1;
-
-        in_umip_c  = in_u_c >>> in_sel_lod_c;
-        in_vmip_c  = in_v_c >>> in_sel_lod_c;
-        in_bilin_c = tx_mode0[in_map_c][4] || tx_mode0[in_map_c][7];
-        in_uadj_c  = in_umip_c - 24'sd8;
-        in_vadj_c  = in_vmip_c - 24'sd8;
+        // T0A -> T0: pure FF inputs (0 LOD/clamp logic before shifts or u_mip_lut!)
+        t0a_mip_block_c = (t0a_sel_lod != 4'd0) && mip_dirty[t0a_map];
+        t0a_wl_c        = t0a_w0 >> t0a_sel_lod; if (t0a_wl_c == 11'd0) t0a_wl_c = 11'd1;
+        t0a_hl_c        = t0a_h0 >> t0a_sel_lod; if (t0a_hl_c == 11'd0) t0a_hl_c = 11'd1;
+        t0a_umip_c      = t0a_u       >>> t0a_sel_lod;
+        t0a_vmip_c      = t0a_v_coord >>> t0a_sel_lod;
+        t0a_uadj_c      = t0a_umip_c - 24'sd8;
+        t0a_vadj_c      = t0a_vmip_c - 24'sd8;
     end
 
     // T0 -> T1 combinational wrap
@@ -974,17 +980,23 @@ module flipper_gx_tex (
     wire        t1_stall       = t2b_stall || t1_corner_hold;
     wire        fold_stall     = fold_active || (t0_v && any_fold);
     wire        t0_stall       = t1_stall || fold_stall;
-    wire        pipe_empty     = !t0_v && !t1_v && !t2_v && !t2b_v && !t3_v && !t4_v && !t4b_v && !t5_v &&
-                                 !t1_rgba8_beat && !miss_active && !fold_active;
+    wire        pipe_core_empty = !t0a_v && !t0_v && !t1_v && !t2_v && !t2b_v && !t3_v && !t4_v && !t4b_v && !t5_v &&
+                                  !t1_rgba8_beat && !miss_active && !fold_active;
+    wire        pipe_empty     = pipe_core_empty && (sk_cnt == 3'd0);
 
-    wire        in_can_accept  = !t0_stall && !tlut_load_pend && !in_mip_block_c;
-    assign      req_ready      = in_can_accept && !req_pend;
-    wire        in_fire        = (req_pend || req_valid) && in_can_accept;
-    assign      tex_busy       = !pipe_empty || tlut_load_pend || req_pend;
+    wire        t0a_fire       = t0a_v && !t0_stall && !t0a_mip_block_c;
+    wire        t0a_can_accept = (!t0a_v || t0a_fire) && !tlut_load_pend;
+    wire        sk_push        = req_valid;
+    wire        sk_pop         = (sk_cnt != 3'd0) && t0a_can_accept;
+
+    // Pure-FF req_ready: completely breaks TEX -> TEV combinational path!
+    assign      req_ready      = req_ready_r;
+    assign      tex_busy       = !pipe_empty || tlut_load_pend;
     assign      dbg_tex_st     = {miss_active, miss_st};
 
-    assign      mip_lut_ren    = in_fire;
-    assign      mip_lut_raddr  = {in_map_c, in_sel_lod_c};
+    // Pure-FF BRAM address for u_mip_lut (t0a_map & t0a_sel_lod are registered FFs!)
+    assign      mip_lut_ren    = t0a_fire;
+    assign      mip_lut_raddr  = {t0a_map, t0a_sel_lod};
 
     // Miss-fill tag re-check & co-resident tile way-pinning (zero duplicate fills, zero livelock!)
     wire [31:0] m_exp_tag = {1'b1, cache_epoch, m_cur_pa[24:15], 1'b0};
@@ -1203,22 +1215,42 @@ module flipper_gx_tex (
     // Reset-Free Datapath & Pipelined DSP48E2 Registers (0 DPIR-2!)
     // -------------------------------------------------------------------------
     always_ff @(posedge clk) begin
-        // T0 datapath
-        if (in_fire) begin
-            t0_map  <= in_map_c;
-            t0_fmt  <= tx_image0[in_map_c][23:20];
-            t0_lod  <= in_sel_lod_c;
-            t0_tw   <= in_wl_c;
-            t0_th   <= in_hl_c;
-            t0_b_en <= in_bilin_c;
-            if (in_bilin_c) begin
-                t0_b_u0 <= in_uadj_c[23:4];
-                t0_b_v0 <= in_vadj_c[23:4];
-                t0_b_fu <= in_uadj_c[3:0];
-                t0_b_fv <= in_vadj_c[3:0];
+        // Skid FIFO write (accepts every registered tex_req_valid pulse cleanly!)
+        if (sk_push) begin
+            sk_map[sk_wr_ptr] <= req_map;
+            sk_u[sk_wr_ptr]   <= req_u;
+            sk_v[sk_wr_ptr]   <= req_v;
+            sk_lod[sk_wr_ptr] <= req_lod;
+        end
+
+        // T0A datapath (register precomputed LOD & base dims from skid head)
+        if (sk_pop) begin
+            t0a_map     <= in_map_c;
+            t0a_fmt     <= tx_image0[in_map_c][23:20];
+            t0a_sel_lod <= in_sel_lod_c;
+            t0a_w0      <= {1'b0, tx_image0[in_map_c][9:0]}   + 11'd1;
+            t0a_h0      <= {1'b0, tx_image0[in_map_c][19:10]} + 11'd1;
+            t0a_u       <= sk_u[sk_rd_ptr];
+            t0a_v_coord <= sk_v[sk_rd_ptr];
+            t0a_bilin   <= tx_mode0[in_map_c][4] || tx_mode0[in_map_c][7];
+        end
+
+        // T0 datapath (shifted dims & bilinear coords; u_mip_lut read issues on same edge!)
+        if (t0a_fire) begin
+            t0_map  <= t0a_map;
+            t0_fmt  <= t0a_fmt;
+            t0_lod  <= t0a_sel_lod;
+            t0_tw   <= t0a_wl_c;
+            t0_th   <= t0a_hl_c;
+            t0_b_en <= t0a_bilin;
+            if (t0a_bilin) begin
+                t0_b_u0 <= t0a_uadj_c[23:4];
+                t0_b_v0 <= t0a_vadj_c[23:4];
+                t0_b_fu <= t0a_uadj_c[3:0];
+                t0_b_fv <= t0a_vadj_c[3:0];
             end else begin
-                t0_b_u0 <= in_umip_c[23:4];
-                t0_b_v0 <= in_vmip_c[23:4];
+                t0_b_u0 <= t0a_umip_c[23:4];
+                t0_b_v0 <= t0a_vmip_c[23:4];
                 t0_b_fu <= 4'd0;
                 t0_b_fv <= 4'd0;
             end
@@ -1388,6 +1420,7 @@ module flipper_gx_tex (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             miss_st        <= MISS_IDLE;
+            t0a_v          <= 1'b0;
             t0_v           <= 1'b0; t1_v <= 1'b0; t2_v <= 1'b0; t2b_v <= 1'b0;
             t3_v           <= 1'b0; t4_v <= 1'b0; t4b_v <= 1'b0; t5_v <= 1'b0;
             t1_rgba8_beat  <= 1'b0;
@@ -1406,11 +1439,10 @@ module flipper_gx_tex (
             cache_epoch    <= 20'd1;
             bp_tlut_addr   <= 24'd0;
             tlut_load_pend <= 1'b0;
-            req_pend       <= 1'b0;
-            req_pend_map   <= 3'd0;
-            req_pend_u     <= 24'sd0;
-            req_pend_v     <= 24'sd0;
-            req_pend_lod   <= 4'd0;
+            sk_wr_ptr      <= 2'd0;
+            sk_rd_ptr      <= 2'd0;
+            sk_cnt         <= 3'd0;
+            req_ready_r    <= 1'b1;
             tlut_dst_idx   <= 13'd0;
             tlut_words_rem <= 13'd0;
             tlut_src_addr  <= 25'd0;
@@ -1489,23 +1521,28 @@ module flipper_gx_tex (
             end
 
             // -----------------------------------------------------------------
-            // 3. Ingress / req_pend (backwards-compatible with non-ready TBs)
+            // 3. 4-Entry Registered Ingress Skid Buffer + Pure-FF req_ready_r
+            //    Invariant: sk_cnt + req_valid + req_ready_r <= 4 (0 overflow!)
             // -----------------------------------------------------------------
-            if (in_fire) begin
-                req_pend <= 1'b0;
-            end else if (req_valid && !req_ready) begin
-                req_pend     <= 1'b1;
-                req_pend_map <= req_map;
-                req_pend_u   <= req_u;
-                req_pend_v   <= req_v;
-                req_pend_lod <= req_lod;
-            end
+            if (sk_push) sk_wr_ptr <= sk_wr_ptr + 2'd1;
+            if (sk_pop)  sk_rd_ptr <= sk_rd_ptr + 2'd1;
+            case ({sk_push, sk_pop})
+                2'b10:   sk_cnt <= sk_cnt + 3'd1;
+                2'b01:   sk_cnt <= sk_cnt - 3'd1;
+                default: ;
+            endcase
+            req_ready_r <= (sk_cnt <= 3'd1);
 
             // -----------------------------------------------------------------
-            // 4. Upstream Pipeline Valid Control (T0 -> T1 -> T2 -> T2B)
+            // 4. Upstream Pipeline Valid Control (T0A -> T0 -> T1 -> T2 -> T2B)
             // -----------------------------------------------------------------
+            if (sk_pop)
+                t0a_v <= 1'b1;
+            else if (t0a_fire)
+                t0a_v <= 1'b0;
+
             if (!t0_stall)
-                t0_v <= in_fire;
+                t0_v <= t0a_fire;
 
             if (!t1_stall) begin
                 if (t0_v && !fold_active && !any_fold) begin
@@ -1607,7 +1644,7 @@ module flipper_gx_tex (
             // -----------------------------------------------------------------
             case (miss_st)
                 MISS_IDLE: begin
-                    if (tlut_load_pend && pipe_empty) begin
+                    if (tlut_load_pend && pipe_core_empty) begin
                         tlut_load_pend <= 1'b0;
                         if (tlut_words_rem != 13'd0)
                             miss_st <= MISS_TLUT_DMA_REQ;

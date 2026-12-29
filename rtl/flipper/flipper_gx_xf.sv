@@ -759,6 +759,22 @@ module flipper_gx_xf
         end
     endfunction
 
+    // Exact 4-level Q8 [0..256] clamp converter (bit-exact with fp32_to_fixed(f, 8) clamped to [0..256])
+    function automatic logic [8:0] fp32_to_q8_clamp(input logic [31:0] f);
+        logic [2:0] rsh;
+        logic [7:0] sh;
+        begin
+            rsh = 3'(8'd126 - f[30:23]);
+            sh  = {1'b1, f[22:16]} >> rsh;
+            if (f[31] || (f[30:23] < 8'd119))
+                fp32_to_q8_clamp = 9'd0;
+            else if (f[30:23] >= 8'd127)
+                fp32_to_q8_clamp = 9'd256;
+            else
+                fp32_to_q8_clamp = {1'b0, sh};
+        end
+    endfunction
+
     function automatic logic [31:0] u16_to_fp32(input logic [15:0] u);
         logic [3:0] msb;
         logic [23:0] shifted;
@@ -920,13 +936,12 @@ module flipper_gx_xf
         if (f2i_is_tc_store_q) begin
             f2i_in0   = m_res0;
             f2i_frac0 = 4'd4;
+        end else if ((xst == X_EMIT2) || (xst == X_CL_EMIT2)) begin
+            f2i_in0   = sz_f;
+            f2i_frac0 = 4'd0;
         end else begin
-            case (xst)
-                X_LGT_F2I:           begin f2i_in0 = l_dot_tmp; f2i_frac0 = 4'd8; end
-                X_CL_T:              begin f2i_in0 = m_res0;    f2i_frac0 = 4'd8; end
-                X_EMIT2, X_CL_EMIT2: begin f2i_in0 = sz_f;      f2i_frac0 = 4'd0; end
-                default:             begin f2i_in0 = sx_f;      f2i_frac0 = 4'd0; end
-            endcase
+            f2i_in0   = sx_f;
+            f2i_frac0 = 4'd0;
         end
     end
     wire signed [25:0] f2i_out0 = fp32_to_fixed(f2i_in0, f2i_frac0);
@@ -1658,12 +1673,9 @@ module flipper_gx_xf
                     end
                 end
 
-                // Split 25-level X_LGT_ACCUM into X_LGT_F2I -> X_LGT_ACCUM (DSP PREG) -> X_LGT_ACCUM2!
+                // Split 25-level X_LGT_ACCUM into X_LGT_F2I (4-lvl Q8 clamp) -> X_LGT_ACCUM (DSP PREG) -> X_LGT_ACCUM2!
                 X_LGT_F2I: begin
-                    if (cur_col_ctrl[8:7] == 2'd0)       dot_clamped_r <= 9'd256;
-                    else if (f2i_out0 <= 26'sd0)         dot_clamped_r <= 9'd0;
-                    else if (f2i_out0 >= 26'sd256)       dot_clamped_r <= 9'd256;
-                    else                                 dot_clamped_r <= f2i_out0[8:0];
+                    dot_clamped_r <= (cur_col_ctrl[8:7] == 2'd0) ? 9'd256 : fp32_to_q8_clamp(l_dot_tmp);
                     xst <= X_LGT_ACCUM;
                 end
 
@@ -1792,7 +1804,7 @@ module flipper_gx_xf
                         if (m_res0[31])                        cl_t <= 32'h0000_0000;
                         else if (m_res0[30:0] > 31'h3F80_0000) cl_t <= 32'h3F80_0000;
                         else                                   cl_t <= m_res0;
-                        cl_tq8 <= (f2i_out0 <= 26'sd0) ? 9'd0 : (f2i_out0 >= 26'sd256) ? 9'd256 : f2i_out0[8:0];
+                        cl_tq8 <= fp32_to_q8_clamp(m_res0);
                         v_add_en <= 1'b1; v_add_tag <= PT_CDIFF0;
                         v_aa0 <= cl_b.cx; v_ab0 <= {~cl_a.cx[31], cl_a.cx[30:0]};
                         v_aa1 <= cl_b.cy; v_ab1 <= {~cl_a.cy[31], cl_a.cy[30:0]};

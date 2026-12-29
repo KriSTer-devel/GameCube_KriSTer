@@ -839,6 +839,9 @@ module flipper_gx_cp
     logic [128:0] cl_hdr_a, cl_hdr_b, cl_in_hdr, cl_out_hdr;
     logic [2:0]   cl_step;
     logic [267:0] vpool_b0_hold;
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) logic clip_ld_b0_ce;
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) logic clip_ld_in_ce;
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) logic clip_ld_out_ce;
 
     function automatic logic [31:0] fp32_mul4_cp(input logic [31:0] a);
         if (a[30:23] == 8'd0)
@@ -1202,7 +1205,8 @@ module flipper_gx_cp
             xf_we        <= 1'b0; xf_addr     <= 16'd0; xf_wdata  <= 32'd0;
             bp_we        <= 1'b0; bp_reg      <= 8'd0;  bp_val    <= 24'd0;
             vtx_in_valid <= 1'b0; vtx_in      <= '0;    vtx_out_ready <= 1'b0;
-            clip_req_valid <= 1'b0; clip_plane <= 3'd0; clip_v_in <= '0; clip_v_out <= '0;
+            clip_req_valid <= 1'b0; clip_plane <= 3'd0;
+            clip_ld_b0_ce  <= 1'b0; clip_ld_in_ce <= 1'b0; clip_ld_out_ce <= 1'b0;
             mem_rd_req   <= 1'b0; mem_rd_addr <= 25'd0; mem_rd_burst <= 1'b0;
 
             dl_active    <= 1'b0; dl_addr <= 25'd0; dl_rem <= 32'd0; dl_rd_idx <= 5'd0; dl_buf_cnt <= 6'd0;
@@ -1248,7 +1252,7 @@ module flipper_gx_cp
             end
             sh_slot_a <= 5'd0; sh_slot_b <= 5'd0; cl_in_slot <= 5'd0; cl_out_slot <= 5'd0;
             cl_hdr_a <= 129'd0; cl_hdr_b <= 129'd0; cl_in_hdr <= 129'd0; cl_out_hdr <= 129'd0;
-            cl_step <= 3'd0; vpool_b0_hold <= 268'd0;
+            cl_step <= 3'd0;
 
             be_cmd_wr_ptr <= 10'd0; be_cmd_rd_ptr <= 10'd0;
             be_cmd_we     <= 1'b0;  be_cmd_wdata  <= 33'd0;
@@ -1268,6 +1272,9 @@ module flipper_gx_cp
             vtx_in_valid    <= 1'b0;
             vtx_out_ready   <= 1'b0;
             clip_req_valid  <= 1'b0;
+            clip_ld_b0_ce   <= 1'b0;
+            clip_ld_in_ce   <= 1'b0;
+            clip_ld_out_ce  <= 1'b0;
 
             // Phase 19 orphan drain: drain any abandoned XF output ONLY when !xf_inflight
             // (e.g., after CP_FIFO_RPTR reset mid-primitive!) so xf_busy never deadlocks!
@@ -2472,22 +2479,24 @@ module flipper_gx_cp
                     S_CLIP_FETCH_AB: begin
                         case (cl_step)
                             3'd0: cl_step <= 3'd1;
-                            3'd1: cl_step <= 3'd2;
+                            3'd1: begin
+                                clip_ld_b0_ce <= 1'b1;
+                                cl_step       <= 3'd2;
+                            end
                             3'd2: begin
-                                vpool_b0_hold <= vpool_rdata;
+                                clip_ld_in_ce <= 1'b1;
                                 cl_step       <= 3'd3;
                             end
                             3'd3: begin
-                                clip_v_in <= unpack_vpool_vtx(vpool_b0_hold, vpool_rdata, cl_in_hdr);
-                                cl_step   <= 3'd4;
+                                clip_ld_b0_ce <= 1'b1;
+                                cl_step       <= 3'd4;
                             end
                             3'd4: begin
-                                vpool_b0_hold <= vpool_rdata;
-                                cl_step       <= 3'd5;
+                                clip_ld_out_ce <= 1'b1;
+                                cl_step        <= 3'd5;
                             end
                             default: begin
-                                clip_v_out <= unpack_vpool_vtx(vpool_b0_hold, vpool_rdata, cl_out_hdr);
-                                pst_r      <= S_CLIP_REQ;
+                                pst_r <= S_CLIP_REQ;
                             end
                         endcase
                     end
@@ -2580,6 +2589,22 @@ module flipper_gx_cp
                     default: pst_r <= S_OP;
                 endcase
             end
+        end
+    end
+
+    // Dedicated pure-FF CE capture for wide clipper vertices (1,598 FFs) — breaks parser_wants_byte -> clip_v_out/CE!
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            vpool_b0_hold <= 268'd0;
+            clip_v_in     <= '0;
+            clip_v_out    <= '0;
+        end else begin
+            if (clip_ld_b0_ce)
+                vpool_b0_hold <= vpool_rdata;
+            if (clip_ld_in_ce)
+                clip_v_in <= unpack_vpool_vtx(vpool_b0_hold, vpool_rdata, cl_in_hdr);
+            if (clip_ld_out_ce)
+                clip_v_out <= unpack_vpool_vtx(vpool_b0_hold, vpool_rdata, cl_out_hdr);
         end
     end
 

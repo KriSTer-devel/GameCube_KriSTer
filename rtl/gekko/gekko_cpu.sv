@@ -859,10 +859,12 @@ module gekko_cpu
     // =========================================================================
     // 6. Pipeline Stage Declarations & Stall / Flush Controls
     // =========================================================================
-    // Forward declarations for cross-stage wires
-    (* MAX_FANOUT = 32 *) logic mem_stall;
+    // Forward declarations for cross-stage wires (Batch 11a: localized per-stage mem_stall copies!)
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) logic mem_stall;
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) logic mem_stall_fe;
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) logic mem_stall_ex;
     logic        ex_stall, ex_stall_nomem, id_stall;
-    (* MAX_FANOUT = 32 *) logic ex_flush_fe; // Branch mispredict / sc / rfi / FP trap / serial flush of IF & ID
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) logic ex_flush_fe; // Branch mispredict / sc / rfi / FP trap / serial flush of IF & ID
     // Precomputed EX->MEM 1-cycle fast-hit / stall-eligibility flags (cuts 6+ LUT levels off u_dc_tag_w0 -> mem_stall!)
     logic        mem_fast_dc_ld_elig_q, mem_fast_dc_st_elig_q, mem_fast_wgp_32_elig_q;
     logic        mem_fast_dcbst_elig_q, mem_fast_dcbi_elig_q;
@@ -1067,7 +1069,8 @@ module gekko_cpu
     wire [31:0] if_hit_insn = if_pa[2] ? if_hit_dw64[63:32] : if_hit_dw64[31:0];
     wire        ic_lru_val  = (ic_lru_we && (ic_lru_waddr == if_pa[13:5])) ? ic_lru_wdata : ic_lru_mem[if_pa[13:5]];
 
-    wire        fe_blocked  = id_stall || ex_stall_nomem || mem_stall;
+    wire        fe_blocked_nomem = id_stall || ex_stall_nomem;
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) wire fe_blocked = fe_blocked_nomem || mem_stall_fe;
     // B9-3: ID-stage static branch redirect on BTB miss (1-cycle taken penalty vs 3-cycle EX flush)
     wire        id_br_uncond   = (id_insn[31:26] == 6'd18);
     wire        id_br_cond_bwd = (id_insn[31:26] == 6'd16) && id_insn[15]; // backward bc/bdnz (BD < 0)
@@ -1111,12 +1114,12 @@ module gekko_cpu
         ic_d_waddr = {ic_fill_pa[13:5], ic_burst_idx};
         ic_d_wdata = {ic_burst_w1, ic_burst_w0};
 
-        // Data BRAM Read Port (IF0 fetch — also primes pc_fetch while draining if_skid -> 0 extra bubble!)
-        ic_d_re    = if_can_run && !ic_miss_active && !fe_blocked && !ic_tag_port_busy &&
-                     !(if_v && !if_ic_hit) && !ex_flush_fe && !id_static_redir;
+        // Batch 11a: Speculative I$ read — decoupled from fe_blocked, ex_haz_any, ex_flush_fe,
+        // id_static_redir, and if_ic_hit! Captured if_v gates consumption; !if_can_run protects held if_v.
+        ic_d_re    = if_can_run && !ic_miss_active && !ic_tag_port_busy;
         ic_d_raddr = if0_pa[13:3];
 
-        // Tag BRAM Port A (priority: wrap scrub > snoop inval > victim inval > fill commit > IF0 read)
+        // Tag BRAM Port A (priority: wrap scrub > snoop inval > victim inval > fill commit > IF0 speculative read)
         if (!ic_scrub_done) begin
             ic_t_a_en    = 1'b1;
             ic_t_a_we0   = 1'b1;
@@ -1735,7 +1738,8 @@ module gekko_cpu
     wire id_haz_ex_ser = ex_v && (ex_cls == CLS_MULTI || ex_cls == CLS_SERIAL ||
                                   (ex_cls == CLS_CACHE && ex_insn[10:1] == 10'd982));
 
-    assign id_stall = id_v && !ex_flush_fe && (id_haz_late_gpr || id_haz_cr_xer || id_haz_multi || id_haz_ex_ser);
+    // Batch 11a: Decouple id_stall from ex_flush_fe (ex_flush_fe already takes priority in IF & ID->EX!)
+    assign id_stall = id_v && (id_haz_late_gpr || id_haz_cr_xer || id_haz_multi || id_haz_ex_ser);
 
     // =========================================================================
     // 9. EX Stage: Forwarding + Shared ALU + Shared Shifter + Branch + Shared DBAT
@@ -1813,11 +1817,26 @@ module gekko_cpu
     wire mem_is_fp_load = mem_v && (mem_cls == CLS_LOAD) && mem_is_fp;
 
     // Op 59 (fadds/fsubs/fmuls/fmadds/etc.) routes to Async FP64 FSM (or blocking SLOW if rc=1)
-    // whenever any active ps0 source FPR holds a non-FP32 double (using bypassed fpu_ps0_exact_f32!).
-    wire ex_f32_needs_fp64 = (ex_cls == CLS_FPU_PIPE) && (ex_opcd == 6'd59) && (
-        (ex_fpu_pipe_uses_a && !fpu_ps0_exact_f32[ex_ra]) ||
-        (ex_fpu_pipe_uses_b && !fpu_ps0_exact_f32[ex_rb]) ||
-        (ex_fpu_pipe_uses_c && !fpu_ps0_exact_f32[ex_rC])
+    // whenever any active ps0 source FPR holds a non-FP32 double.
+    // Batch 11a: fpu_ps0_exact_f32 is now a PURE 32b FF (with retiring p5 folded in!), cutting 8 LUT lvls off Path #4!
+    wire fpr_wr_subnorm_f32 = fpr_wr_en && (fpr_wr_mode != 2'd1) && !fpu_wr_f32_exact;
+    wire fpr_wr_is_lfd      = fpr_wr_en && (fpr_wr_mode == 2'd1);
+    wire fpr_wr_exact_byp   = fpr_wr_en && (fpr_wr_mode != 2'd1);
+
+    wire ex_f32_src_a_exact = fpu_ps0_exact_f32[ex_ra] || (fpr_wr_exact_byp && (fpr_wr_idx == ex_ra));
+    wire ex_f32_src_b_exact = fpu_ps0_exact_f32[ex_rb] || (fpr_wr_exact_byp && (fpr_wr_idx == ex_rb));
+    wire ex_f32_src_c_exact = fpu_ps0_exact_f32[ex_rC] || (fpr_wr_exact_byp && (fpr_wr_idx == ex_rC));
+    wire ex_f32_needs_fp64  = (ex_cls == CLS_FPU_PIPE) && (ex_opcd == 6'd59) && (
+        (ex_fpu_pipe_uses_a && !ex_f32_src_a_exact) ||
+        (ex_fpu_pipe_uses_b && !ex_f32_src_b_exact) ||
+        (ex_fpu_pipe_uses_c && !ex_f32_src_c_exact)
+    );
+    // Stall op59 for 1 cycle if lfd or exp0 lfs/psq_l targets an active source (commits exact_f32_r cleanly!)
+    wire ex_op59_wr_haz = (ex_cls == CLS_FPU_PIPE) && (ex_opcd == 6'd59) && !ex_fp_trap &&
+                          (fpr_wr_is_lfd || fpr_wr_subnorm_f32) && (
+        (ex_fpu_pipe_uses_a && (fpr_wr_idx == ex_ra)) ||
+        (ex_fpu_pipe_uses_b && (fpr_wr_idx == ex_rb)) ||
+        (ex_fpu_pipe_uses_c && (fpr_wr_idx == ex_rC))
     );
     wire ex_is_fpu_pipe_eff  = (ex_cls == CLS_FPU_PIPE)  && !ex_f32_needs_fp64;
     wire ex_is_fpu_async_eff = (ex_cls == CLS_FPU_ASYNC) || (ex_f32_needs_fp64 && !ex_rc_f);
@@ -1834,15 +1853,12 @@ module gekko_cpu
     wire ex_fpu_async_uses_b = ex_fpu_async_is_unary_b || (ex_xo5 != 5'd25);
     wire ex_fpu_async_uses_c = !ex_fpu_async_is_unary_b && (ex_xo5 != 5'd18) && (ex_xo5 != 5'd20) && (ex_xo5 != 5'd21);
 
-    wire fpr_wr_subnorm_f32 = fpr_wr_en && (fpr_wr_mode != 2'd1) && !fpu_wr_f32_exact;
-    wire fpr_wr_is_lfd      = fpr_wr_en && (fpr_wr_mode == 2'd1);
-
     wire ex_fpu_pipe_haz = ex_is_fpu_pipe_eff && !ex_fp_trap && (
         !fpu_can_accept_pipe ||
         (ex_fpu_pipe_uses_a && (fpu_byp_pending_mask[ex_ra] || (mem_is_fp_load && mem_dst == ex_ra) || (fpr_wr_is_lfd && fpr_wr_idx == ex_ra))) ||
         (ex_fpu_pipe_uses_b && (fpu_byp_pending_mask[ex_rb] || (mem_is_fp_load && mem_dst == ex_rb) || (fpr_wr_is_lfd && fpr_wr_idx == ex_rb))) ||
         (ex_fpu_pipe_uses_c && (fpu_byp_pending_mask[ex_rC] || (mem_is_fp_load && mem_dst == ex_rC) || (fpr_wr_is_lfd && fpr_wr_idx == ex_rC))) ||
-        fpu_pipe_pending_mask[ex_rD] || (mem_is_fp_load && mem_dst == ex_rD) ||
+        fpu_byp_pending_mask[ex_rD] || (mem_is_fp_load && mem_dst == ex_rD) ||
         (ex_rc_f && fpu_busy_eff)
     );
     wire ex_fpu_fast_mv_haz = ex_is_fpu_fast_mv && !ex_fp_trap && (
@@ -1877,22 +1893,22 @@ module gekko_cpu
     wire ex_dc_port_haz = (ex_cls == CLS_LOAD || ex_cls == CLS_STORE || ex_cls == CLS_CACHE) &&
                           (!dc_scrub_done || snp_dc_inv_any || mm_tag_inval_any);
 
-    wire ex_haz_any = ex_fpu_pipe_haz || ex_fpu_fast_mv_haz || ex_fpu_fast_cmp_haz ||
+    wire ex_haz_any = ex_fpu_pipe_haz || ex_op59_wr_haz || ex_fpu_fast_mv_haz || ex_fpu_fast_cmp_haz ||
                       ex_fpu_async_haz || ex_fp_st_haz || ex_fp_ld_haz ||
                       ex_fpu_drain_haz || ex_stwcx_haz || ex_dc_port_haz;
     assign ex_stall_nomem = ex_v && ex_haz_any;
-    assign ex_stall       = ex_stall_nomem && !mem_stall;
+    assign ex_stall       = ex_stall_nomem && !mem_stall_ex;
 
     wire ex_fire_nomem = ex_v && !ex_haz_any && !dbg_halted;
-    (* MAX_FANOUT = 32 *) wire ex_fire = ex_fire_nomem && !mem_stall;
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) wire ex_fire = ex_fire_nomem && !mem_stall_ex;
 
     // B10-F1: Direct combinational EX -> FPU launch (eliminates 1-cycle fpu_req_valid register latency!
-    // Data & operand reads come purely from ex_insn FFs; only 1-bit req_valid checks !mem_stall!)
+    // Data & operand reads come purely from ex_insn FFs; only 1-bit req_valid checks !mem_stall_ex!)
     wire ex_fpu_req_nomem = ex_fire_nomem && !ex_fp_trap && (
         ex_is_fpu_pipe_eff || ex_is_fpu_fast_mv || ex_is_fpu_fast_cmp ||
         ex_is_fpu_async_eff || ex_is_fpu_slow_eff
     );
-    assign fpu_req_valid = ex_fpu_req_nomem && !mem_stall;
+    assign fpu_req_valid = ex_fpu_req_nomem && !mem_stall_ex;
     assign fpu_req_opcd  = ex_opcd;
     assign fpu_req_xo    = ex_xo10;
     assign fpu_req_frd   = ex_rD;
@@ -2377,7 +2393,7 @@ module gekko_cpu
                               ex_is_slow_mtspr || ex_is_icbi || ex_is_halt_op || ex_is_sync_op || ex_is_eieio_op;
 
     wire ex_flush_fe_nomem = ex_fire_nomem && (ex_fp_trap || ex_br_mispred || ex_smc_mispred || ex_serial_redirect);
-    assign ex_flush_fe     = ex_flush_fe_nomem && !mem_stall;
+    assign ex_flush_fe     = ex_flush_fe_nomem && !mem_stall_fe;
 
     always_comb begin
         if (ex_fp_trap)
@@ -2437,25 +2453,32 @@ module gekko_cpu
     wire        mem_dc_elig  = mem_is_mem1_cached && !mem_snp_coll && dc_scrub_done;
     wire        dc_a_v0      = dc_scrub_done && (dc_t_a_rd0[17:11] == dc_epoch);
     wire        dc_a_v1      = dc_scrub_done && (dc_t_a_rd1[17:11] == dc_epoch);
-    wire        mem_hit_w0   = mem_dc_elig && (dc_t_a_rd0 == {dc_epoch, mem_pa[24:14]});
-    wire        mem_hit_w1   = mem_dc_elig && (dc_t_a_rd1 == {dc_epoch, mem_pa[24:14]});
-    wire        mem_dc_hit   = mem_hit_w0 || mem_hit_w1;
-    wire        mem_hit_way  = mem_hit_w0 ? 1'b0 : 1'b1;
+    wire        dc_tag_eq0   = (dc_t_a_rd0 == {dc_epoch, mem_pa[24:14]});
+    wire        dc_tag_eq1   = (dc_t_a_rd1 == {dc_epoch, mem_pa[24:14]});
+    (* KEEP = "TRUE", MAX_FANOUT = 32 *) logic dc_way0_sel;
+    assign      dc_way0_sel  = dc_tag_eq0;
+    wire        mem_hit_w0   = mem_dc_elig && dc_tag_eq0;
+    wire        mem_hit_w1   = mem_dc_elig && dc_tag_eq1;
+    wire        mem_dc_hit   = mem_dc_elig && (dc_tag_eq0 || dc_tag_eq1);
+    wire        mem_hit_way  = dc_tag_eq0 ? 1'b0 : 1'b1;
 
     wire [8:0]  dc_lru_raddr = (mm_st == MM_MULTI_DC_CHK) ? multi_pa[13:5] : mem_pa[13:5];
     wire        dc_lru_val   = (dc_lru_we && (dc_lru_waddr == dc_lru_raddr)) ? dc_lru_wdata : dc_lru_mem[dc_lru_raddr];
 
-    // Merge 1-entry Store-to-Load bypass over L1 D$ Data BRAM read output
-    wire [63:0] dc_raw_dw64  = mem_hit_w0 ? dc_d_rdata0 : dc_d_rdata1;
-    logic [63:0] mem_dc_dw64;
+    // Batch 11a: Parallel per-way store-forwarding + unpack_be64 + format (cuts Paths #7/#9/#22/#23 from 12 -> 5 lvls!)
+    logic [63:0] mem_dc_dw64_w0, mem_dc_dw64_w1;
     always_comb begin
         for (int bi = 0; bi < 8; bi = bi + 1) begin
-            if (st_fwd_v && (st_fwd_pa == mem_pa[24:3]) && st_fwd_be[bi])
-                mem_dc_dw64[bi*8 +: 8] = st_fwd_data[bi*8 +: 8];
-            else
-                mem_dc_dw64[bi*8 +: 8] = dc_raw_dw64[bi*8 +: 8];
+            if (st_fwd_v && (st_fwd_pa == mem_pa[24:3]) && st_fwd_be[bi]) begin
+                mem_dc_dw64_w0[bi*8 +: 8] = st_fwd_data[bi*8 +: 8];
+                mem_dc_dw64_w1[bi*8 +: 8] = st_fwd_data[bi*8 +: 8];
+            end else begin
+                mem_dc_dw64_w0[bi*8 +: 8] = dc_d_rdata0[bi*8 +: 8];
+                mem_dc_dw64_w1[bi*8 +: 8] = dc_d_rdata1[bi*8 +: 8];
+            end
         end
     end
+    wire [63:0] mem_dc_dw64 = dc_way0_sel ? mem_dc_dw64_w0 : mem_dc_dw64_w1;
 
     // Fast 1-cycle aligned 64-bit FP load/store detection (lfd, stfd, F32 psq_l/psq_st at 8B alignment!)
     // Must require mem_sz == 3'd4: quantized psq_st clears mem_psq_type<=0 in MM_PSQ_QUANT while mem_sz is 1 or 2!
@@ -2498,14 +2521,27 @@ module gekko_cpu
     wire mem_fast_cache_noop = (mm_st == MM_IDLE) && mem_v && (mem_cls == CLS_CACHE) && (mem_cache_op == 3'd4);
     wire mem_dcbi_wb_block   = wb_inval_l2_busy || wb_cam_hit(mem_pa[24:5], wb_buf_v[0], wb_buf_pa[0], wb_buf_v[1], wb_buf_pa[1]);
 
-    wire mem_idle_needs_stall = (mm_st == MM_IDLE) && mem_v && (
-        mem_idle_always_stall_q || (mem_idle_stall_on_miss_q && !mem_dc_hit) ||
+    // Batch 11a: Pre-collapse all pure-FF stall qualifiers so mem_stall is 1 single LUT6 after dc_tag_eq0/1,
+    // replicated into localized per-stage copies (mem_stall_fe / mem_stall_ex / mem_stall)!
+    wire mem_stall_always_c  = (mm_st != MM_IDLE) || (mem_v && (
+        mem_idle_always_stall_q ||
         (mem_fast_wgp_32_elig_q && !wgp_wr_ready) ||
-        (mem_fast_dcbst_elig_q && mem_dc_hit) ||
-        (mem_fast_dcbi_elig_q && (mem_dc_hit || mem_dcbi_wb_block))
-    );
+        (mem_fast_dcbi_elig_q && mem_dcbi_wb_block)
+    ));
+    wire mem_stall_on_miss_c = (mm_st == MM_IDLE) && mem_v && mem_idle_stall_on_miss_q;
+    wire mem_stall_on_hit_c  = (mm_st == MM_IDLE) && mem_v && (mem_fast_dcbst_elig_q || mem_fast_dcbi_elig_q);
 
-    assign mem_stall = (mm_st != MM_IDLE) || mem_idle_needs_stall;
+    always_comb begin
+        mem_stall    = mem_stall_always_c ||
+                       (mem_stall_on_miss_c && !(mem_dc_elig && (dc_tag_eq0 || dc_tag_eq1))) ||
+                       (mem_stall_on_hit_c  &&  (mem_dc_elig && (dc_tag_eq0 || dc_tag_eq1)));
+        mem_stall_fe = mem_stall_always_c ||
+                       (mem_stall_on_miss_c && !(mem_dc_elig && (dc_tag_eq0 || dc_tag_eq1))) ||
+                       (mem_stall_on_hit_c  &&  (mem_dc_elig && (dc_tag_eq0 || dc_tag_eq1)));
+        mem_stall_ex = mem_stall_always_c ||
+                       (mem_stall_on_miss_c && !(mem_dc_elig && (dc_tag_eq0 || dc_tag_eq1))) ||
+                       (mem_stall_on_hit_c  &&  (mem_dc_elig && (dc_tag_eq0 || dc_tag_eq1)));
+    end
 
     // GK-3 & GK-4: Shared 1x gqr_dequant + 1x time-muxed gqr_quant (pure FF inputs -> 0 BRAM/hit ahead!)
     wire  [31:0] deq_in_raw  = mm_beat[0] ? mem_alu_res : mem_hi_word;
@@ -2513,36 +2549,45 @@ module gekko_cpu
     wire  [31:0] qnt_in_f32  = mm_beat[0] ? mem_psq_f1  : mem_psq_f0;
     wire  [31:0] qnt_out     = gqr_quant(qnt_in_f32, mem_psq_type, mem_psq_scale);
 
-    // Format load result for fast L1 D$ / Locked Cache / Bus paths
+    // Batch 11a: Format load result per-way in parallel with tag compare, then single late 2:1 way mux!
+    function automatic logic [31:0] fmt_ld_word32(input logic [31:0] raw32, input logic [2:0] sz, input logic bsw, input logic sext);
+        case (sz)
+            3'd1: fmt_ld_word32 = {24'd0, raw32[7:0]};
+            3'd2: begin
+                if (bsw)       fmt_ld_word32 = {16'd0, bswap16(raw32[15:0])};
+                else if (sext) fmt_ld_word32 = {{16{raw32[15]}}, raw32[15:0]};
+                else           fmt_ld_word32 = {16'd0, raw32[15:0]};
+            end
+            default: fmt_ld_word32 = bsw ? bswap32(raw32) : raw32;
+        endcase
+    endfunction
+
     logic [31:0] mem_ld_raw32, mem_ld_fmt32, lc_hi_raw32;
+    logic [31:0] lc_raw32_c, dc_raw32_w0_c, dc_raw32_w1_c;
+    logic [31:0] lc_fmt32_c, dc_fmt32_w0_c, dc_fmt32_w1_c;
     always_comb begin
         logic [31:0] ea_hi;
-        if (mem_is_lcache) begin
-            case (mem_sz)
-                3'd1: begin
-                    case (mem_ea[1:0])
-                        2'd0: mem_ld_raw32 = {24'd0, lc_rdata[31:24]};
-                        2'd1: mem_ld_raw32 = {24'd0, lc_rdata[23:16]};
-                        2'd2: mem_ld_raw32 = {24'd0, lc_rdata[15:8]};
-                        2'd3: mem_ld_raw32 = {24'd0, lc_rdata[7:0]};
-                    endcase
-                end
-                3'd2: mem_ld_raw32 = mem_ea[1] ? {16'd0, lc_rdata[15:0]} : {16'd0, lc_rdata[31:16]};
-                default: mem_ld_raw32 = lc_rdata;
-            endcase
-        end else begin
-            mem_ld_raw32 = unpack_be64(mem_pa[2:0], mem_sz, mem_dc_dw64);
-        end
-
         case (mem_sz)
-            3'd1: mem_ld_fmt32 = {24'd0, mem_ld_raw32[7:0]};
-            3'd2: begin
-                if (mem_bswap)         mem_ld_fmt32 = {16'd0, bswap16(mem_ld_raw32[15:0])};
-                else if (mem_sign_ext) mem_ld_fmt32 = {{16{mem_ld_raw32[15]}}, mem_ld_raw32[15:0]};
-                else                   mem_ld_fmt32 = {16'd0, mem_ld_raw32[15:0]};
+            3'd1: begin
+                case (mem_ea[1:0])
+                    2'd0: lc_raw32_c = {24'd0, lc_rdata[31:24]};
+                    2'd1: lc_raw32_c = {24'd0, lc_rdata[23:16]};
+                    2'd2: lc_raw32_c = {24'd0, lc_rdata[15:8]};
+                    2'd3: lc_raw32_c = {24'd0, lc_rdata[7:0]};
+                endcase
             end
-            default: mem_ld_fmt32 = mem_bswap ? bswap32(mem_ld_raw32) : mem_ld_raw32;
+            3'd2:    lc_raw32_c = mem_ea[1] ? {16'd0, lc_rdata[15:0]} : {16'd0, lc_rdata[31:16]};
+            default: lc_raw32_c = lc_rdata;
         endcase
+
+        dc_raw32_w0_c = unpack_be64(mem_pa[2:0], mem_sz, mem_dc_dw64_w0);
+        dc_raw32_w1_c = unpack_be64(mem_pa[2:0], mem_sz, mem_dc_dw64_w1);
+        lc_fmt32_c    = fmt_ld_word32(lc_raw32_c,    mem_sz, mem_bswap, mem_sign_ext);
+        dc_fmt32_w0_c = fmt_ld_word32(dc_raw32_w0_c, mem_sz, mem_bswap, mem_sign_ext);
+        dc_fmt32_w1_c = fmt_ld_word32(dc_raw32_w1_c, mem_sz, mem_bswap, mem_sign_ext);
+
+        mem_ld_raw32  = mem_is_lcache ? lc_raw32_c : (dc_way0_sel ? dc_raw32_w0_c : dc_raw32_w1_c);
+        mem_ld_fmt32  = mem_is_lcache ? lc_fmt32_c : (dc_way0_sel ? dc_fmt32_w0_c : dc_fmt32_w1_c);
 
         ea_hi = mem_ea + {29'd0, mem_sz};
         case (mem_sz)
@@ -2611,12 +2656,11 @@ module gekko_cpu
     // -------------------------------------------------------------------------
     // L1 D$ Data, Tag & Dirty BRAM Control Muxes
     // -------------------------------------------------------------------------
-    // Speculative L1 D$ probe directly from ex_ea_raw (BAT pages >= 128 KB -> ex_pa[16:0] == ex_ea[16:0]!).
-    // Cuts DBAT / is_mem1_pa / is_wgp_addr / is_lcache_addr / ex_stwcx_ok completely out of BRAM RE/ADDR path!
-    wire ex_dc_probe_nomem = ex_fire_nomem && !ex_fp_trap && (
-        (ex_cls == CLS_LOAD) || (ex_cls == CLS_STORE) || (ex_cls == CLS_CACHE && ex_xo10 != 10'd982)
+    // Batch 11a: Speculative L1 D$ probe directly from pure FFs (mm_st == MM_IDLE && ex_v && load/store/cache).
+    // Completely decouples dc_t_a_en / dc_d_re / dc_dirty_re from mem_stall AND ex_haz_any (fixes Path #15!)
+    wire ex_dc_probe_spec = (mm_st == MM_IDLE) && ex_v && (
+        (ex_cls == CLS_LOAD) || (ex_cls == CLS_STORE) || (ex_cls == CLS_CACHE)
     );
-    wire ex_dc_probe = ex_dc_probe_nomem && !mem_stall;
 
     always_comb begin
         // --- D$ Data BRAM Write Port (Port A) ---
@@ -2672,7 +2716,7 @@ module gekko_cpu
         end else if (mm_st == MM_MULTI && !is_lcache_addr(multi_ea) && multi_cached && is_mem1_pa(multi_pa)) begin
             dc_d_re    = 1'b1;
             dc_d_raddr = multi_pa[13:3];
-        end else if (ex_dc_probe) begin
+        end else if (ex_dc_probe_spec) begin
             dc_d_re    = 1'b1;
             dc_d_raddr = ex_ea_raw[13:3];
         end
@@ -2725,7 +2769,7 @@ module gekko_cpu
         end else if (mm_st == MM_MULTI && !is_lcache_addr(multi_ea) && multi_cached && is_mem1_pa(multi_pa)) begin
             dc_t_a_en    = 1'b1;
             dc_t_a_addr  = multi_pa[13:5];
-        end else if (ex_dc_probe) begin
+        end else if (ex_dc_probe_spec) begin
             dc_t_a_en    = 1'b1;
             dc_t_a_addr  = ex_ea_raw[13:5];
         end
@@ -2745,7 +2789,7 @@ module gekko_cpu
         end else if (mm_st == MM_MULTI && !is_lcache_addr(multi_ea) && multi_cached && is_mem1_pa(multi_pa)) begin
             dc_dirty_re    = 1'b1;
             dc_dirty_raddr = multi_pa[13:5];
-        end else if (ex_dc_probe) begin
+        end else if (ex_dc_probe_spec) begin
             dc_dirty_re    = 1'b1;
             dc_dirty_raddr = ex_ea_raw[13:5];
         end
@@ -3378,14 +3422,7 @@ module gekko_cpu
                                         id_pred_cnt    <= ic_miss_pred_cnt;
                                         id_pred_target <= ic_miss_pred_target;
                                     end else begin
-                                        if_skid_v           <= 1'b1;
-                                        if_skid_pc          <= ic_miss_pc;
-                                        if_skid_insn        <= bus_rdata;
-                                        if_skid_pred_taken  <= ic_miss_pred_taken;
-                                        if_skid_pred_hit    <= ic_miss_pred_hit;
-                                        if_skid_pred_way    <= ic_miss_pred_way;
-                                        if_skid_pred_cnt    <= ic_miss_pred_cnt;
-                                        if_skid_pred_target <= ic_miss_pred_target;
+                                        if_skid_v      <= 1'b1;
                                     end
                                     pc_fetch <= ic_miss_pred_taken ? ic_miss_pred_target : (ic_miss_pc + 32'd4);
                                 end
@@ -4967,7 +5004,7 @@ module gekko_cpu
             // =================================================================
             // G. Stage 3: EX -> MEM Pipeline Advance & Side-Effects
             // =================================================================
-            if (!mem_stall) begin
+            if (!mem_stall_ex) begin
                 if (ex_fire) begin
                     arch_next_pc <= ex_fp_trap ? (msr[6] ? 32'hFFF0_0800 : 32'h0000_0800) :
                                     ex_is_sc   ? (msr[6] ? 32'hFFF0_0C00 : 32'h0000_0C00) :
@@ -5238,7 +5275,7 @@ module gekko_cpu
             // =================================================================
             if (ex_flush_fe) begin
                 ex_v <= 1'b0;
-            end else if (!mem_stall && !ex_stall) begin
+            end else if (!mem_stall_ex && !ex_stall) begin
                 if (id_v && !id_stall) begin
                     ex_v               <= 1'b1;
                     ex_pc              <= id_pc;
@@ -5297,6 +5334,28 @@ module gekko_cpu
                 if (wb_fwd_ra) ex_ra_r <= wb_gpr_val;
                 if (wb_fwd_rb) ex_rb_r <= wb_gpr_val;
                 if (wb_fwd_rs) ex_rs_r <= wb_gpr_val;
+            end
+
+            // Batch 11a: Decouple if_skid payload FFs from fe_blocked/mem_stall/ex_flush_fe (eliminates Path #3!)
+            // Whenever !if_skid_v, payload is don't-care unless if_skid_v becomes 1 on this edge from BO_IC_MISS or IF1.
+            if (!if_skid_v) begin
+                if (bus_owner == BO_IC_MISS && bus_ready) begin
+                    if_skid_pc          <= ic_miss_pc;
+                    if_skid_insn        <= bus_rdata;
+                    if_skid_pred_taken  <= ic_miss_pred_taken;
+                    if_skid_pred_hit    <= ic_miss_pred_hit;
+                    if_skid_pred_way    <= ic_miss_pred_way;
+                    if_skid_pred_cnt    <= ic_miss_pred_cnt;
+                    if_skid_pred_target <= ic_miss_pred_target;
+                end else if (if_v) begin
+                    if_skid_pc          <= if_pc;
+                    if_skid_insn        <= if_hit_insn;
+                    if_skid_pred_taken  <= if_pred_taken;
+                    if_skid_pred_hit    <= if_pred_hit;
+                    if_skid_pred_way    <= if_pred_way;
+                    if_skid_pred_cnt    <= if_pred_cnt;
+                    if_skid_pred_target <= if_pred_target;
+                end
             end
 
             // =================================================================
@@ -5427,16 +5486,9 @@ module gekko_cpu
                                 if_v           <= 1'b0;
                             end
                         end else begin
-                            // ID stalled -> save hitting instruction into skid buffer, keep pc_fetch unchanged!
-                            if_skid_v           <= 1'b1;
-                            if_skid_pc          <= if_pc;
-                            if_skid_insn        <= if_hit_insn;
-                            if_skid_pred_taken  <= if_pred_taken;
-                            if_skid_pred_hit    <= if_pred_hit;
-                            if_skid_pred_way    <= if_pred_way;
-                            if_skid_pred_cnt    <= if_pred_cnt;
-                            if_skid_pred_target <= if_pred_target;
-                            if_v                <= 1'b0;
+                            // ID stalled -> mark skid buffer valid (payload loaded unconditionally above when !if_skid_v!)
+                            if_skid_v <= 1'b1;
+                            if_v      <= 1'b0;
                         end
                     end else begin
                         // L1 I$ Miss (or uncached / snoop collision) -> launch bus fetch!

@@ -430,16 +430,12 @@ module flipper_gx_tev (
         endcase
     endfunction
 
-    // GX-V1: 2-Level 4x4 Circular Oldest-First Priority Tree over 16 Contexts (~3 LUT levels, <2.0 ns!)
+    // Batch 11a: Masked 2-Half Static Priority Tree over 16 Contexts (ZERO variable rotate/add -> ~3 LUT lvls!)
     // Returns {valid, cid[3:0]}
-    function automatic logic [4:0] pick_oldest16(input logic [15:0] req, input logic [3:0] base);
-        logic [31:0] dbl;
-        logic [15:0] r;
-        logic [3:0]  gv;
-        logic [1:0]  gs0, gs1, gs2, gs3, grp, lo;
+    function automatic logic [3:0] first_set16(input logic [15:0] r);
+        logic [3:0] gv;
+        logic [1:0] gs0, gs1, gs2, gs3, grp, lo;
         begin
-            dbl = {req, req};
-            r   = dbl[base +: 16];
             gv[0] = |r[3:0];
             gv[1] = |r[7:4];
             gv[2] = |r[11:8];
@@ -452,7 +448,21 @@ module flipper_gx_tev (
             else if (gv[1]) begin grp = 2'd1; lo = gs1; end
             else if (gv[2]) begin grp = 2'd2; lo = gs2; end
             else            begin grp = 2'd3; lo = gs3; end
-            pick_oldest16 = {|gv, base + {grp, lo}};
+            first_set16 = {grp, lo};
+        end
+    endfunction
+
+    function automatic logic [4:0] pick_oldest16_fast(input logic [15:0] req, input logic [15:0] mask_hi);
+        logic [15:0] r_hi;
+        logic        any_hi, any_lo;
+        logic [3:0]  id_hi, id_lo;
+        begin
+            r_hi   = req & mask_hi;
+            any_hi = |r_hi;
+            any_lo = |req;
+            id_hi  = first_set16(r_hi);
+            id_lo  = first_set16(req);
+            pick_oldest16_fast = {any_lo, any_hi ? id_hi : id_lo};
         end
     endfunction
 
@@ -486,6 +496,13 @@ module flipper_gx_tev (
     logic        ctx_ind_bump_v  [0:15]; // Valid bit for per-context ind_bump_a
     logic        ctx_use_ind_off [0:15]; // Set by IND2 -> consumed by next CS_NEED_TEX issue
     logic [3:0]  alloc_ptr, retire_ptr;
+
+    // Batch 11a: Registered 16-bit arbiter state masks + thermometer retire_mask_hi (cuts 3-4 LUT lvls!)
+    logic [15:0] ctx_need_tex_mask;
+    logic [15:0] ctx_need_ind_mask;
+    logic [15:0] ctx_ready_alu_mask;
+    logic [15:0] ctx_ind_mul_mask;
+    logic [15:0] retire_mask_hi;
 
     // Bulk per-context state in SDP Distributed LUTRAM (strictly 1 write port each -> RAM32M!)
     (* ram_style = "distributed" *) logic [31:0]        ctx_ras0        [0:15];
@@ -526,8 +543,20 @@ module flipper_gx_tev (
     logic        tex_ind_fifo  [0:31];
     logic [4:0]  tex_wr_ptr, tex_rd_ptr;
 
-    // Pipeline stage valid/ID registers for ALU1/ALU2 and IND1/IND2
-    logic        alu1_v, alu2_v;
+    // Pipeline stage valid/ID registers for TP1 (TEX Issue), ALU0B/ALU1/ALU2 and IND1/IND2
+    logic        tp1_v;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 32 *) logic [3:0] tp1_id;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 32 *) logic [3:0] tp1_id_u;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 32 *) logic [3:0] tp1_id_v;
+    logic        tp1_is_ind, tp1_use_off_r, tp1_ind_prev_v;
+    logic [3:0]  tp1_stg;
+
+    logic        alu0b_v, alu1_v, alu2_v;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 32 *) logic [3:0] alu0b_id;
+    (* EQUIVALENT_REGISTER_REMOVAL = "NO", MAX_FANOUT = 32 *) logic [3:0] alu0b_id_c;
+    logic [3:0]  alu0b_stg;
+    logic [3:0]  alu0b_cwr, alu0b_awr;
+    logic        alu0b_tex_v, alu0b_bump_v;
     logic [3:0]  alu1_id, alu2_id;
     logic [3:0]  alu1_stg, alu2_stg;
 
@@ -730,37 +759,31 @@ module flipper_gx_tev (
     end
 
     // -------------------------------------------------------------------------
-    // 2-Level 4x4 Circular Oldest-First Arbiters (TEX, ALU0, INDTEX Mul)
+    // Batch 11a: Fast Masked 2-Half Oldest-First Arbiters from Registered Masks
     // -------------------------------------------------------------------------
-    logic [15:0] tex_req_mask, alu0_req_mask, ind_req_mask;
-    always_comb begin
-        for (int c = 0; c < 16; c = c + 1) begin
-            tex_req_mask[c]  = (ctx_st[c] == CS_NEED_TEX) || (ctx_st[c] == CS_NEED_IND);
-            alu0_req_mask[c] = (ctx_st[c] == CS_READY_ALU);
-            ind_req_mask[c]  = (ctx_st[c] == CS_IND_MUL);
-        end
-    end
-
-    wire [4:0]  tex_pick_res     = pick_oldest16(tex_req_mask,  retire_ptr);
+    wire [4:0]  tex_pick_res     = pick_oldest16_fast(ctx_need_tex_mask,  retire_mask_hi);
     wire        tex_pick_v       = tex_pick_res[4];
     wire [3:0]  tex_pick_id      = tex_pick_res[3:0];
-    wire        tex_pick_is_ind  = (ctx_st[tex_pick_id] == CS_NEED_IND);
+    wire        tex_pick_is_ind  = ctx_need_ind_mask[tex_pick_id];
 
-    wire [4:0]  alu0_pick_res    = pick_oldest16(alu0_req_mask, retire_ptr);
+    // 2-stage TEX issue pipeline: TP0 (pick -> tp1_*) -> TP1 (ctx_u/v mux + ind add/shift -> tex_req_*)
+    wire        tp1_can_accept   = !tp1_v || tex_req_ready;
+    wire        tp0_fire         = tex_pick_v && tp1_can_accept;
+    wire        tp1_fire         = tp1_v && tex_req_ready;
+
+    wire [4:0]  alu0_pick_res    = pick_oldest16_fast(ctx_ready_alu_mask, retire_mask_hi);
     wire        alu0_pick_v      = alu0_pick_res[4];
     wire [3:0]  alu0_pick_id     = alu0_pick_res[3:0];
 
-    wire [4:0]  ind_pick_res     = pick_oldest16(ind_req_mask,  retire_ptr);
+    wire [4:0]  ind_pick_res     = pick_oldest16_fast(ctx_ind_mul_mask,   retire_mask_hi);
     wire        ind_mul_pick_v   = ind_pick_res[4];
     wire [3:0]  ind_mul_pick_id  = ind_pick_res[3:0];
 
-    // Fast in_fire bypass directly onto tex_req_valid when !tex_pick_v && tex_req_ready!
-    wire        in_tex_bypass    = in_fire && s0_tex_en && !tex_pick_v && tex_req_ready;
-
     // -------------------------------------------------------------------------
-    // ALU Stage 0: Input / Konst / Swap-Table Mux for alu0_pick_id
+    // ALU Stage 0B: Input / Konst / Swap-Table Mux from Registered alu0b_* FFs
+    //   (Cuts Path #5 from 16 levels -> <= 8 levels!)
     // -------------------------------------------------------------------------
-    wire [3:0]  a0_stg      = ctx_stg[alu0_pick_id];
+    wire [3:0]  a0_stg      = alu0b_stg;
     wire [23:0] cenv        = tev_color_env[a0_stg];
     wire [23:0] aenv        = tev_alpha_env[a0_stg];
     wire [23:0] ord         = tev_order[a0_stg[3:1]];
@@ -769,10 +792,10 @@ module flipper_gx_tev (
     wire [4:0]  kc_sel      = a0_stg[0] ? kreg[18:14] : kreg[8:4];
     wire [4:0]  ka_sel      = a0_stg[0] ? kreg[23:19] : kreg[13:9];
 
-    wire [31:0] a0_ras0     = ctx_ras0[alu0_pick_id];
-    wire [31:0] a0_ras1     = ctx_ras1[alu0_pick_id];
-    wire [31:0] a0_tex      = ctx_tex_valid[alu0_pick_id] ? ctx_tex[alu0_pick_id] : 32'hFFFF_FFFF;
-    wire [7:0]  a0_bump_a   = ctx_ind_bump_v[alu0_pick_id] ? ctx_ind_bump_a[alu0_pick_id] : 8'd0;
+    wire [31:0] a0_ras0     = ctx_ras0[alu0b_id];
+    wire [31:0] a0_ras1     = ctx_ras1[alu0b_id];
+    wire [31:0] a0_tex      = alu0b_tex_v  ? ctx_tex[alu0b_id]        : 32'hFFFF_FFFF;
+    wire [7:0]  a0_bump_a   = alu0b_bump_v ? ctx_ind_bump_a[alu0b_id] : 8'd0;
 
     logic [7:0] cur_ras_r, cur_ras_g, cur_ras_b, cur_ras_a;
     always_comb begin
@@ -833,24 +856,24 @@ module flipper_gx_tev (
     wire [7:0] sw_tex_b = swap_ch(tev_ksel[{tswap_id, 1'b1}][1:0], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
     wire [7:0] sw_tex_a = swap_ch(tev_ksel[{tswap_id, 1'b1}][3:2], a0_tex[31:24], a0_tex[23:16], a0_tex[15:8], a0_tex[7:0]);
 
-    wire [3:0] a0_cwr = ctx_c_wr[alu0_pick_id];
-    wire [3:0] a0_awr = ctx_a_wr[alu0_pick_id];
-    wire signed [11:0] a0_cr0 = a0_cwr[0] ? ctx_cr0[alu0_pick_id] : creg_init_r[0];
-    wire signed [11:0] a0_cr1 = a0_cwr[1] ? ctx_cr1[alu0_pick_id] : creg_init_r[1];
-    wire signed [11:0] a0_cr2 = a0_cwr[2] ? ctx_cr2[alu0_pick_id] : creg_init_r[2];
-    wire signed [11:0] a0_cr3 = a0_cwr[3] ? ctx_cr3[alu0_pick_id] : creg_init_r[3];
-    wire signed [11:0] a0_cg0 = a0_cwr[0] ? ctx_cg0[alu0_pick_id] : creg_init_g[0];
-    wire signed [11:0] a0_cg1 = a0_cwr[1] ? ctx_cg1[alu0_pick_id] : creg_init_g[1];
-    wire signed [11:0] a0_cg2 = a0_cwr[2] ? ctx_cg2[alu0_pick_id] : creg_init_g[2];
-    wire signed [11:0] a0_cg3 = a0_cwr[3] ? ctx_cg3[alu0_pick_id] : creg_init_g[3];
-    wire signed [11:0] a0_cb0 = a0_cwr[0] ? ctx_cb0[alu0_pick_id] : creg_init_b[0];
-    wire signed [11:0] a0_cb1 = a0_cwr[1] ? ctx_cb1[alu0_pick_id] : creg_init_b[1];
-    wire signed [11:0] a0_cb2 = a0_cwr[2] ? ctx_cb2[alu0_pick_id] : creg_init_b[2];
-    wire signed [11:0] a0_cb3 = a0_cwr[3] ? ctx_cb3[alu0_pick_id] : creg_init_b[3];
-    wire signed [11:0] a0_ca0 = a0_awr[0] ? ctx_ca0[alu0_pick_id] : creg_init_a[0];
-    wire signed [11:0] a0_ca1 = a0_awr[1] ? ctx_ca1[alu0_pick_id] : creg_init_a[1];
-    wire signed [11:0] a0_ca2 = a0_awr[2] ? ctx_ca2[alu0_pick_id] : creg_init_a[2];
-    wire signed [11:0] a0_ca3 = a0_awr[3] ? ctx_ca3[alu0_pick_id] : creg_init_a[3];
+    wire [3:0] a0_cwr = alu0b_cwr;
+    wire [3:0] a0_awr = alu0b_awr;
+    wire signed [11:0] a0_cr0 = a0_cwr[0] ? ctx_cr0[alu0b_id_c] : creg_init_r[0];
+    wire signed [11:0] a0_cr1 = a0_cwr[1] ? ctx_cr1[alu0b_id_c] : creg_init_r[1];
+    wire signed [11:0] a0_cr2 = a0_cwr[2] ? ctx_cr2[alu0b_id_c] : creg_init_r[2];
+    wire signed [11:0] a0_cr3 = a0_cwr[3] ? ctx_cr3[alu0b_id_c] : creg_init_r[3];
+    wire signed [11:0] a0_cg0 = a0_cwr[0] ? ctx_cg0[alu0b_id_c] : creg_init_g[0];
+    wire signed [11:0] a0_cg1 = a0_cwr[1] ? ctx_cg1[alu0b_id_c] : creg_init_g[1];
+    wire signed [11:0] a0_cg2 = a0_cwr[2] ? ctx_cg2[alu0b_id_c] : creg_init_g[2];
+    wire signed [11:0] a0_cg3 = a0_cwr[3] ? ctx_cg3[alu0b_id_c] : creg_init_g[3];
+    wire signed [11:0] a0_cb0 = a0_cwr[0] ? ctx_cb0[alu0b_id_c] : creg_init_b[0];
+    wire signed [11:0] a0_cb1 = a0_cwr[1] ? ctx_cb1[alu0b_id_c] : creg_init_b[1];
+    wire signed [11:0] a0_cb2 = a0_cwr[2] ? ctx_cb2[alu0b_id_c] : creg_init_b[2];
+    wire signed [11:0] a0_cb3 = a0_cwr[3] ? ctx_cb3[alu0b_id_c] : creg_init_b[3];
+    wire signed [11:0] a0_ca0 = a0_awr[0] ? ctx_ca0[alu0b_id]   : creg_init_a[0];
+    wire signed [11:0] a0_ca1 = a0_awr[1] ? ctx_ca1[alu0b_id]   : creg_init_a[1];
+    wire signed [11:0] a0_ca2 = a0_awr[2] ? ctx_ca2[alu0b_id]   : creg_init_a[2];
+    wire signed [11:0] a0_ca3 = a0_awr[3] ? ctx_ca3[alu0b_id]   : creg_init_a[3];
 
     function automatic logic [23:0] sel_c_in(input logic [3:0] s);
         case (s)
@@ -961,15 +984,26 @@ module flipper_gx_tev (
                                                   (aenv_r1[18] ? (aa_r1 == ab_r1) : (aa_r1 > ab_r1));
 
     always_ff @(posedge clk) begin
+        // ALU0A -> ALU0B: register picked context ID, stage & dirty masks (breaks Path #5!)
         if (alu0_pick_v) begin
+            alu0b_id     <= alu0_pick_id;
+            alu0b_id_c   <= alu0_pick_id;
+            alu0b_stg    <= ctx_stg[alu0_pick_id];
+            alu0b_cwr    <= ctx_c_wr[alu0_pick_id];
+            alu0b_awr    <= ctx_a_wr[alu0_pick_id];
+            alu0b_tex_v  <= ctx_tex_valid[alu0_pick_id];
+            alu0b_bump_v <= ctx_ind_bump_v[alu0_pick_id];
+        end
+        // ALU0B -> ALU1: operand select, swap & clamp from registered alu0b_* FFs
+        if (alu0b_v) begin
             ca_rgb_r1     <= ca_rgb; cb_rgb_r1 <= cb_rgb; cc_rgb_r1 <= cc_rgb;
             cd_r_r1       <= cd_r;   cd_g_r1   <= cd_g;   cd_b_r1   <= cd_b;
             aa_r1         <= aa_v;   ab_r1     <= ab_v;   ac_r1     <= ac_v;
             ad_s_r1       <= ad_s;
             cenv_r1       <= cenv;   aenv_r1   <= aenv;
             bterm_zero_r1 <= stg_skip_mul;
-            alu1_id       <= alu0_pick_id;
-            alu1_stg      <= a0_stg;
+            alu1_id       <= alu0b_id;
+            alu1_stg      <= alu0b_stg;
         end
         if (alu1_v) begin
             bterm_r_raw   <= tev_blend_raw(ca_rgb_r1[23:16], cb_rgb_r1[23:16], cc_rgb_r1[23:16]);
@@ -1174,20 +1208,29 @@ module flipper_gx_tev (
             ctx_fog_q8[f4_id] <= fog_factor_q8;
         end
 
-        // 3. TEX Issue (arbiter pick OR direct in_fire bypass when !tex_pick_v)
-        if (tex_pick_v && tex_req_ready) begin
-            logic [3:0]  ps;
+        // 3a. TP0 -> TP1: register picked TEX context & stage (breaks Path #2 fo=953!)
+        if (tp0_fire) begin
+            tp1_id         <= tex_pick_id;
+            tp1_id_u       <= tex_pick_id;
+            tp1_id_v       <= tex_pick_id;
+            tp1_is_ind     <= tex_pick_is_ind;
+            tp1_stg        <= ctx_stg[tex_pick_id];
+            tp1_use_off_r  <= ctx_use_ind_off[tex_pick_id];
+            tp1_ind_prev_v <= ctx_ind_prev_v[tex_pick_id];
+        end
+
+        // 3b. TP1 -> TEX Issue: fetch ctx_u/v + INDTEX offset/shift from pure FFs!
+        if (tp1_fire) begin
             logic [23:0] po, picmd;
             logic [2:0]  pmap, ptc, iref_map, iref_tc;
             logic [3:0]  iref_ss, iref_ts;
             logic        use_off;
-            ps      = ctx_stg[tex_pick_id];
-            po      = tev_order[ps[3:1]];
-            pmap    = stg_get_map(ps, po);
-            ptc     = stg_get_tc(ps, po);
-            picmd   = ind_cmd[ps];
-            use_off = ctx_use_ind_off[tex_pick_id] || (ind_mode_c && picmd[20] && ctx_ind_prev_v[tex_pick_id]);
-            if (tex_pick_is_ind) begin
+            po      = tev_order[tp1_stg[3:1]];
+            pmap    = stg_get_map(tp1_stg, po);
+            ptc     = stg_get_tc(tp1_stg, po);
+            picmd   = ind_cmd[tp1_stg];
+            use_off = tp1_use_off_r || (ind_mode_c && picmd[20] && tp1_ind_prev_v);
+            if (tp1_is_ind) begin
                 case (picmd[1:0])
                     2'd0: begin iref_map = ras1_iref[2:0];   iref_tc = ras1_iref[5:3];   iref_ss = ras1_ss0[3:0];   iref_ts = ras1_ss0[7:4];   end
                     2'd1: begin iref_map = ras1_iref[8:6];   iref_tc = ras1_iref[11:9];  iref_ss = ras1_ss0[11:8];  iref_ts = ras1_ss0[15:12]; end
@@ -1195,39 +1238,19 @@ module flipper_gx_tev (
                     2'd3: begin iref_map = ras1_iref[20:18]; iref_tc = ras1_iref[23:21]; iref_ss = ras1_ss1[11:8];  iref_ts = ras1_ss1[15:12]; end
                 endcase
                 tex_req_map <= iref_map;
-                tex_req_u   <= $signed(ctx_u[tex_pick_id][iref_tc]) >>> iref_ss;
-                tex_req_v   <= $signed(ctx_v[tex_pick_id][iref_tc]) >>> iref_ts;
+                tex_req_u   <= $signed(ctx_u[tp1_id_u][iref_tc]) >>> iref_ss;
+                tex_req_v   <= $signed(ctx_v[tp1_id_v][iref_tc]) >>> iref_ts;
                 tex_req_lod <= 4'd0;
             end else if (use_off) begin
                 tex_req_map <= pmap;
-                tex_req_u   <= $signed(ctx_u[tex_pick_id][ptc]) + ctx_ind_du_prev[tex_pick_id];
-                tex_req_v   <= $signed(ctx_v[tex_pick_id][ptc]) + ctx_ind_dv_prev[tex_pick_id];
-                tex_req_lod <= ctx_lod[tex_pick_id][ptc];
+                tex_req_u   <= $signed(ctx_u[tp1_id_u][ptc]) + ctx_ind_du_prev[tp1_id_u];
+                tex_req_v   <= $signed(ctx_v[tp1_id_v][ptc]) + ctx_ind_dv_prev[tp1_id_v];
+                tex_req_lod <= ctx_lod[tp1_id][ptc];
             end else begin
                 tex_req_map <= pmap;
-                tex_req_u   <= $signed(ctx_u[tex_pick_id][ptc]);
-                tex_req_v   <= $signed(ctx_v[tex_pick_id][ptc]);
-                tex_req_lod <= ctx_lod[tex_pick_id][ptc];
-            end
-        end else if (in_tex_bypass) begin
-            logic [2:0] s0_iref_map, s0_iref_tc;
-            logic [3:0] s0_iref_ss, s0_iref_ts;
-            if (s0_ind_act) begin
-                case (s0_ind_cmd[1:0])
-                    2'd0: begin s0_iref_map = ras1_iref[2:0];   s0_iref_tc = ras1_iref[5:3];   s0_iref_ss = ras1_ss0[3:0];   s0_iref_ts = ras1_ss0[7:4];   end
-                    2'd1: begin s0_iref_map = ras1_iref[8:6];   s0_iref_tc = ras1_iref[11:9];  s0_iref_ss = ras1_ss0[11:8];  s0_iref_ts = ras1_ss0[15:12]; end
-                    2'd2: begin s0_iref_map = ras1_iref[14:12]; s0_iref_tc = ras1_iref[17:15]; s0_iref_ss = ras1_ss1[3:0];   s0_iref_ts = ras1_ss1[7:4];   end
-                    2'd3: begin s0_iref_map = ras1_iref[20:18]; s0_iref_tc = ras1_iref[23:21]; s0_iref_ss = ras1_ss1[11:8];  s0_iref_ts = ras1_ss1[15:12]; end
-                endcase
-                tex_req_map <= s0_iref_map;
-                tex_req_u   <= $signed(pix_u_texel[s0_iref_tc]) >>> s0_iref_ss;
-                tex_req_v   <= $signed(pix_v_texel[s0_iref_tc]) >>> s0_iref_ts;
-                tex_req_lod <= 4'd0;
-            end else begin
-                tex_req_map <= s0_map;
-                tex_req_u   <= $signed(pix_u_texel[s0_tc]);
-                tex_req_v   <= $signed(pix_v_texel[s0_tc]);
-                tex_req_lod <= pix_lod[s0_tc];
+                tex_req_u   <= $signed(ctx_u[tp1_id_u][ptc]);
+                tex_req_v   <= $signed(ctx_v[tp1_id_v][ptc]);
+                tex_req_lod <= ctx_lod[tp1_id][ptc];
             end
         end
 
@@ -1287,14 +1310,21 @@ module flipper_gx_tev (
                 ctx_ind_bump_v[c]  <= 1'b0;
                 ctx_use_ind_off[c] <= 1'b0;
             end
-            alloc_ptr      <= 4'd0;
-            retire_ptr     <= 4'd0;
-            tex_wr_ptr     <= 5'd0;
-            tex_rd_ptr     <= 5'd0;
+            alloc_ptr          <= 4'd0;
+            retire_ptr         <= 4'd0;
+            ctx_need_tex_mask  <= 16'd0;
+            ctx_need_ind_mask  <= 16'd0;
+            ctx_ready_alu_mask <= 16'd0;
+            ctx_ind_mul_mask   <= 16'd0;
+            retire_mask_hi     <= 16'hFFFF;
+            tex_wr_ptr         <= 5'd0;
+            tex_rd_ptr         <= 5'd0;
             for (int q = 0; q < 32; q = q + 1) begin
                 tex_id_fifo[q]  <= 4'd0;
                 tex_ind_fifo[q] <= 1'b0;
             end
+            tp1_v          <= 1'b0;
+            alu0b_v        <= 1'b0;
             alu1_v         <= 1'b0;
             alu2_v         <= 1'b0;
             ind1_v         <= 1'b0;
@@ -1314,13 +1344,14 @@ module flipper_gx_tev (
             f4_v <= f3_v;
             if (f4_v) ctx_fog_done[f4_id] <= 1'b1;
 
-            // ALU & INDTEX pipeline valid advance
-            alu1_v <= alu0_pick_v;
-            alu2_v <= alu1_v;
-            ind1_v <= ind_mul_pick_v;
-            ind2_v <= ind1_v;
+            // ALU & INDTEX pipeline valid advance (ALU0A -> ALU0B -> ALU1 -> ALU2)
+            alu0b_v <= alu0_pick_v;
+            alu1_v  <= alu0b_v;
+            alu2_v  <= alu1_v;
+            ind1_v  <= ind_mul_pick_v;
+            ind2_v  <= ind1_v;
 
-            // 1. Pixel Ingress (with optional zero-bubble direct TEX bypass when !tex_pick_v)
+            // 1. Pixel Ingress -> ctx[alloc_ptr]
             if (in_fire) begin
                 ctx_stg[alloc_ptr]         <= 4'd0;
                 ctx_tex_valid[alloc_ptr]   <= 1'b0;
@@ -1331,46 +1362,45 @@ module flipper_gx_tev (
                 ctx_ind_prev_v[alloc_ptr]  <= 1'b0;
                 ctx_ind_bump_v[alloc_ptr]  <= 1'b0;
                 ctx_use_ind_off[alloc_ptr] <= 1'b0;
-                if (in_tex_bypass) begin
-                    tex_req_valid            <= 1'b1;
-                    tex_id_fifo[tex_wr_ptr]  <= alloc_ptr;
-                    tex_ind_fifo[tex_wr_ptr] <= s0_ind_act;
-                    tex_wr_ptr               <= tex_wr_ptr + 5'd1;
-                    if (s0_ind_act) begin
-                        ctx_st[alloc_ptr]      <= CS_WAIT_IND;
-                    end else begin
-                        ctx_tex_map[alloc_ptr] <= s0_map;
-                        ctx_tex_tc[alloc_ptr]  <= s0_tc;
-                        ctx_tex_ind[alloc_ptr] <= (ind_mode_c && s0_ind_cmd[20]);
-                        ctx_st[alloc_ptr]      <= CS_WAIT_TEX;
-                    end
-                end else if (s0_tex_en) begin
-                    ctx_st[alloc_ptr] <= s0_ind_act ? CS_NEED_IND : CS_NEED_TEX;
+                if (s0_tex_en) begin
+                    ctx_st[alloc_ptr]            <= s0_ind_act ? CS_NEED_IND : CS_NEED_TEX;
+                    ctx_need_tex_mask[alloc_ptr] <= 1'b1;
+                    ctx_need_ind_mask[alloc_ptr] <= s0_ind_act;
                 end else begin
-                    ctx_st[alloc_ptr] <= CS_READY_ALU;
+                    ctx_st[alloc_ptr]             <= CS_READY_ALU;
+                    ctx_ready_alu_mask[alloc_ptr] <= 1'b1;
                 end
                 alloc_ptr <= alloc_ptr + 4'd1;
             end
 
-            // 2. TEX Issue from 16-Context Arbiter (standard, perturbed-INDTEX, or indirect)
-            if (tex_pick_v && tex_req_ready) begin
-                logic [3:0]  ps;
-                logic [23:0] po, picmd;
-                ps    = ctx_stg[tex_pick_id];
-                po    = tev_order[ps[3:1]];
-                picmd = ind_cmd[ps];
-                tex_req_valid            <= 1'b1;
-                tex_id_fifo[tex_wr_ptr]  <= tex_pick_id;
-                tex_ind_fifo[tex_wr_ptr] <= tex_pick_is_ind;
-                tex_wr_ptr               <= tex_wr_ptr + 5'd1;
+            // 2a. TP0 Pick from 16-Context Arbiter -> TP1 (breaks Path #1 & #2!)
+            if (tp0_fire) begin
+                tp1_v                          <= 1'b1;
+                ctx_need_tex_mask[tex_pick_id] <= 1'b0;
+                ctx_need_ind_mask[tex_pick_id] <= 1'b0;
                 if (tex_pick_is_ind) begin
                     ctx_st[tex_pick_id] <= CS_WAIT_IND;
                 end else begin
-                    ctx_tex_map[tex_pick_id]     <= stg_get_map(ps, po);
-                    ctx_tex_tc[tex_pick_id]      <= stg_get_tc(ps, po);
-                    ctx_tex_ind[tex_pick_id]     <= ctx_use_ind_off[tex_pick_id] || (ind_mode_c && picmd[20]);
                     ctx_use_ind_off[tex_pick_id] <= 1'b0;
                     ctx_st[tex_pick_id]          <= CS_WAIT_TEX;
+                end
+            end else if (tp1_fire) begin
+                tp1_v <= 1'b0;
+            end
+
+            // 2b. TP1 Issue onto tex_req_valid & ID FIFO
+            if (tp1_fire) begin
+                logic [23:0] po, picmd;
+                po    = tev_order[tp1_stg[3:1]];
+                picmd = ind_cmd[tp1_stg];
+                tex_req_valid            <= 1'b1;
+                tex_id_fifo[tex_wr_ptr]  <= tp1_id;
+                tex_ind_fifo[tex_wr_ptr] <= tp1_is_ind;
+                tex_wr_ptr               <= tex_wr_ptr + 5'd1;
+                if (!tp1_is_ind) begin
+                    ctx_tex_map[tp1_id] <= stg_get_map(tp1_stg, po);
+                    ctx_tex_tc[tp1_id]  <= stg_get_tc(tp1_stg, po);
+                    ctx_tex_ind[tp1_id] <= tp1_use_off_r || (ind_mode_c && picmd[20]);
                 end
             end
 
@@ -1380,27 +1410,33 @@ module flipper_gx_tev (
                 rid = tex_id_fifo[tex_rd_ptr];
                 tex_rd_ptr <= tex_rd_ptr + 5'd1;
                 if (tex_ind_fifo[tex_rd_ptr]) begin
-                    ctx_ind_bump_v[rid] <= 1'b1;
-                    ctx_st[rid]         <= CS_IND_MUL;
+                    ctx_ind_bump_v[rid]   <= 1'b1;
+                    ctx_st[rid]           <= CS_IND_MUL;
+                    ctx_ind_mul_mask[rid] <= 1'b1;
                 end else begin
-                    ctx_tex_valid[rid]  <= 1'b1;
-                    ctx_st[rid]         <= CS_READY_ALU;
+                    ctx_tex_valid[rid]      <= 1'b1;
+                    ctx_st[rid]             <= CS_READY_ALU;
+                    ctx_ready_alu_mask[rid] <= 1'b1;
                 end
             end
 
             // 4. INDTEX Pipelined Issue (IND0) & Completion (IND2)
             if (ind_mul_pick_v) begin
-                ctx_st[ind_mul_pick_id] <= CS_IND_CALC;
+                ctx_st[ind_mul_pick_id]           <= CS_IND_CALC;
+                ctx_ind_mul_mask[ind_mul_pick_id] <= 1'b0;
             end
             if (ind2_v) begin
-                ctx_ind_prev_v[ind2_id]  <= 1'b1;
-                ctx_use_ind_off[ind2_id] <= 1'b1;
-                ctx_st[ind2_id]          <= CS_NEED_TEX;
+                ctx_ind_prev_v[ind2_id]    <= 1'b1;
+                ctx_use_ind_off[ind2_id]   <= 1'b1;
+                ctx_st[ind2_id]            <= CS_NEED_TEX;
+                ctx_need_tex_mask[ind2_id] <= 1'b1;
+                ctx_need_ind_mask[ind2_id] <= 1'b0;
             end
 
-            // 5. ALU0 Issue
+            // 5. ALU0A Issue
             if (alu0_pick_v) begin
-                ctx_st[alu0_pick_id] <= CS_IN_ALU;
+                ctx_st[alu0_pick_id]             <= CS_IN_ALU;
+                ctx_ready_alu_mask[alu0_pick_id] <= 1'b0;
             end
 
             // 6. ALU2 Completion -> Dirty Bitmask Update + Next Stage or Done/Wait-Fog
@@ -1411,12 +1447,18 @@ module flipper_gx_tev (
                     ctx_st[alu2_id] <= fog_en_c ? CS_WAIT_FOG : CS_DONE;
                 end else begin
                     ctx_stg[alu2_id] <= a2_nxt_stg;
-                    if (a2_nxt_tex_en && a2_nxt_ind_act)
-                        ctx_st[alu2_id] <= CS_NEED_IND;
-                    else if (a2_nxt_need_tx)
-                        ctx_st[alu2_id] <= CS_NEED_TEX;
-                    else
-                        ctx_st[alu2_id] <= CS_READY_ALU;
+                    if (a2_nxt_tex_en && a2_nxt_ind_act) begin
+                        ctx_st[alu2_id]            <= CS_NEED_IND;
+                        ctx_need_tex_mask[alu2_id] <= 1'b1;
+                        ctx_need_ind_mask[alu2_id] <= 1'b1;
+                    end else if (a2_nxt_need_tx) begin
+                        ctx_st[alu2_id]            <= CS_NEED_TEX;
+                        ctx_need_tex_mask[alu2_id] <= 1'b1;
+                        ctx_need_ind_mask[alu2_id] <= 1'b0;
+                    end else begin
+                        ctx_st[alu2_id]             <= CS_READY_ALU;
+                        ctx_ready_alu_mask[alu2_id] <= 1'b1;
+                    end
                 end
             end
 
@@ -1427,6 +1469,7 @@ module flipper_gx_tev (
                 out_alpha_pass     <= ret_apass_c;
                 ctx_st[retire_ptr] <= CS_FREE;
                 retire_ptr         <= retire_ptr + 4'd1;
+                retire_mask_hi     <= (retire_ptr == 4'd15) ? 16'hFFFF : {retire_mask_hi[14:0], 1'b0};
             end
         end
     end
