@@ -101,11 +101,12 @@ Report for b12c: `/workspace/bots/misterfpga-developer/gc-phase21-wave4-batch12-
   5. L2 maintenance deadlocks / lost `di_inval_done` / overflow counter races. Fix: acyclic `L2_IDLE` priority ladder.
   6. Incomplete drain/busy guards.
 - b12d verification recorded by agy: new `tb_b12d_l2_coherency` 12/12 PASS (50,000 random ops; 23 FAIL before the fix), `tb_b12d_cpu_wb_stress` 3/3 PASS, regress 14/14 + LINT + BDLINT, logo 21/21 byte-identical (re-checked with `cmp` for this handoff: 21/21), FPU IEEE 1401/1401, corner 4/4, stress 42/42.
-- **Not finished:** the 250M WW run and the 1100M `w4_prof_b12d` run, and the b12d 135 MHz Vivado build. Treat b12d as **unverified** until the 1100M run passes DI≈1956 and reaches DI=2012 like b11.
+- Update 00:07 CST: the b12d 250M WW run finished **`STRESS_PASS`** (DI=1776, PE_FIN=213, TRI=270, same as b12c).
+- **Not finished:** the 1100M `w4_prof_b12d` run (the gate that caught the b12c bug) and the b12d 135 MHz Vivado build. Treat b12d as **unverified** until the 1100M run passes DI≈1956 and reaches DI=2012 like b11.
 
 ### 3.4 Jobs still running at handoff (NOT stopped)
 Contrary to the wind-down note, these b12d jobs were still alive at 2026-12-29 00:04 CST (started 23:43 CST):
-- PID 3058681: `diag/b12/obj_ww_b12d/Vgamecube_top ... --max-cycs 250000000 --defer-bvalid`, log `diag/b12/ww_b12d_250m.log` (at 200M cycles, DI=1193, no faults).
+- PID 3058681: 250M WW sim — **finished** by 00:07 CST with `STRESS_PASS` (DI=1776, PE_FIN=213). Log `diag/b12/ww_b12d_250m.log`.
 - PID 3058682: `diag/b12/obj_w4_prof_b12d/Vgamecube_top ... --max-cycs 1100000000 --defer-bvalid`, log `diag/b12/w4_prof_b12d_1100m.log` (at 250M cycles, DI=1776, no faults).
 - PID 3058685/3058690: `run_full_135mhz_b12d.sh`, **waiting** on `/tmp/kv260-vivado-ag.lock`, which the 3dfx Voodoo build (`flock ... voodoo8_clean_100`, PID 2941789) holds. When 3dfx releases it, this build of `411cd76` will start by itself and write `phase21_wave3/gamecube_kv260_phase21_wave4_b12_411cd76_135mhz.bit.bin`.
 They were left alone because they are useful and stopping them was not confirmed. Check them before starting any new sim or build. Do not touch the 3dfx build.
