@@ -3333,24 +3333,26 @@ module gekko_cpu
                             end
                             wb_buf_head <= ~wb_buf_head;
                             wb_pop_now   = 1'b1;
-                        end else if (wb_force_drain && !wb_buf_empty && (!use_wb_burst || wb_burst_ready)) begin
-                            bus_owner     <= BO_WB;
-                            if (use_wb_burst) begin
-                                wb_drain_widx   <= 3'd1;
-                                wb_burst_valid  <= 1'b1;
-                                wb_burst_alloc  <= !wb_buf_inval_l2[wb_buf_head];
-                                wb_burst_cancel <= 1'b0;
-                                wb_burst_idx    <= 2'd0;
-                                wb_burst_pa     <= wb_buf_pa[wb_buf_head];
-                                wb_burst_data64 <= wb_rd_dw;
-                            end else begin
-                                wb_drain_widx <= 3'd7;
-                                bus_req       <= 1'b1;
-                                bus_we        <= 1'b1;
-                                bus_size      <= 3'd4;
-                                bus_cached    <= 1'b1;
-                                bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], 3'd7, 2'b00};
-                                bus_wdata     <= {wb_rd_dw[39:32], wb_rd_dw[47:40], wb_rd_dw[55:48], wb_rd_dw[63:56]};
+                        end else if (wb_force_drain && !wb_buf_empty) begin
+                            if (!use_wb_burst || wb_burst_ready) begin
+                                bus_owner     <= BO_WB;
+                                if (use_wb_burst) begin
+                                    wb_drain_widx   <= 3'd1;
+                                    wb_burst_valid  <= 1'b1;
+                                    wb_burst_alloc  <= !wb_buf_inval_l2[wb_buf_head];
+                                    wb_burst_cancel <= 1'b0;
+                                    wb_burst_idx    <= 2'd0;
+                                    wb_burst_pa     <= wb_buf_pa[wb_buf_head];
+                                    wb_burst_data64 <= wb_rd_dw;
+                                end else begin
+                                    wb_drain_widx <= 3'd7;
+                                    bus_req       <= 1'b1;
+                                    bus_we        <= 1'b1;
+                                    bus_size      <= 3'd4;
+                                    bus_cached    <= 1'b1;
+                                    bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], 3'd7, 2'b00};
+                                    bus_wdata     <= {wb_rd_dw[39:32], wb_rd_dw[47:40], wb_rd_dw[55:48], wb_rd_dw[63:56]};
+                                end
                             end
                         end else if (mm_dc_bus_req) begin
                             if (mm_dc_bus_burst) begin

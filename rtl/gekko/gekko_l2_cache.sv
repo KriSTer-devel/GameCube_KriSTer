@@ -254,7 +254,7 @@ module gekko_l2_cache #(
 
     wire pw_empty          = (pw_cnt == 5'd0);
     wire pw_full           = (pw_cnt == 5'd16);
-    wire pw_fifo_drained   = pw_empty && wb32_empty && !wb_rx_active && !wb_alloc_pend && !pw_mi_active;
+    wire pw_fifo_drained   = pw_empty && wb32_empty && !wb_rx_active && !wb_burst_valid && !wb_alloc_pend && !pw_mi_active;
     wire pw_bvalid_drained = pw_fifo_drained && !mi_wr_outstanding;
     wire pw_all_drained    = pw_bvalid_drained; // preserved for tb_phase21_ww_boot debug print
 
@@ -285,8 +285,9 @@ module gekko_l2_cache #(
         end
     end
 
-    assign wr_posted_busy = !pw_empty || !wb32_empty || wb_rx_active || wb_alloc_pend ||
-                            pw_mi_active || mi_wr_outstanding || !inv32_empty || inv32_ovf_sweep;
+    assign wr_posted_busy = !pw_empty || !wb32_empty || wb_rx_active || wb_burst_valid || wb_alloc_pend ||
+                            pw_mi_active || mi_wr_outstanding || !inv32_empty || inv32_chk_pend ||
+                            l2_upd_pend || cpu_inval_en || inv32_ovf_sweep;
 
     // 32-Entry Full-Tag Snoop FIFO
     (* ram_style = "distributed" *) logic [21:0] snoop_fifo [0:31];
@@ -321,7 +322,7 @@ module gekko_l2_cache #(
     logic [24:5] di_req_q_pa;
     logic [19:0] di_req_q_rem;
 
-    assign wb_burst_ready = (wb32_cnt < 3'd3) && !wb_rx_active && !wb_alloc_pend &&
+    assign wb_burst_ready = (wb32_cnt < 3'd3) && !wb_rx_active && !wb_burst_valid && !wb_alloc_pend &&
                             !di_inv_pend && !di_inval_req && !snoop_ovf_sweep && !inv32_ovf_sweep;
 
     // =========================================================================
@@ -525,26 +526,48 @@ module gekko_l2_cache #(
     // =========================================================================
     wire inv32_pending = !inv32_empty || inv32_ovf_sweep || cpu_inval_en;
     wire sweep_pending = di_inv_pend || di_req_q_v || snoop_ovf_sweep || di_inval_req;
-    assign l2_epoch_bump_ovf = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !inv32_chk_pend &&
-                               !l2_upd_pend && !inv32_pending && !di_inv_pend && !di_inval_req &&
-                               pw_bvalid_drained && snoop_ovf_sweep;
     wire idle_clear_for_cpu = (st == L2_IDLE) && !rst_bump_pend && !inv32_pending && !sweep_pending;
 
     wire inv32_pop = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !inv32_chk_pend &&
                      !l2_upd_pend && !pw_cam_hit_inv32 && !inv32_empty && !inv32_ovf_sweep;
 
-    wire snoop_pop = (st == L2_IDLE) && !rst_bump_pend && !inv32_chk_pend && !l2_upd_pend &&
-                     !inv32_pending && !sweep_pending && !snoop_empty;
+    wire snoop_pop = (st == L2_IDLE) && !rst_bump_pend && !inv32_pop && !inv32_chk_pend &&
+                     !l2_upd_pend && !snoop_ovf_sweep && !snoop_empty;
     wire snoop_push = snoop_inval_en && !snoop_full;
 
-    wire wa_launch = idle_clear_for_cpu && snoop_empty && !snoop_chk_pend && !inv32_chk_pend &&
-                     !l2_upd_pend && wb_alloc_pend;
+    // Cancel pending/active write-allocate ONLY on full-L2 overflow sweep or exact-line snoop/cpu_inval!
+    // NEVER cancel on unrelated di_inval_req (would leave stale V1 in L2 if wb_alloc_pa is outside DI range!).
+    wire wa_cancel_now = snoop_ovf_sweep || inv32_ovf_sweep ||
+                         (snoop_chk_pend && (snoop_chk_pa[24:5] == wb_alloc_pa)) ||
+                         (snoop_inval_en && (snoop_inval_addr[24:5] == wb_alloc_pa)) ||
+                         (cpu_inval_en   && (cpu_inval_addr[24:5]   == wb_alloc_pa));
+
+    wire wa_launch = (st == L2_IDLE) && !rst_bump_pend && !inv32_pop && !snoop_pop &&
+                     !snoop_chk_pend && !inv32_chk_pend && !l2_upd_pend &&
+                     !snoop_ovf_sweep && !inv32_ovf_sweep && snoop_empty && wb_alloc_pend &&
+                     !wa_cancel_now;
+
+    wire di_sweep_go = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !inv32_chk_pend &&
+                       !l2_upd_pend && !inv32_pop && !snoop_pop && !wa_launch &&
+                       (inv32_empty || inv32_ovf_sweep) && !cpu_inval_en && !di_inval_req &&
+                       (snoop_empty || snoop_ovf_sweep) && pw_bvalid_drained && (di_inv_pend || di_req_q_v);
+
+    wire inv32_ovf_go = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !inv32_chk_pend &&
+                        !l2_upd_pend && !snoop_pop && !di_inv_pend && !di_req_q_v && !di_inval_req &&
+                        pw_bvalid_drained && inv32_ovf_sweep;
+
+    wire snoop_ovf_go = (st == L2_IDLE) && !rst_bump_pend && !snoop_chk_pend && !inv32_chk_pend &&
+                        !l2_upd_pend && !inv32_pending && !di_inv_pend && !di_req_q_v && !di_inval_req &&
+                        pw_bvalid_drained && snoop_ovf_sweep;
+
+    assign l2_epoch_bump_ovf = snoop_ovf_go;
 
     // Fast Path: 1-cycle Posted Write + Pipelined 4-Way Tag-Checked L2 Write-Update
+    wire is_cached_st  = cpu_we && cpu_cached && !spans_line;
     wire fp2_cached_st = idle_clear_for_cpu && snoop_empty && !snoop_chk_pend && !inv32_chk_pend &&
-                         !wb_alloc_pend && !wb32_cam_hit_cpu &&
+                         !l2_upd_pend && !wb_alloc_pend && !wb32_cam_hit_cpu &&
                          cpu_req && !cpu_ready && !snoop_hits_cpu &&
-                         cpu_we && cpu_cached && !spans_line && !pw_full;
+                         is_cached_st && !pw_full;
 
     // Slow Path: L2 Read Probe (L1 I$ or L1 D$ 32B fill) or Uncached/Cross-Line op
     wire slow_read_cached = !cpu_we && cpu_cached && !spans_line;
@@ -553,10 +576,15 @@ module gekko_l2_cache #(
                        (slow_read_cached ? !pw_cam_hit_line : pw_fifo_drained) &&
                        (!cpu_we || !mi_wr_outstanding) &&
                        cpu_req && !cpu_ready && !snoop_hits_cpu &&
-                       !fp2_cached_st;
+                       !is_cached_st;
 
     wire slow_uncached_st = slow_cpu_go && cpu_we && (!cpu_cached || spans_line);
     wire slow_l2_probe    = slow_cpu_go && !cpu_we && cpu_cached && !spans_line;
+
+    // Hold background posted-write / wb32 drainer whenever main FSM owns or may launch MI!
+    wire fsm_mi_hold = (st == L2_MI_WAIT) || (st == L2_RD_W1) || (st == L2_RD_MISS_WAIT) ||
+                       (st == L2_RD_CHK) || (st == L2_BURST_B1) || (st == L2_BURST_B2) ||
+                       (st == L2_BURST_B3) || slow_uncached_st;
 
     // Cancel conditions
     wire mi_fill_cancel_now = (st == L2_MI_WAIT) && req_fill_r && (
@@ -564,9 +592,6 @@ module gekko_l2_cache #(
                                   (snoop_inval_en && (snoop_inval_addr[24:5] == req_addr_r[24:5])) ||
                                   (cpu_inval_en   && (cpu_inval_addr[24:5]   == req_addr_r[24:5]))
                               );
-    wire wa_cancel_now = di_inval_req ||
-                         (snoop_inval_en && (snoop_inval_addr[24:5] == wb_alloc_pa)) ||
-                         (cpu_inval_en   && (cpu_inval_addr[24:5]   == wb_alloc_pa));
 
     wire [24:0] nxt_req_pa = req_addr_r + 25'd8;
 
@@ -619,8 +644,7 @@ module gekko_l2_cache #(
                               (l2_tag_eff[w][12:4] == l2_upd_pa[24:16]) &&
                               l2_tag_eff[w][l2_upd_pa[4:3]] &&
                               !(snoop_inval_en && (snoop_inval_addr[24:3] == l2_upd_pa)) &&
-                              !(cpu_inval_en   && (cpu_inval_addr[24:5]   == l2_upd_pa[24:5])) &&
-                              !di_inval_req;
+                              !(cpu_inval_en   && (cpu_inval_addr[24:5]   == l2_upd_pa[24:5]));
             rd_way_val_w[w] = ep_ok && (|l2_tag_eff[w][3:0]);
             rd_way_tag_w[w] = ep_ok && (l2_tag_eff[w][12:4] == req_addr_r[24:16]) && (|l2_tag_eff[w][3:0]);
             rd_way_hit_w[w] = ep_ok && (l2_tag_eff[w][12:4] == req_addr_r[24:16]) && (l2_tag_eff[w][3:0] == 4'b1111);
@@ -655,10 +679,15 @@ module gekko_l2_cache #(
         end else if (slow_uncached_st) begin
             l2_tag_we    = 4'b1111;
             l2_tag_waddr = cpu_addr[15:5];
-        end else if (st == L2_WA_CHK && !wa_cancel_now) begin
-            l2_tag_we[wa_target_way]    = 1'b1;
-            l2_tag_waddr                = wb_alloc_pa[15:5];
-            l2_tag_wdata[wa_target_way] = {l2_epoch, wb_alloc_pa[24:16], 4'b0001};
+        end else if (st == L2_WA_CHK) begin
+            if (wa_cancel_now) begin
+                l2_tag_we    = wa_way_tag_w;
+                l2_tag_waddr = wb_alloc_pa[15:5];
+            end else begin
+                l2_tag_we[wa_target_way]    = 1'b1;
+                l2_tag_waddr                = wb_alloc_pa[15:5];
+                l2_tag_wdata[wa_target_way] = {l2_epoch, wb_alloc_pa[24:16], 4'b0001};
+            end
         end else if (st == L2_WA_B1 || st == L2_WA_B2 || st == L2_WA_B3) begin
             l2_tag_we[wa_way_r] = 1'b1;
             l2_tag_waddr        = wb_alloc_pa[15:5];
@@ -877,7 +906,7 @@ module gekko_l2_cache #(
                         wb32_v[wb32_wptr]    <= 1'b1;
                         wb32_wptr            <= wb32_wptr + 2'd1;
                         wb32_push             = 1'b1;
-                        if (wb_burst_alloc && !di_inval_req &&
+                        if (wb_burst_alloc && !snoop_ovf_sweep && !inv32_ovf_sweep &&
                             !(snoop_inval_en && (snoop_inval_addr[24:5] == wb_burst_pa)) &&
                             !(cpu_inval_en   && (cpu_inval_addr[24:5]   == wb_burst_pa))) begin
                             wb_alloc_pend <= 1'b1;
@@ -953,7 +982,7 @@ module gekko_l2_cache #(
                     mi_req       <= 1'b0;
                     pw_mi_active <= 1'b0;
                 end
-            end else if ((st != L2_MI_WAIT) && !slow_uncached_st) begin
+            end else if (!fsm_mi_hold) begin
                 if (!pw_empty) begin
                     mi_req            <= 1'b1;
                     mi_we             <= 1'b1;
@@ -997,7 +1026,29 @@ module gekko_l2_cache #(
                             di_inv_pend  <= 1'b1;
                             st           <= L2_DI_INVAL;
                         end
-                    end else if (inv32_ovf_sweep && !snoop_chk_pend && !inv32_chk_pend && !l2_upd_pend && pw_bvalid_drained) begin
+                    end else if (inv32_pop) begin
+                        inv32_chk_pend <= 1'b1;
+                        inv32_chk_pa   <= inv32_head;
+                        st             <= L2_IDLE;
+                    end else if (snoop_pop) begin
+                        snoop_chk_pend <= 1'b1;
+                        snoop_chk_pa   <= snoop_fifo[snoop_rptr];
+                        st             <= L2_IDLE;
+                    end else if (wa_launch) begin
+                        st <= L2_WA_CHK;
+                    end else if (di_sweep_go) begin
+                        if (!di_inv_pend && di_req_q_v) begin
+                            di_req_q_v   <= 1'b0;
+                            di_inv_pa    <= di_req_q_pa;
+                            di_inv_rem   <= di_req_q_rem;
+                            di_inv_all_r <= 1'b0;
+                            di_inv_is_di <= 1'b1;
+                            di_inv_pend  <= 1'b1;
+                            st           <= L2_DI_INVAL;
+                        end else begin
+                            st <= L2_DI_INVAL;
+                        end
+                    end else if (inv32_ovf_go) begin
                         inv32_ovf_sweep <= 1'b0;
                         inv32_cnt       <= 6'd0;
                         inv32_rptr      <= inv32_push ? (inv32_wptr + 5'd1) : inv32_wptr;
@@ -1007,76 +1058,52 @@ module gekko_l2_cache #(
                         di_inv_is_di    <= 1'b0;
                         di_inv_pend     <= 1'b1;
                         st              <= L2_DI_INVAL;
-                    end else if (inv32_pop) begin
-                        inv32_chk_pend <= 1'b1;
-                        inv32_chk_pa   <= inv32_head;
-                        st             <= L2_IDLE;
-                    end else if (!snoop_chk_pend && !inv32_chk_pend && !l2_upd_pend && !inv32_pending && !di_inval_req &&
-                                 pw_bvalid_drained && (di_inv_pend || di_req_q_v || snoop_ovf_sweep)) begin
-                        if (!di_inv_pend && di_req_q_v) begin
-                            di_req_q_v   <= 1'b0;
-                            di_inv_pa    <= di_req_q_pa;
-                            di_inv_rem   <= di_req_q_rem;
-                            di_inv_all_r <= 1'b0;
-                            di_inv_is_di <= 1'b1;
+                    end else if (snoop_ovf_go) begin
+                        snoop_ovf_sweep <= 1'b0;
+                        snoop_cnt       <= 6'd0;
+                        snoop_rptr      <= snoop_push_l ? (snoop_wptr + 5'd1) : snoop_wptr;
+                        di_ic_inval_all <= 1'b1;
+                        if (l2_epoch == 4'd15) begin
+                            di_inv_pa    <= 20'd0;
+                            di_inv_rem   <= 20'd2048;
+                            di_inv_all_r <= 1'b1;
+                            di_inv_is_di <= 1'b0;
                             di_inv_pend  <= 1'b1;
                             st           <= L2_DI_INVAL;
-                        end else if (!di_inv_pend && snoop_ovf_sweep) begin
-                            snoop_ovf_sweep <= 1'b0;
-                            snoop_cnt       <= 6'd0;
-                            snoop_rptr      <= snoop_push_l ? (snoop_wptr + 5'd1) : snoop_wptr;
-                            di_ic_inval_all <= 1'b1;
-                            if (l2_epoch == 4'd15) begin
-                                di_inv_pa    <= 20'd0;
-                                di_inv_rem   <= 20'd2048;
-                                di_inv_all_r <= 1'b1;
-                                di_inv_is_di <= 1'b0;
-                                di_inv_pend  <= 1'b1;
-                                st           <= L2_DI_INVAL;
-                            end else begin
-                                st           <= L2_IDLE;
-                            end
                         end else begin
-                            st <= L2_DI_INVAL;
+                            st           <= L2_IDLE;
                         end
-                    end else begin
-                        if (snoop_pop) begin
-                            snoop_chk_pend <= 1'b1;
-                            snoop_chk_pa   <= snoop_fifo[snoop_rptr];
-                        end else if (wa_launch) begin
-                            st <= L2_WA_CHK;
-                        end else if (fp2_cached_st) begin
-                            st_pack_tmp       = pack_be_we(cpu_addr[2:0], cpu_size, cpu_wdata);
-                            l2_upd_pend      <= 1'b1;
-                            l2_upd_pa        <= cpu_addr[24:3];
-                            l2_upd_be        <= st_pack_tmp[71:64];
-                            l2_upd_data      <= st_pack_tmp[63:0];
-                            pw_cam_v[pw_wptr] <= 1'b1;
-                            pw_wptr          <= pw_wptr + 4'd1;
-                            pw_push           = 1'b1;
-                            cpu_ready        <= 1'b1;
-                        end else if (slow_cpu_go) begin
-                            req_addr_r      <= cpu_addr;
-                            req_size_r      <= cpu_size;
-                            req_we_r        <= cpu_we;
-                            req_spans_r     <= spans_line;
-                            req_snoop_hit_r <= 1'b0;
-                            req_crit_r      <= cpu_addr[4:3];
-                            if (cpu_we || !cpu_cached || spans_line) begin
-                                req_fill_r <= 1'b0;
-                                mi_req     <= 1'b1;
-                                mi_we      <= cpu_we;
-                                mi_burst   <= 1'b0;
-                                mi_size    <= cpu_size;
-                                mi_addr    <= cpu_addr;
-                                mi_wdata   <= cpu_wdata;
-                                st         <= L2_MI_WAIT;
-                            end else begin
-                                // CWF speculative 4-way read at crit_beat = cpu_addr[4:3]!
-                                u_rb_en   <= 4'b1111;
-                                u_rb_addr <= {cpu_addr[15:5], cpu_addr[4:3]};
-                                st        <= L2_RD_W1;
-                            end
+                    end else if (fp2_cached_st) begin
+                        st_pack_tmp       = pack_be_we(cpu_addr[2:0], cpu_size, cpu_wdata);
+                        l2_upd_pend      <= 1'b1;
+                        l2_upd_pa        <= cpu_addr[24:3];
+                        l2_upd_be        <= st_pack_tmp[71:64];
+                        l2_upd_data      <= st_pack_tmp[63:0];
+                        pw_cam_v[pw_wptr] <= 1'b1;
+                        pw_wptr          <= pw_wptr + 4'd1;
+                        pw_push           = 1'b1;
+                        cpu_ready        <= 1'b1;
+                    end else if (slow_cpu_go) begin
+                        req_addr_r      <= cpu_addr;
+                        req_size_r      <= cpu_size;
+                        req_we_r        <= cpu_we;
+                        req_spans_r     <= spans_line;
+                        req_snoop_hit_r <= 1'b0;
+                        req_crit_r      <= cpu_addr[4:3];
+                        if (cpu_we || !cpu_cached || spans_line) begin
+                            req_fill_r <= 1'b0;
+                            mi_req     <= 1'b1;
+                            mi_we      <= cpu_we;
+                            mi_burst   <= 1'b0;
+                            mi_size    <= cpu_size;
+                            mi_addr    <= cpu_addr;
+                            mi_wdata   <= cpu_wdata;
+                            st         <= L2_MI_WAIT;
+                        end else begin
+                            // CWF speculative 4-way read at crit_beat = cpu_addr[4:3]!
+                            u_rb_en   <= 4'b1111;
+                            u_rb_addr <= {cpu_addr[15:5], cpu_addr[4:3]};
+                            st        <= L2_RD_W1;
                         end
                     end
                 end
@@ -1322,12 +1349,16 @@ module gekko_l2_cache #(
             else if (!wb32_push && wb32_pop) wb32_cnt <= wb32_cnt - 3'd1;
 
             if (snoop_pop) snoop_rptr <= snoop_rptr + 5'd1;
-            if (snoop_push_l && !snoop_pop)      snoop_cnt <= snoop_cnt + 6'd1;
-            else if (!snoop_push_l && snoop_pop) snoop_cnt <= snoop_cnt - 6'd1;
+            if (!snoop_ovf_go) begin
+                if (snoop_push_l && !snoop_pop)      snoop_cnt <= snoop_cnt + 6'd1;
+                else if (!snoop_push_l && snoop_pop) snoop_cnt <= snoop_cnt - 6'd1;
+            end
 
             if (inv32_pop) inv32_rptr <= inv32_rptr + 5'd1;
-            if (inv32_push && !inv32_pop)      inv32_cnt <= inv32_cnt + 6'd1;
-            else if (!inv32_push && inv32_pop) inv32_cnt <= inv32_cnt - 6'd1;
+            if (!inv32_ovf_go) begin
+                if (inv32_push && !inv32_pop)      inv32_cnt <= inv32_cnt + 6'd1;
+                else if (!inv32_push && inv32_pop) inv32_cnt <= inv32_cnt - 6'd1;
+            end
         end
     end
 
