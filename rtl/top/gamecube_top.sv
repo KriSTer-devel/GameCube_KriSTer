@@ -304,13 +304,19 @@ module gamecube_top
     logic        l2_snoop_inval;
     logic [24:0] l2_snoop_addr;
     logic        l2_wr_posted;
+    logic        cpu_wb_burst_valid, cpu_wb_burst_alloc, cpu_wb_burst_cancel, l2_wb_burst_ready;
+    logic [1:0]  cpu_wb_burst_idx;
+    logic [24:5] cpu_wb_burst_pa;
+    logic [63:0] cpu_wb_burst_data64;
+    logic [255:0] mi_cpu_wdata256;
     logic        wgp_not_empty;
     logic        di_cache_inval_req, di_cache_inval_done;
     logic [24:0] di_cache_inval_addr, di_cache_inval_len;
 
     gekko_cpu #(
-        .RESET_PC   (RESET_PC),
-        .TB_CLK_DIV (TB_CLK_DIV)
+        .RESET_PC        (RESET_PC),
+        .TB_CLK_DIV      (TB_CLK_DIV),
+        .ENABLE_WB_BURST (1'b1)
     ) u_gekko (
         .clk          (clk),
         .rst_n        (rst_gekko_n),
@@ -335,8 +341,15 @@ module gamecube_top
         .ic_burst_data64  (l2_ic_burst_data64),
         .l2_wr_posted     (l2_wr_posted),
         .bus_wdata        (cpu_bus_wdata),
-        .bus_ready    (cpu_bus_ready),
-        .bus_rdata    (cpu_bus_rdata),
+        .bus_ready        (cpu_bus_ready),
+        .bus_rdata        (cpu_bus_rdata),
+        .wb_burst_valid   (cpu_wb_burst_valid),
+        .wb_burst_alloc   (cpu_wb_burst_alloc),
+        .wb_burst_cancel  (cpu_wb_burst_cancel),
+        .wb_burst_idx     (cpu_wb_burst_idx),
+        .wb_burst_pa      (cpu_wb_burst_pa),
+        .wb_burst_data64  (cpu_wb_burst_data64),
+        .wb_burst_ready   (l2_wb_burst_ready),
         .wgp_wr_en    (wgp_wr_en),
         .wgp_wr_size  (wgp_wr_size),
         .wgp_wr_data  (wgp_wr_data),
@@ -723,6 +736,13 @@ module gamecube_top
         .cpu_ready   (l2_cpu_ready),
         .cpu_rdata       (l2_cpu_rdata),
         .wr_posted_busy  (l2_wr_posted),
+        .wb_burst_valid  (cpu_wb_burst_valid),
+        .wb_burst_alloc  (cpu_wb_burst_alloc),
+        .wb_burst_cancel (cpu_wb_burst_cancel),
+        .wb_burst_idx    (cpu_wb_burst_idx),
+        .wb_burst_pa     (cpu_wb_burst_pa),
+        .wb_burst_data64 (cpu_wb_burst_data64),
+        .wb_burst_ready  (l2_wb_burst_ready),
         .ic_burst_valid  (l2_ic_burst_valid),
         .ic_burst_idx    (l2_ic_burst_idx),
         .ic_burst_data64 (l2_ic_burst_data64),
@@ -743,6 +763,7 @@ module gamecube_top
         .mi_size           (mi_cpu_size),
         .mi_addr           (mi_cpu_addr),
         .mi_wdata          (mi_cpu_wdata),
+        .mi_wdata256       (mi_cpu_wdata256),
         .mi_ready          (mi_cpu_ready),
         .mi_rdata          (mi_cpu_rdata),
         .mi_rdata64        (mi_cpu_rdata64),
@@ -799,6 +820,7 @@ module gamecube_top
         .cpu_size           (mi_cpu_size),
         .cpu_addr           (mi_cpu_addr),
         .cpu_wdata          (mi_cpu_wdata),
+        .cpu_wdata256       (mi_cpu_wdata256),
         .cpu_ready          (mi_cpu_ready),
         .cpu_rdata          (mi_cpu_rdata),
         .cpu_rdata64        (mi_cpu_rdata64),
