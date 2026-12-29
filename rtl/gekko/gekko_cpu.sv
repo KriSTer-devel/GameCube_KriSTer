@@ -14,8 +14,9 @@
 module gekko_cpu
     import gc_types_pkg::*;
 #(
-    parameter logic [31:0] RESET_PC   = 32'h8000_3100,
-    parameter int          TB_CLK_DIV = 2
+    parameter logic [31:0] RESET_PC        = 32'h8000_3100,
+    parameter int          TB_CLK_DIV      = 2,
+    parameter bit          ENABLE_WB_BURST = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -46,6 +47,14 @@ module gekko_cpu
     output logic [31:0] bus_wdata,
     input  logic        bus_ready,
     input  logic [31:0] bus_rdata,
+    // 32B L1 D$ Write-Back Burst Stream -> L2 (4 x 64-bit beats, WT-WA-WB + AWLEN=3)
+    output logic        wb_burst_valid,
+    output logic        wb_burst_alloc,
+    output logic        wb_burst_cancel,
+    output logic [1:0]  wb_burst_idx,
+    output logic [24:5] wb_burst_pa,
+    output logic [63:0] wb_burst_data64,
+    input  logic        wb_burst_ready   = 1'b0,
 
     // Write-Gather Pipe Direct Fast-Path (0xCC00_8000 / WPAR)
     output logic        wgp_wr_en,
@@ -811,6 +820,7 @@ module gekko_cpu
     logic        wb_buf_v        [0:1];
     logic [24:5] wb_buf_pa       [0:1];
     logic        wb_buf_inval_l2 [0:1];
+    logic        wb_buf_is_flush [0:1];
     logic        wb_buf_cancel   [0:1];
     logic        mm_evict_cancel;
     (* ram_style = "distributed" *) logic [63:0] wb_buf_mem [0:7];
@@ -853,7 +863,10 @@ module gekko_cpu
     assign bus_is_inst = (bus_owner == BO_IC_MISS);
 
     wire [2:0]  wb_nx_w  = wb_drain_widx - 3'd1;
-    wire [1:0]  wb_rd_bt = (bus_owner == BO_IDLE) ? 2'd3 : wb_nx_w[2:1];
+    wire        use_wb_burst = ENABLE_WB_BURST && !wb_buf_is_flush[wb_buf_head];
+    wire [1:0]  wb_rd_bt = use_wb_burst
+                           ? ((bus_owner == BO_IDLE) ? 2'd0 : wb_drain_widx[1:0])
+                           : ((bus_owner == BO_IDLE) ? 2'd3 : wb_nx_w[2:1]);
     wire [63:0] wb_rd_dw = wb_buf_mem[{wb_buf_head, wb_rd_bt}];
 
     // =========================================================================
@@ -3008,6 +3021,7 @@ module gekko_cpu
                 wb_buf_v[i]        <= 1'b0;
                 wb_buf_pa[i]       <= 20'd0;
                 wb_buf_inval_l2[i] <= 1'b0;
+                wb_buf_is_flush[i] <= 1'b0;
                 wb_buf_cancel[i]   <= 1'b0;
             end
             mm_evict_cancel <= 1'b0;
@@ -3023,6 +3037,12 @@ module gekko_cpu
             bus_addr         <= 32'd0;
             bus_cached       <= 1'b1;
             bus_wdata        <= 32'd0;
+            wb_burst_valid   <= 1'b0;
+            wb_burst_alloc   <= 1'b0;
+            wb_burst_cancel  <= 1'b0;
+            wb_burst_idx     <= 2'd0;
+            wb_burst_pa      <= 20'd0;
+            wb_burst_data64  <= 64'd0;
             cache_inval_en   <= 1'b0;
             cache_inval_addr <= 25'd0;
             ic_fill_way <= 1'b0; ic_fill_cancel <= 1'b0; ic_fill_pa <= 32'd0;
@@ -3114,6 +3134,8 @@ module gekko_cpu
             wgp_flush       <= 1'b0;
             fpr_wr_en       <= 1'b0;
             cache_inval_en  <= 1'b0;
+            wb_burst_valid  <= 1'b0;
+            wb_burst_cancel <= 1'b0;
             // Hold icbi_req_v only if displaced by simultaneous di_ic_inval_en && dma_snoop_en (zero dropped icbi!)
             if (!(icbi_req_v && di_ic_inval_en && dma_snoop_en))
                 icbi_req_v <= 1'b0;
@@ -3311,15 +3333,25 @@ module gekko_cpu
                             end
                             wb_buf_head <= ~wb_buf_head;
                             wb_pop_now   = 1'b1;
-                        end else if (wb_force_drain && !wb_buf_empty) begin
+                        end else if (wb_force_drain && !wb_buf_empty && (!use_wb_burst || wb_burst_ready)) begin
                             bus_owner     <= BO_WB;
-                            wb_drain_widx <= 3'd7;
-                            bus_req       <= 1'b1;
-                            bus_we        <= 1'b1;
-                            bus_size      <= 3'd4;
-                            bus_cached    <= 1'b1;
-                            bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], 3'd7, 2'b00};
-                            bus_wdata     <= {wb_rd_dw[39:32], wb_rd_dw[47:40], wb_rd_dw[55:48], wb_rd_dw[63:56]};
+                            if (use_wb_burst) begin
+                                wb_drain_widx   <= 3'd1;
+                                wb_burst_valid  <= 1'b1;
+                                wb_burst_alloc  <= !wb_buf_inval_l2[wb_buf_head];
+                                wb_burst_cancel <= 1'b0;
+                                wb_burst_idx    <= 2'd0;
+                                wb_burst_pa     <= wb_buf_pa[wb_buf_head];
+                                wb_burst_data64 <= wb_rd_dw;
+                            end else begin
+                                wb_drain_widx <= 3'd7;
+                                bus_req       <= 1'b1;
+                                bus_we        <= 1'b1;
+                                bus_size      <= 3'd4;
+                                bus_cached    <= 1'b1;
+                                bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], 3'd7, 2'b00};
+                                bus_wdata     <= {wb_rd_dw[39:32], wb_rd_dw[47:40], wb_rd_dw[55:48], wb_rd_dw[63:56]};
+                            end
                         end else if (mm_dc_bus_req) begin
                             if (mm_dc_bus_burst) begin
                                 bus_owner      <= BO_DC_MISS;
@@ -3350,20 +3382,66 @@ module gekko_cpu
                             bus_cached           <= ic_miss_cached;
                             bus_addr             <= ic_miss_pa;
                             ic_miss_req          <= 1'b0;
-                        end else if (!wb_buf_empty) begin
+                        end else if (!wb_buf_empty && (!use_wb_burst || wb_burst_ready)) begin
                             bus_owner     <= BO_WB;
-                            wb_drain_widx <= 3'd7;
-                            bus_req       <= 1'b1;
-                            bus_we        <= 1'b1;
-                            bus_size      <= 3'd4;
-                            bus_cached    <= 1'b1;
-                            bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], 3'd7, 2'b00};
-                            bus_wdata     <= {wb_rd_dw[39:32], wb_rd_dw[47:40], wb_rd_dw[55:48], wb_rd_dw[63:56]};
+                            if (use_wb_burst) begin
+                                wb_drain_widx   <= 3'd1;
+                                wb_burst_valid  <= 1'b1;
+                                wb_burst_alloc  <= !wb_buf_inval_l2[wb_buf_head];
+                                wb_burst_cancel <= 1'b0;
+                                wb_burst_idx    <= 2'd0;
+                                wb_burst_pa     <= wb_buf_pa[wb_buf_head];
+                                wb_burst_data64 <= wb_rd_dw;
+                            end else begin
+                                wb_drain_widx <= 3'd7;
+                                bus_req       <= 1'b1;
+                                bus_we        <= 1'b1;
+                                bus_size      <= 3'd4;
+                                bus_cached    <= 1'b1;
+                                bus_addr      <= {7'd0, wb_buf_pa[wb_buf_head], 3'd7, 2'b00};
+                                bus_wdata     <= {wb_rd_dw[39:32], wb_rd_dw[47:40], wb_rd_dw[55:48], wb_rd_dw[63:56]};
+                            end
                         end
                     end
 
                     BO_WB: begin
-                        if (bus_ready) begin
+                        if (use_wb_burst) begin
+                            if (wb_buf_cancel[wb_buf_head] || dc_snoop_active_pa(wb_buf_pa[wb_buf_head])) begin
+                                wb_burst_valid  <= 1'b1;
+                                wb_burst_cancel <= 1'b1;
+                                wb_burst_idx    <= 2'd3;
+                                wb_burst_pa     <= wb_buf_pa[wb_buf_head];
+                                bus_owner       <= BO_IDLE;
+                                wb_buf_v[wb_buf_head]      <= 1'b0;
+                                wb_buf_cancel[wb_buf_head] <= 1'b0;
+                                if (wb_buf_inval_l2[wb_buf_head]) begin
+                                    cache_inval_en   <= 1'b1;
+                                    cache_inval_addr <= {wb_buf_pa[wb_buf_head], 5'b00000};
+                                end
+                                wb_buf_head <= ~wb_buf_head;
+                                wb_pop_now   = 1'b1;
+                            end else begin
+                                wb_burst_valid  <= 1'b1;
+                                wb_burst_alloc  <= !wb_buf_inval_l2[wb_buf_head];
+                                wb_burst_cancel <= 1'b0;
+                                wb_burst_idx    <= wb_drain_widx[1:0];
+                                wb_burst_pa     <= wb_buf_pa[wb_buf_head];
+                                wb_burst_data64 <= wb_rd_dw;
+                                if (wb_drain_widx[1:0] == 2'd3) begin
+                                    bus_owner <= BO_IDLE;
+                                    wb_buf_v[wb_buf_head]      <= 1'b0;
+                                    wb_buf_cancel[wb_buf_head] <= 1'b0;
+                                    if (wb_buf_inval_l2[wb_buf_head]) begin
+                                        cache_inval_en   <= 1'b1;
+                                        cache_inval_addr <= {wb_buf_pa[wb_buf_head], 5'b00000};
+                                    end
+                                    wb_buf_head <= ~wb_buf_head;
+                                    wb_pop_now   = 1'b1;
+                                end else begin
+                                    wb_drain_widx <= wb_drain_widx + 3'd1;
+                                end
+                            end
+                        end else if (bus_ready) begin
                             if (wb_drain_widx == 3'd0 || wb_buf_cancel[wb_buf_head] || dc_snoop_active_pa(wb_buf_pa[wb_buf_head])) begin
                                 bus_req   <= 1'b0;
                                 bus_owner <= BO_IDLE;
@@ -4059,6 +4137,7 @@ module gekko_cpu
                                 wb_buf_v[wb_buf_tail]        <= 1'b1;
                                 wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
                                 wb_buf_inval_l2[wb_buf_tail] <= 1'b0;
+                                wb_buf_is_flush[wb_buf_tail] <= 1'b0;
                                 wb_buf_cancel[wb_buf_tail]   <= 1'b0;
                                 wb_buf_tail <= ~wb_buf_tail;
                                 wb_push_now  = 1'b1;
@@ -4121,6 +4200,7 @@ module gekko_cpu
                                 wb_buf_v[wb_buf_tail]        <= 1'b1;
                                 wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
                                 wb_buf_inval_l2[wb_buf_tail] <= mm_evict_inval_l2;
+                                wb_buf_is_flush[wb_buf_tail] <= 1'b1;
                                 wb_buf_cancel[wb_buf_tail]   <= 1'b0;
                                 wb_buf_tail <= ~wb_buf_tail;
                                 wb_push_now  = 1'b1;
@@ -4949,6 +5029,7 @@ module gekko_cpu
                                 wb_buf_v[wb_buf_tail]        <= 1'b1;
                                 wb_buf_pa[wb_buf_tail]       <= mm_evict_pa;
                                 wb_buf_inval_l2[wb_buf_tail] <= 1'b0; // Keep valid & clean in L1 D$!
+                                wb_buf_is_flush[wb_buf_tail] <= 1'b0;
                                 wb_buf_cancel[wb_buf_tail]   <= 1'b0;
                                 wb_buf_tail <= ~wb_buf_tail;
                                 wb_push_now  = 1'b1;
