@@ -40,7 +40,7 @@ module gx_bp_shadow_ram (
     input  logic [7:0]  raddr,
     output logic [23:0] rdata
 );
-    (* ram_style = "block" *) logic [23:0] mem [0:255];
+    (* ram_style = "distributed" *) logic [23:0] mem [0:255]; // RAM-R5: -0.5 BRAM36
     always_ff @(posedge clk) begin
         if (we) mem[waddr] <= wdata;
         rdata <= mem[raddr];
@@ -107,7 +107,7 @@ module gx_tri_fifo_bram (
     input  logic [5:0]   raddr,
     output logic [267:0] rdata
 );
-    (* ram_style = "block" *) logic [267:0] mem [0:63];
+    (* ram_style = "distributed" *) logic [267:0] mem [0:63]; // RAM-R1: -4.0 BRAM36
     always_ff @(posedge clk) begin
         if (we) mem[waddr] <= wdata;
         rdata <= mem[raddr];

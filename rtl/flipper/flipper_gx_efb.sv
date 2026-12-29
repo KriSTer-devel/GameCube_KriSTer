@@ -9,29 +9,88 @@
 //     single-mul exact lerp8_u (EFB-4), and reset-free datapath FFs (0 DPIR-2 violations!)
 `timescale 1ns / 1ps
 
+// RAM-U1: Native 1W+1R Simple Dual-Port URAM288 Wrapper (XPM hard URAM288 + OREG_B=TRUE in Vivado)
+module efb_uram_sdp_bank #(
+    parameter int DEPTH = 28672, // 7 x 4096 rows = 7 URAM288
+    parameter int AW    = $clog2(DEPTH)
+) (
+    input  logic          clk,
+    input  logic          we_en,
+    input  logic [8:0]    we,
+    input  logic [AW-1:0] waddr,
+    input  logic [71:0]   wdata,
+    input  logic          re,
+    input  logic [AW-1:0] raddr,
+    output logic [71:0]   rdata
+);
+`ifdef SYNTHESIS
+    xpm_memory_sdpram #(
+        .ADDR_WIDTH_A        (AW),
+        .ADDR_WIDTH_B        (AW),
+        .BYTE_WRITE_WIDTH_A  (8),
+        .CASCADE_HEIGHT      (1),
+        .CLOCKING_MODE       ("common_clock"),
+        .ECC_MODE            ("no_ecc"),
+        .MEMORY_PRIMITIVE    ("ultra"),
+        .MEMORY_SIZE         (DEPTH * 72),
+        .READ_DATA_WIDTH_B   (72),
+        .READ_LATENCY_B      (2),
+        .USE_MEM_INIT        (0),
+        .WRITE_DATA_WIDTH_A  (72),
+        .WRITE_MODE_B        ("read_first")
+    ) u_xpm (
+        .clka           (clk),
+        .clkb           (clk),
+        .ena            (we_en),
+        .wea            (we),
+        .addra          (waddr),
+        .dina           (wdata),
+        .enb            (re),
+        .addrb          (raddr),
+        .regceb         (re),
+        .rstb           (1'b0),
+        .doutb          (rdata),
+        .sleep          (1'b0),
+        .injectsbiterra (1'b0),
+        .injectdbiterra (1'b0)
+    );
+`else
+    (* ram_style = "ultra", cascade_height = 1 *) logic [71:0] mem [0:DEPTH-1];
+    logic [71:0] rd_stage0;
+    always_ff @(posedge clk) begin
+        if (we_en) begin
+            for (int b = 0; b < 9; b++) begin
+                if (we[b]) mem[waddr][b*8 +: 8] <= wdata[b*8 +: 8];
+            end
+        end
+        if (re) begin
+            rd_stage0 <= mem[raddr];
+            rdata     <= rd_stage0;
+        end
+    end
+`endif
+endmodule
+
 module efb_uram_bank #(
     parameter int DEPTH = 28672 // 7 x 4096 rows = 7 URAM288
 ) (
     input  logic        clk,
     input  logic        en,
-    input  logic [8:0]  we,     // 9 byte-write enables for 72-bit word
+    input  logic [8:0]  we,
     input  logic [14:0] addr,
     input  logic [71:0] wdata,
     output logic [71:0] rdata
 );
-    (* ram_style = "ultra", cascade_height = 1 *) logic [71:0] mem [0:DEPTH-1];
-    logic [71:0] rd_stage0;
-
-    // Native URAM288 READ_FIRST with matched CE on rd_stage0 & rdata for 100% OREG_A absorption!
-    always_ff @(posedge clk) begin
-        if (en) begin
-            for (int b = 0; b < 9; b++) begin
-                if (we[b]) mem[addr][b*8 +: 8] <= wdata[b*8 +: 8];
-            end
-            rd_stage0 <= mem[addr];
-            rdata     <= rd_stage0;
-        end
-    end
+    efb_uram_sdp_bank #(.DEPTH(DEPTH), .AW(15)) u_sdp (
+        .clk   (clk),
+        .we_en (en && (|we)),
+        .we    (we),
+        .waddr (addr),
+        .wdata (wdata),
+        .re    (en),
+        .raddr (addr),
+        .rdata (rdata)
+    );
 endmodule
 
 // Shared 512x24 Synchronous Reciprocal ROM (1 x RAMB18E2): [0..255]=rcp256_lut, [256..511]=rcp_lut

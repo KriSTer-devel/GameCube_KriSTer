@@ -119,7 +119,7 @@ module tex_lru_bram (
     input  logic [9:0] raddr,
     output logic       rdata
 );
-    (* ram_style = "block" *) logic mem [0:1023];
+    (* ram_style = "distributed" *) logic mem [0:1023]; // RAM-R3: -0.5 BRAM36
     initial begin
         for (int k = 0; k < 1024; k = k + 1) mem[k] = 1'b0;
     end
@@ -139,7 +139,7 @@ module tex_mip_lut_bram (
     input  logic [6:0]  raddr,
     output logic [24:0] rdata
 );
-    (* ram_style = "block" *) logic [24:0] mem [0:127];
+    (* ram_style = "distributed" *) logic [24:0] mem [0:127]; // RAM-R4: -0.5 BRAM36
     always_ff @(posedge clk) begin
         if (we)  mem[waddr] <= wdata;
         if (ren) rdata      <= mem[raddr];
