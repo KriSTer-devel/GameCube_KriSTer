@@ -528,6 +528,8 @@ typedef struct {
     bool               last_rate_32k;
     int                last_drift_ppm;
     int                rt_ok;
+    const char        *wav_tap_path;
+    uint64_t           wav_tap_frames;
 } alsa_audio_ctx_t;
 
 static double asrc_sqrt(double x) {
@@ -673,6 +675,26 @@ static uint32_t asrc_drain_pl(alsa_audio_ctx_t *ctx, int16_t *ring_l, int16_t *r
     return n;
 }
 
+static void wav_write_header(FILE *fp, uint64_t frames) {
+    uint32_t data_bytes = (frames > 0x3FFFFFF0ULL) ? 0xFFFFFFC0u : (uint32_t)(frames * 4ULL);
+    uint32_t riff_size  = data_bytes + 36u;
+    uint8_t hdr[44] = {
+        'R','I','F','F',
+        (uint8_t)(riff_size & 0xFF), (uint8_t)((riff_size >> 8) & 0xFF),
+        (uint8_t)((riff_size >> 16) & 0xFF), (uint8_t)((riff_size >> 24) & 0xFF),
+        'W','A','V','E', 'f','m','t',' ',
+        16,0,0,0, 1,0, 2,0,
+        0x80,0xBB,0x00,0x00, /* 48000 Hz */
+        0x00,0xEE,0x02,0x00, /* 192000 B/s */
+        4,0, 16,0,
+        'd','a','t','a',
+        (uint8_t)(data_bytes & 0xFF), (uint8_t)((data_bytes >> 8) & 0xFF),
+        (uint8_t)((data_bytes >> 16) & 0xFF), (uint8_t)((data_bytes >> 24) & 0xFF)
+    };
+    rewind(fp);
+    (void)fwrite(hdr, 1, sizeof(hdr), fp);
+}
+
 static void *alsa_audio_thread(void *arg) {
     alsa_audio_ctx_t *ctx = (alsa_audio_ctx_t *)arg;
     struct sched_param sp_rt;
@@ -681,6 +703,18 @@ static void *alsa_audio_thread(void *arg) {
 
     int fd = alsa_open_pcm();
     if (fd < 0) return NULL;
+    FILE *wav_fp = NULL;
+    uint64_t wav_frames = 0;
+    if (ctx->wav_tap_path && ctx->wav_tap_path[0]) {
+        wav_fp = fopen(ctx->wav_tap_path, "wb");
+        if (wav_fp) {
+            setvbuf(wav_fp, NULL, _IOFBF, 65536);
+            wav_write_header(wav_fp, 0);
+            printf("[ag_gc_host] WAV source tap enabled: %s (48 kHz S16_LE stereo)\n", ctx->wav_tap_path);
+        } else {
+            fprintf(stderr, "[ag_gc_host] WARNING: failed to open WAV tap %s: %s\n", ctx->wav_tap_path, strerror(errno));
+        }
+    }
     printf("[ag_gc_host] ALSA /dev/snd/pcmC0D0p streaming 48 kHz stereo PCM from PL FIFO (%u-frame period x %u, 64-tap Kaiser-sinc ASRC)\n",
            ALSA_PERIOD_FRAMES, ALSA_PERIODS);
 
@@ -788,20 +822,30 @@ static void *alsa_audio_thread(void *arg) {
                 break;
             }
             if (x.result > 0) {
+                if (wav_fp) {
+                    (void)fwrite(&out_buf[off], sizeof(uint32_t), (size_t)x.result, wav_fp);
+                    wav_frames += (uint64_t)x.result;
+                }
                 off += (uint32_t)x.result;
                 ctx->frames_written += (uint64_t)x.result;
             }
         }
         if (primed_periods < ALSA_START_PERIODS) primed_periods++;
     }
+    if (wav_fp) {
+        wav_write_header(wav_fp, wav_frames);
+        fclose(wav_fp);
+        ctx->wav_tap_frames = wav_frames;
+    }
     ioctl(fd, SNDRV_PCM_IOCTL_DROP);
     close(fd);
     return NULL;
 }
 
-static int alsa_audio_start(alsa_audio_ctx_t *ctx, volatile uint32_t *mmio) {
+static int alsa_audio_start(alsa_audio_ctx_t *ctx, volatile uint32_t *mmio, const char *wav_tap_path) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->mmio = mmio;
+    ctx->wav_tap_path = wav_tap_path;
     ctx->run = true;
     if (pthread_create(&ctx->tid, NULL, alsa_audio_thread, ctx) != 0) {
         ctx->run = false;
@@ -825,6 +869,10 @@ static void alsa_audio_stop(alsa_audio_ctx_t *ctx) {
            (unsigned long long)ctx->frames_written, ctx->xruns, pl_ovf, ctx->host_ring_ovf,
            rate_32k ? "32kHz->48kHz" : "48kHz",
            ctx->last_drift_ppm, ctx->rt_ok ? "ok" : "failed");
+    if (ctx->wav_tap_path && ctx->wav_tap_path[0]) {
+        printf("[ag_gc_host] WAV source tap closed: %s (frames=%llu, %.2f s)\n",
+               ctx->wav_tap_path, (unsigned long long)ctx->wav_tap_frames, (double)ctx->wav_tap_frames / 48000.0);
+    }
 }
 
 /* Verify 0x40000000..0x43FFFFFF does not overlap Linux System RAM */
@@ -1073,6 +1121,7 @@ int main(int argc, char **argv) {
     const char *font_path  = NULL;
     const char *mcard_path = NULL;
     const char *pad_file   = NULL;
+    const char *wav_tap    = getenv("GC_WAV_TAP");
     int selftest = 0;
     int run_secs = 0;
     int use_dp   = 1;
@@ -1086,11 +1135,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--font") && i + 1 < argc) font_path = argv[++i];
         else if (!strcmp(argv[i], "--memcard") && i + 1 < argc) mcard_path = argv[++i];
         else if (!strcmp(argv[i], "--pad-file") && i + 1 < argc) pad_file = argv[++i];
+        else if (!strcmp(argv[i], "--wav-tap") && i + 1 < argc) wav_tap = argv[++i];
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) run_secs = atoi(argv[++i]);
         else if (!media_path) media_path = argv[i];
     }
     if (!media_path) {
-        fprintf(stderr, "Usage: %s [--selftest] [--no-dp] [--dsp-rom f] [--dsp-coef f] [--font f] [--memcard slotA.raw] [--seconds N] [--media] <game.iso|app.dol>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--selftest] [--no-dp] [--dsp-rom f] [--dsp-coef f] [--font f] [--memcard slotA.raw] [--wav-tap out.wav] [--seconds N] [--media] <game.iso|app.dol>\n", argv[0]);
         return 1;
     }
 
@@ -1177,7 +1227,7 @@ int main(int argc, char **argv) {
     alsa_audio_ctx_t alsa_ctx;
     memset(&alsa_ctx, 0, sizeof(alsa_ctx));
     if (use_dp) (void)dp_enable_live_video(mem_fd, &dp_state);
-    if (dp_state.active) alsa_audio_start(&alsa_ctx, mmio);
+    if (dp_state.active) alsa_audio_start(&alsa_ctx, mmio, wav_tap);
 
     /* Release reset: 100% PL GameCube runs autonomously! */
     mmio[REG_CTRL] = 1;
