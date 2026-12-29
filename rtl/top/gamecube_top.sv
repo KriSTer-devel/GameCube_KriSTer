@@ -23,7 +23,9 @@ module gamecube_top
     parameter int          TB_CLK_DIV      = 2,          // 81 MHz / 2 = 40.5 MHz (108 MHz / 3 = 36.0 MHz)
     parameter int          RTC_CLK_DIV     = 81_000_000, // 1.000000 Hz RTC tick divider
     parameter bit          ENABLE_VI_DMA   = 1'b1,       // 0 on KV260 (HP1 DP scaler reads XFB; eliminates 91.4% HP2 lock)
-    parameter bit          ENABLE_PL_GEKKO = 1'b1        // 1 = 100% PL Gekko+L2 (default); 0 = Hybrid PS Cortex-A53 bridge
+    parameter bit          ENABLE_PL_GEKKO = 1'b1,       // 1 = 100% PL Gekko+L2 (default); 0 = Hybrid PS Cortex-A53 bridge
+    parameter logic [2:0]  AXI_PROT        = ENABLE_PL_GEKKO ? 3'b000 : 3'b010,
+    parameter logic [3:0]  AXI_CACHE       = ENABLE_PL_GEKKO ? 4'b0011 : 4'b1111
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -216,6 +218,8 @@ module gamecube_top
     output logic [31:0] dbg_gx_tri_cnt,
     output logic [31:0] dbg_gx_bp_cnt,
     output logic [31:0] dbg_mi_stat,
+    output logic [31:0] dbg_tex_l2_hits,
+    output logic [31:0] dbg_tex_l2_misses,
 
     // Hybrid PS-Gekko AXI4-Lite Bridge Slave (active only when ENABLE_PL_GEKKO == 1'b0)
     input  logic [19:0] ps_axi_awaddr  = 20'd0,
@@ -815,7 +819,9 @@ module gamecube_top
     flipper_mi #(
         .DDR_BASE_ADDR   (DDR_BASE_ADDR),
         .ARAM_BASE_ADDR  (ARAM_BASE_ADDR),
-        .MCARD_BASE_ADDR (MCARD_BASE_ADDR)
+        .MCARD_BASE_ADDR (MCARD_BASE_ADDR),
+        .AXI_PROT        (AXI_PROT),
+        .AXI_CACHE       (AXI_CACHE)
     ) u_mi (
         .clk            (clk),
         .rst_n          (rst_n),
@@ -1348,6 +1354,12 @@ module gamecube_top
         .dbg_xf_st        (dbg_xf_st)
     );
 
+    logic        tex_l1_dma_req, tex_l1_dma_burst, tex_l1_dma_ready, tex_l1_dma_burst_valid;
+    logic [24:0] tex_l1_dma_addr;
+    logic [31:0] tex_l1_dma_rdata;
+    logic [63:0] tex_l1_dma_rdata64;
+    logic [1:0]  tex_l1_dma_burst_idx;
+
     flipper_gx_tex u_gx_tex (
         .clk             (clk),
         .rst_n           (rst_n),
@@ -1368,17 +1380,59 @@ module gamecube_top
         .req_ready       (tex_req_ready),
         .map_width       (map_width),
         .map_height      (map_height),
-        .dma_req         (tex_dma_req),
-        .dma_burst       (tex_dma_burst),
-        .dma_addr        (tex_dma_addr),
-        .dma_ready       (tex_dma_ready),
-        .dma_rdata       (tex_dma_rdata),
+        .dma_req         (tex_l1_dma_req),
+        .dma_burst       (tex_l1_dma_burst),
+        .dma_addr        (tex_l1_dma_addr),
+        .dma_ready       (tex_l1_dma_ready),
+        .dma_rdata       (tex_l1_dma_rdata),
         .dma_burst_cap   (1'b1),
-        .dma_rdata64     (gx_rd_rdata64),
-        .dma_burst_valid (tex_dma_burst_valid),
-        .dma_burst_idx   (gx_rd_burst_idx),
+        .dma_rdata64     (tex_l1_dma_rdata64),
+        .dma_burst_valid (tex_l1_dma_burst_valid),
+        .dma_burst_idx   (tex_l1_dma_burst_idx),
         .dbg_tex_st      (dbg_tex_st)
     );
+
+    // 8-URAM288 (256 KB) 2-Way GX TEX-L2 Cache (STRICTLY ENABLE_PL_GEKKO == 0 ONLY!)
+    // Reclaims the 8 URAM288s freed by stripping PL Gekko's CPU L2 (56 EFB + 8 TEX-L2 = 64/64 KV260 URAM288s).
+    // When ENABLE_PL_GEKKO == 1, completely bypassed (0 extra LUTs / 0 URAMs / 0 latency).
+    generate
+        if (!ENABLE_PL_GEKKO) begin : gen_gx_tex_l2
+            flipper_gx_tex_l2 u_gx_tex_l2 (
+                .clk                 (clk),
+                .rst_n               (rst_n),
+                .bp_tex_inval        (bp_we && (bp_reg == 8'h66)),
+                .tex_dma_req         (tex_l1_dma_req),
+                .tex_dma_burst       (tex_l1_dma_burst),
+                .tex_dma_addr        (tex_l1_dma_addr),
+                .tex_dma_ready       (tex_l1_dma_ready),
+                .tex_dma_rdata       (tex_l1_dma_rdata),
+                .tex_dma_rdata64     (tex_l1_dma_rdata64),
+                .tex_dma_burst_valid (tex_l1_dma_burst_valid),
+                .tex_dma_burst_idx   (tex_l1_dma_burst_idx),
+                .mem_dma_req         (tex_dma_req),
+                .mem_dma_burst       (tex_dma_burst),
+                .mem_dma_addr        (tex_dma_addr),
+                .mem_dma_ready       (tex_dma_ready),
+                .mem_dma_rdata       (tex_dma_rdata),
+                .mem_dma_rdata64     (gx_rd_rdata64),
+                .mem_dma_burst_valid (tex_dma_burst_valid),
+                .mem_dma_burst_idx   (gx_rd_burst_idx),
+                .dbg_tex_l2_hits     (dbg_tex_l2_hits),
+                .dbg_tex_l2_misses   (dbg_tex_l2_misses)
+            );
+        end else begin : gen_no_gx_tex_l2
+            assign tex_dma_req            = tex_l1_dma_req;
+            assign tex_dma_burst          = tex_l1_dma_burst;
+            assign tex_dma_addr           = tex_l1_dma_addr;
+            assign tex_l1_dma_ready       = tex_dma_ready;
+            assign tex_l1_dma_rdata       = tex_dma_rdata;
+            assign tex_l1_dma_rdata64     = gx_rd_rdata64;
+            assign tex_l1_dma_burst_valid = tex_dma_burst_valid;
+            assign tex_l1_dma_burst_idx   = gx_rd_burst_idx;
+            assign dbg_tex_l2_hits        = 32'd0;
+            assign dbg_tex_l2_misses      = 32'd0;
+        end
+    endgenerate
 
     flipper_gx_tev u_gx_tev (
         .clk            (clk),

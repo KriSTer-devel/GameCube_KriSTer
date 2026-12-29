@@ -9,9 +9,11 @@
 `timescale 1ns / 1ps
 
 module flipper_mi #(
-    parameter logic [31:0] DDR_BASE_ADDR  = 32'h4000_0000,
+    parameter logic [31:0] DDR_BASE_ADDR   = 32'h4000_0000,
     parameter logic [31:0] ARAM_BASE_ADDR  = 32'h4200_0000,
-    parameter logic [31:0] MCARD_BASE_ADDR = 32'h4300_0000
+    parameter logic [31:0] MCARD_BASE_ADDR = 32'h4300_0000,
+    parameter logic [2:0]  AXI_PROT        = 3'b000,
+    parameter logic [3:0]  AXI_CACHE       = 4'b0011
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -272,26 +274,26 @@ module flipper_mi #(
     // AXI4 Constant Signals across all 3 ports
     assign m_axi_awid        = 4'd0;  assign m_axi_awlen        = 8'd0;
     assign m_axi_awsize      = 3'b011; assign m_axi_awburst     = 2'b01;
-    assign m_axi_awcache     = 4'b0011; assign m_axi_awprot     = 3'b000;
+    assign m_axi_awcache     = AXI_CACHE; assign m_axi_awprot   = AXI_PROT;
     assign m_axi_wlast       = 1'b1;
     assign m_axi_arid        = 4'd0;
     assign m_axi_arsize      = 3'b011; assign m_axi_arburst     = 2'b01;
-    assign m_axi_arcache     = 4'b0011; assign m_axi_arprot     = 3'b000;
+    assign m_axi_arcache     = AXI_CACHE; assign m_axi_arprot   = AXI_PROT;
 
     assign m_axi_gx_awid     = 4'd0;
     assign m_axi_gx_awsize   = 3'b011; assign m_axi_gx_awburst  = 2'b01;
-    assign m_axi_gx_awcache  = 4'b0011; assign m_axi_gx_awprot  = 3'b000;
+    assign m_axi_gx_awcache  = AXI_CACHE; assign m_axi_gx_awprot = AXI_PROT;
     assign m_axi_gx_arid     = 4'd0;
     assign m_axi_gx_arsize   = 3'b011; assign m_axi_gx_arburst  = 2'b01;
-    assign m_axi_gx_arcache  = 4'b0011; assign m_axi_gx_arprot  = 3'b000;
+    assign m_axi_gx_arcache  = AXI_CACHE; assign m_axi_gx_arprot = AXI_PROT;
 
     assign m_axi_dma_awid    = 4'd0;  assign m_axi_dma_awlen    = 8'd0;
     assign m_axi_dma_awsize  = 3'b011; assign m_axi_dma_awburst = 2'b01;
-    assign m_axi_dma_awcache = 4'b0011; assign m_axi_dma_awprot = 3'b000;
+    assign m_axi_dma_awcache = AXI_CACHE; assign m_axi_dma_awprot = AXI_PROT;
     assign m_axi_dma_wlast   = 1'b1;
     assign m_axi_dma_arid    = 4'd0;  assign m_axi_dma_arlen    = 8'd0;
     assign m_axi_dma_arsize  = 3'b011; assign m_axi_dma_arburst = 2'b01;
-    assign m_axi_dma_arcache = 4'b0011; assign m_axi_dma_arprot = 3'b000;
+    assign m_axi_dma_arcache = AXI_CACHE; assign m_axi_dma_arprot = AXI_PROT;
 
     // -------------------------------------------------------------------------
     // Shared Helpers: Address Mapping & Big-Endian 128-bit Byte-Lane Packing

@@ -25,8 +25,11 @@ module kv260_gamecube_bd_top #(
     //   A true CLKOUT2 split requires a dual-clock gamecube_top plus 2:1 phase-enable bridges (162:81) or full async CDC
     //   (135:81 is 5:3 non-integer with 2.469 ns closest edge). Keeping one synchronous clk_gc on CLKOUT0 guarantees zero
     //   broken CDCs and preserves kv260_gamecube.xdc timing constraints.
-    parameter int GC_CLK_DIV         = 10,
-    parameter int GC_TB_DIV_OVERRIDE = 0
+    parameter int          GC_CLK_DIV         = 10,
+    parameter int          GC_TB_DIV_OVERRIDE = 0,
+    parameter bit          ENABLE_PL_GEKKO    = 1'b1,
+    parameter logic [2:0]  AXI_PROT           = ENABLE_PL_GEKKO ? 3'b000 : 3'b010,
+    parameter logic [3:0]  AXI_CACHE          = ENABLE_PL_GEKKO ? 4'b0011 : 4'b1111
 ) (
     input  wire        pl_clk0,     // 100 MHz PS clock
     input  wire        pl_clk1,     // 100 MHz PS clock
@@ -773,8 +776,11 @@ module kv260_gamecube_bd_top #(
         .AI_FRAC_48K_NUM (GC_AI_FRAC_48K_NUM),
         .AI_FRAC_32K_NUM (GC_AI_FRAC_32K_NUM),
         .TB_CLK_DIV     (GC_TB_CLK_DIV),    // Exact 40.5 MHz Timebase (81/2, 108:8/3, 135:10/3, 162/4)
-        .RTC_CLK_DIV    (GC_RTC_CLK_DIV),   // Exact 1.000000 Hz RTC (28b rtc_div in flipper_exi_dma)
-        .ENABLE_VI_DMA  (1'b0)              // HP1 DP scaler reads XFB directly; eliminates 91.4% HP2 lock!
+        .RTC_CLK_DIV     (GC_RTC_CLK_DIV),   // Exact 1.000000 Hz RTC (28b rtc_div in flipper_exi_dma)
+        .ENABLE_VI_DMA   (1'b0),             // HP1 DP scaler reads XFB directly; eliminates 91.4% HP2 lock!
+        .ENABLE_PL_GEKKO (ENABLE_PL_GEKKO),
+        .AXI_PROT        (AXI_PROT),
+        .AXI_CACHE       (AXI_CACHE)
     ) u_gamecube (
         .clk                    (clk_gc),
         .rst_n                  (gc_core_rst_sync_n),
@@ -947,6 +953,8 @@ module kv260_gamecube_bd_top #(
         .dbg_gx_tri_cnt         (dbg_gx_tri_cnt),
         .dbg_gx_bp_cnt          (dbg_gx_bp_cnt),
         .dbg_mi_stat            (dbg_mi_stat),
+        .dbg_tex_l2_hits        (),
+        .dbg_tex_l2_misses      (),
         .ps_axi_awready         (),
         .ps_axi_wready          (),
         .ps_axi_bresp           (),
